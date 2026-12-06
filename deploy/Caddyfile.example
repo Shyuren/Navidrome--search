@@ -1,0 +1,18 @@
+# Point DNS at this server; allow inbound TCP 80/443 and persist Caddy /data
+# and /config. Caddy obtains HTTPS certificates automatically.
+# Run on the same Docker network as `proxy` and `navidrome`; on a host,
+# replace those names with 127.0.0.1.
+music.example.com {
+    @search path_regexp search ^/(rest/search(2|3)?(\.view)?|api/song)/?$
+    handle @search {
+        # `handle` preserves the full path (do not use handle_path).
+        # Query, POST form, credentials and cookies pass through unchanged.
+        reverse_proxy proxy:4534
+    }
+
+    handle {
+        # Login, artwork and audio bypass Python. Caddy streams responses and
+        # preserves Range, If-Range, Content-Range and Accept-Ranges by default.
+        reverse_proxy navidrome:4533
+    }
+}

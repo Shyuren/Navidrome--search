@@ -1,0 +1,33 @@
+# Local Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test, lint, and coverage caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Credentials and local settings
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+.idea/
+.vscode/
+.DS_Store
+
+# Generated music and local Navidrome state
+/mock_music/
+/music/
+/data/
+/navidrome-data/

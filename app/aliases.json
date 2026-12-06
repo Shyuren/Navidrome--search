@@ -1,0 +1,40 @@
+{
+  "artists": {
+    "周杰伦": ["周杰倫", "Jay Chou"],
+    "陈奕迅": ["陳奕迅", "Eason Chan"],
+    "林俊杰": ["林俊傑", "JJ Lin"],
+    "邓紫棋": ["鄧紫棋", "G.E.M.", "GEM"],
+    "宇多田ヒカル": ["宇多田光", "Hikaru Utada", "Utada Hikaru"],
+    "米津玄師": ["米津玄师", "Kenshi Yonezu", "Yonezu Kenshi", "八爷", "八爺"],
+    "YOASOBI": ["夜游", "夜遊", "夜游乐队", "夜遊樂隊"],
+    "Aimer": ["艾梅", " aimer "],
+    "LiSA": ["织部里沙", "織部里沙"],
+    "坂本龍一": ["坂本龙一", "Ryuichi Sakamoto"],
+    "久石譲": ["久石让", "久石讓", "Joe Hisaishi"],
+    "Taylor Swift": ["泰勒斯威夫特", "泰勒·斯威夫特", "霉霉"],
+    "Adele": ["阿黛尔", "阿黛爾"],
+    "Ed Sheeran": ["艾德希兰", "艾德·希兰", "艾德·希蘭", "黄老板", "黃老闆"],
+    "The Beatles": ["披头士", "披頭士", "披头四", "披頭四"],
+    "Michael Jackson": ["迈克尔杰克逊", "邁克爾傑克遜", "迈克尔·杰克逊"],
+    "Coldplay": ["酷玩", "酷玩乐队", "酷玩樂隊"],
+    "Linkin Park": ["林肯公园", "林肯公園"],
+    "Bruno Mars": ["布鲁诺马尔斯", "布魯諾馬爾斯", "火星哥"],
+    "Lana Del Rey": ["拉娜德雷", "拉娜·德雷", "打雷姐"],
+    "Lady Gaga": ["嘎嘎小姐", "女神卡卡"]
+  },
+  "songs": {
+    "Lemon": ["柠檬", "檸檬"],
+    "夜に駆ける": ["向夜晚奔去", "奔向夜晚", "Yoru ni Kakeru"],
+    "アイドル": ["偶像", "Idol"],
+    "First Love": ["初恋", "初戀"],
+    "紅蓮華": ["红莲华", "红莲花", "Gurenge"],
+    "残響散歌": ["残响散歌", "殘響散歌", "Zankyou Sanka"],
+    "千本桜": ["千本樱", "千本櫻", "Senbonzakura"],
+    "打上花火": ["打上烟花", "打上煙花", "Uchiage Hanabi"],
+    "My Heart Will Go On": ["我心永恒", "我心永恆"],
+    "See You Again": ["速度与激情再见", "再见保罗", "再見保羅"],
+    "Let It Go": ["随它吧", "隨它吧", "放开手", "放開手"],
+    "Yesterday Once More": ["昨日重现", "昨日重現"],
+    "Hotel California": ["加州旅馆", "加州旅館"]
+  }
+}

@@ -1,0 +1,1 @@
+"""Navidrome Chinese search proxy."""

@@ -1,0 +1,29 @@
+services:
+  navidrome:
+    image: deluan/navidrome:0.58.0
+    # Host Nginx/Caddy can reach Navidrome; it remains private to this host.
+    ports:
+      - "127.0.0.1:${NAVIDROME_HTTP_PORT:-4533}:4533"
+    environment:
+      ND_ENABLEINSIGHTSCOLLECTOR: "false"
+      ND_SCANSCHEDULE: "@every 5m"
+    volumes:
+      - ./music:/music:ro
+      - navidrome-data:/data
+    restart: unless-stopped
+
+  proxy:
+    build: .
+    ports:
+      - "${PROXY_BIND:-0.0.0.0}:4534:4534"
+    environment:
+      NAVIDROME_URL: http://navidrome:4533
+      NAVIDROME_USER: ${NAVIDROME_USER:-}
+      NAVIDROME_PASSWORD: ${NAVIDROME_PASSWORD:-}
+      INDEX_REFRESH_SECONDS: "300"
+    depends_on:
+      - navidrome
+    restart: unless-stopped
+
+volumes:
+  navidrome-data:

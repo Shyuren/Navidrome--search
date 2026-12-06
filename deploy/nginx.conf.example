@@ -1,0 +1,45 @@
+# Mount as /etc/nginx/conf.d/default.conf in an Nginx container attached to
+# the same Docker network as services `proxy` and `navidrome`.
+# For a host installation, replace service names with 127.0.0.1.
+# This HTTP server can sit behind an existing HTTPS gateway. Terminate TLS
+# here instead by adding your own listen 443 ssl and certificate directives.
+upstream navidrome_search {
+    server proxy:4534;
+    keepalive 16;
+}
+upstream navidrome_direct {
+    server navidrome:4533;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name music.example.com;
+
+    # Keep large downloads and slow client uploads streaming.
+    client_max_body_size 0;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+
+    # No URI suffix in proxy_pass: keep the original path, query, method,
+    # form body, Authorization/Cookie and Subsonic credentials.
+    location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/song)/?$ {
+        proxy_pass http://navidrome_search;
+    }
+
+    # Login, artwork, stream/download and every other endpoint bypass Python.
+    # Range / If-Range and Content-Range / Accept-Ranges pass through by default.
+    location / {
+        proxy_pass http://navidrome_direct;
+    }
+}

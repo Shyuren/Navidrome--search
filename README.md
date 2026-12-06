@@ -1,0 +1,200 @@
+# Navidrome 中文搜索增强代理
+
+Python 3.11+ / FastAPI / httpx 实现的轻量搜索代理。无需改动音乐文件或客户端，支持中文简繁互搜、全拼 / 首字母以及常见日欧美歌手和歌曲的中文别名。
+
+支持两种部署方式，**同一份代码，无需切换运行参数**：生产多人服推荐让 Nginx / Caddy 仅转发搜索请求；个人小服可以让所有请求都经过本代理。两种方式均由 `NAVIDROME_URL` 指向真正的 Navidrome，不能指向网关或代理自身，以免请求循环。
+
+## 方案一：按路径分流（推荐，生产 / 多人服）
+
+搜索走 Python 服务，其余请求由 Nginx / Caddy 直连 Navidrome。音频不经过 Python，减少转发开销；代理重启期间，现有播放、下载、登录和封面不受影响，增强搜索暂时不可用。所有客户端仍使用同一个域名。
+
+```text
+客户端 → Nginx / Caddy ─┬─ 搜索 → proxy:4534 → navidrome:4533
+                       └─ 登录 / 封面 / 音频 → navidrome:4533
+```
+
+精确分流 `/rest/search`、`/rest/search2`、`/rest/search3`（每种均含 `.view`）及 `/api/song`，同时保留 GET 查询、POST 表单和鉴权。不要去掉 `/rest` 前缀或改写请求体。
+
+先按下方 Compose 启动服务。若网关运行在宿主机，在 `.env` 设置 `PROXY_BIND=127.0.0.1`，将两个模板中的 `proxy:4534`、`navidrome:4533` 分别改成 `127.0.0.1:4534`、`127.0.0.1:4533`。Compose 默认仅将 Navidrome 发布到宿主机回环地址。
+
+若网关运行在容器中，将它连接到与这两个服务相同的 Docker 网络，模板中的服务名可以直接使用；此时可移除 Compose 的宿主机端口映射，仅对外发布网关 80/443。容器内的 `127.0.0.1` 代表容器自身。
+
+### Nginx
+
+完整模板：[deploy/nginx.conf.example](deploy/nginx.conf.example)，可挂载到 `/etc/nginx/conf.d/default.conf`。模板是 HTTP 服务配置；公网需在现有 HTTPS 网关后使用，或自行加上 `listen 443 ssl` 和证书。核心片段放在同一个 `server` 中：
+
+```nginx
+proxy_http_version 1.1;
+proxy_set_header Connection "";
+proxy_set_header Host $http_host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_buffering off;
+proxy_request_buffering off;
+proxy_connect_timeout 3s;
+proxy_read_timeout 3600s;
+proxy_send_timeout 3600s;
+
+location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/song)/?$ {
+    proxy_pass http://proxy:4534;
+}
+location / {
+    proxy_pass http://navidrome:4533;
+}
+```
+
+`proxy_pass` 后不加 URI，保留原始路径和查询参数。默认透传 POST、Authorization、Cookie、Range、If-Range、Content-Range 和 Accept-Ranges。完整模板关闭缓存及代理缓冲，适合音频拖动与长连接。Nginx 重载前先执行 `nginx -t`。
+
+### Caddy
+
+完整模板：[deploy/Caddyfile.example](deploy/Caddyfile.example)。替换域名，将 DNS 指向服务器，开放 80/443 并持久化 Caddy 的 `/data`、`/config`，即可自动获取 HTTPS 证书：
+
+```caddyfile
+music.example.com {
+    @search path_regexp search ^/(rest/search(2|3)?(\.view)?|api/song)/?$
+    handle @search {
+        reverse_proxy proxy:4534
+    }
+    handle {
+        reverse_proxy navidrome:4533
+    }
+}
+```
+
+使用 `handle` 保留完整路径；不要改成会剥离路径的 `handle_path`。Caddy 默认流式转发并保留 Range 等头。重载前运行 `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`。
+
+## 方案二：全流量透明代理（快速上手，个人小服）
+
+客户端全部指向代理 `:4534`，即可让使用上述搜索接口的客户端获得增强。普通请求、音频、封面、下载采用异步流式转发，不将整个文件读入内存，保留 Range 与 206 响应以支持拖动进度条。此方式下代理重启会影响经过它的连接。
+
+项目根目录提供完整 [docker-compose.yml](docker-compose.yml)：
+
+```yaml
+services:
+  navidrome:
+    image: deluan/navidrome:0.58.0
+    ports:
+      - "127.0.0.1:${NAVIDROME_HTTP_PORT:-4533}:4533"
+    environment:
+      ND_ENABLEINSIGHTSCOLLECTOR: "false"
+      ND_SCANSCHEDULE: "@every 5m"
+    volumes:
+      - ./music:/music:ro
+      - navidrome-data:/data
+    restart: unless-stopped
+
+  proxy:
+    build: .
+    ports:
+      - "${PROXY_BIND:-0.0.0.0}:4534:4534"
+    environment:
+      NAVIDROME_URL: http://navidrome:4533
+      NAVIDROME_USER: ${NAVIDROME_USER:-}
+      NAVIDROME_PASSWORD: ${NAVIDROME_PASSWORD:-}
+      INDEX_REFRESH_SECONDS: "300"
+    depends_on:
+      - navidrome
+    restart: unless-stopped
+
+volumes:
+  navidrome-data:
+```
+
+1. 修改音乐目录挂载，或把已有音乐放到 `./music`。
+2. 复制环境变量示例并启动：
+
+   ```sh
+   cp .env.example .env
+   docker compose up -d --build
+   ```
+
+3. 首次访问 `http://localhost:4534` 创建 Navidrome 管理员，等待曲库扫描。建立可读取目标曲库的独立索引账号，并在 `.env` 填写：
+
+   ```dotenv
+   NAVIDROME_USER=search-indexer
+   NAVIDROME_PASSWORD=replace-with-your-password
+   ```
+
+4. 重新创建代理，让环境变量生效：
+
+   ```sh
+   docker compose up -d --force-recreate proxy
+   ```
+
+5. 客户端地址由 Navidrome 的 `:4533` 改为代理的 `:4534`；如使用域名，只需让现有网关的上游端口改为 4534。公网 HTTPS 由现有网关提供。
+
+索引凭据只用于后台读取元数据。每次增强搜索仍携带**当前调用者的凭据**访问上游，代理不会使用索引账号替用户搜索或播放。索引账号不可见的曲目仍可通过原始搜索找到，但没有拼音增强。未配置索引凭据时请求可正常透传。
+
+已有 Navidrome 时，只部署 `proxy`，删除对示例 `navidrome` 服务的依赖，将 `NAVIDROME_URL` 改为已有实例在代理容器内可达的地址。URL 可带部署前缀，例如 `http://navidrome:4533/music`；代理外部路径应为 `/rest/...`、`/api/...`，网关需负责剥离外部前缀。上述分流模板假设部署在域名根路径；使用子路径时需同步调整匹配和路径映射。
+
+## 本地开发与自测
+
+需要 Python 3.11+；真实 Navidrome 环境需要 Docker Engine 与 Compose 插件。MP3 使用 LAME Python 绑定生成，无需系统 ffmpeg。
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -e '.[dev]'
+.venv/bin/python scripts/gen_mock_music.py
+docker compose -f docker-compose.dev.yml up -d
+# 访问 http://127.0.0.1:14533 创建测试账号并等待扫描
+
+export NAVIDROME_URL=http://127.0.0.1:14533
+export NAVIDROME_USER=your-test-user
+export NAVIDROME_PASSWORD=your-test-password
+.venv/bin/uvicorn app.proxy:app --host 127.0.0.1 --port 4534
+```
+
+生成器将五首一秒静音 MP3 放入 `./mock_music`，含中文、日文、英文 ID3：晴天、紅豆、Lemon、夜に駆ける、Love Story。输出目录可通过 `--output` 修改。
+
+在客户端使用 `http://127.0.0.1:4534`。示例查询：`晴天` / `qingtian` / `qt`、`红豆` / `紅豆` / `hongdou` / `hd`、`米津玄师`、`霉霉`。首次索引刷新异步执行，不阻塞启动；完成后拼音和别名生效，默认每 300 秒刷新，失败保留上次完整索引。
+
+```sh
+.venv/bin/pytest -q
+.venv/bin/ruff check app tests scripts
+```
+
+测试使用模拟 HTTP 上游，无需运行 Navidrome。覆盖简繁、全拼 / 首字母、别名、原子刷新、六个 Subsonic 路径的 GET / POST 与 JSON / XML、网页筛选、分页去重、认证隔离和缓冲失败回退。音频测试验证 Range 相关头与首块数据在上游完成前到达下游。实际客户端兼容性还应使用自己的曲库与客户端验证。
+
+## 搜索行为与边界
+
+- 拦截 `/rest/search`、`/rest/search2`、`/rest/search3`，均支持带 / 不带 `.view`、GET 查询和 POST URL 编码表单。保留 `f=json` / `f=xml`、`u` / `t` / `s` / `p` 等所有认证参数。JSONP 透传。
+- 兼容旧版 `searchResult/match`、`offset/count` 与新版 `searchResult2/3` 的 artist / album / song 分页。上游不支持的接口或错误响应保持原样，不替上游补造接口。
+- 网页 `/api/song` 支持 `title` / `q` / `query`，以及 JSON 编码 `filter` / `_filter` 中对应字段；保留其他筛选、排序与认证参数。
+- 每个候选词从零查询上游，再按 ID 去重、应用原分页。网页端按 `_sort` / `_order` 排序并更新 `X-Total-Count`；中文排序采用 Python 字符串规则，可能与数据库略有差别。
+- 默认每次最多 20 个查询词、每类最多 5000 条合并结果；原始查询超过 256 字符或 POST 表单超过 64 KiB 时直接透传。每个搜索响应最多缓冲 16 MiB；原始响应超限时转为流式透传，候选响应超限或增强失败时返回原始结果。宽泛查询可能截断，总数是当前候选集合数量。
+- 普通请求不经过搜索缓冲。过滤 HTTP hop-by-hop 头，保留认证、Cookie、重复响应头和音频字节；支持 HTTP，当前不支持 WebSocket。
+- 索引仅在内存，重启后重新建立。扩充 [app/aliases.json](app/aliases.json) 后重启可添加别名。
+
+## 配置
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NAVIDROME_URL` | `http://127.0.0.1:14533` | 真正上游地址；Compose 中为 `http://navidrome:4533` |
+| `NAVIDROME_USER` | 空 | 索引账号 |
+| `NAVIDROME_PASSWORD` | 空 | 索引密码 |
+| `INDEX_REFRESH_SECONDS` | `300` | 后台刷新周期 |
+| `REQUEST_TIMEOUT_SECONDS` | `60` | 建连及搜索读取超时；普通流不设读取超时 |
+| `MAX_QUERY_VARIANTS` | `20` | 每次搜索最大查询词数 |
+| `MAX_SEARCH_RESULTS` | `5000` | 各类合并结果上限 |
+| `PROXY_BIND` | `0.0.0.0` | Compose 的代理宿主机绑定地址；本机网关用 `127.0.0.1` |
+| `NAVIDROME_HTTP_PORT` | `4533` | Compose 中 Navidrome 回环地址端口 |
+
+代理沿用 Navidrome 登录系统；公网请使用 HTTPS。依赖版本范围记录于 `pyproject.toml`，容器以非 root 用户运行；生产环境可按自身发布流程锁定依赖与镜像摘要。
+
+## 目录与开发规范
+
+```text
+app/config.py             环境变量配置与校验
+app/proxy.py              流式反代、搜索识别与结果合并
+app/indexer.py            Subsonic 同步、简繁 / 拼音 / 别名索引
+app/aliases.json          常见外文歌手 / 歌曲中文别名
+deploy/                   Nginx / Caddy 按路径分流模板
+scripts/gen_mock_music.py 五首带 ID3 的静音 MP3 生成器
+tests/                    索引、代理与音频测试
+Dockerfile                非 root 代理镜像
+docker-compose.yml        两种模式共用的服务示例
+docker-compose.dev.yml    本机 14533 端口的测试 Navidrome
+```
+
+在 `feat/*` 分支开发，提交前运行测试；常规推送遵守 [CLAUDE.md](CLAUDE.md)。`CLAUDE.md` / `AGENTS.md` 均链接到 `SPEC.md`，规范修改保持一致。不提交环境密码、生成音频、虚拟环境和 Navidrome 数据。
