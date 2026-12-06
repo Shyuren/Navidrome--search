@@ -21,7 +21,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 
 from app.config import Settings
-from app.indexer import SearchIndexer, set_default_indexer
+from app.indexer import SearchIndexer, set_default_indexer, strip_query_quotes
 
 log = logging.getLogger(__name__)
 HOP_HEADERS = {
@@ -98,7 +98,8 @@ class Search:
             # Subsonic accepts parameters in the URL and in a POST form. Remove
             # all duplicate pagination values before inserting replacements.
             for group in SUBSONIC_GROUPS:
-                for suffix, value in (("Offset", 0), ("Count", limit)):
+                count = min(limit, self.value(group + "Offset", 0) + self.value(group + "Count", 20))
+                for suffix, value in (("Offset", 0), ("Count", count)):
                     key = group + suffix
                     query[:] = [(k, v) for k, v in query if k != key]
                     if form is not None:
@@ -134,9 +135,12 @@ def detect_search(path, method, query, form):
             if key in values:
                 # A blank form term overrides the URL term just like a nonblank
                 # one; never turn an empty library listing into an expanded search.
-                if not isinstance(values[key], str) or not values[key].strip():
+                if not isinstance(values[key], str) or len(values[key]) > MAX_QUERY_LENGTH:
                     return None
-                return Search(kind if subsonic else "native", values[key], key,
+                term = strip_query_quotes(values[key])
+                if not term:
+                    return None
+                return Search(kind if subsonic else "native", term, key,
                               location, query, form, entity=NATIVE_PATHS.get(path))
         if native:
             for filter_param in ("filter", "_filter"):
@@ -147,9 +151,12 @@ def detect_search(path, method, query, form):
                 if isinstance(data, dict):
                     for key in keys:
                         if key in data:
-                            if not isinstance(data[key], str) or not data[key].strip():
+                            if not isinstance(data[key], str) or len(data[key]) > MAX_QUERY_LENGTH:
                                 return None
-                            return Search("native", data[key], key, location, query, form, data,
+                            term = strip_query_quotes(data[key])
+                            if not term:
+                                return None
+                            return Search("native", term, key, location, query, form, data,
                                           NATIVE_PATHS[path], filter_param)
     return None
 
@@ -286,6 +293,9 @@ def create_app(settings=None, *, indexer=None, transport=None):
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
+                if isinstance(indexer, SearchIndexer):
+                    await asyncio.to_thread(indexer.close)
+                set_default_indexer(None)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.indexer = indexer

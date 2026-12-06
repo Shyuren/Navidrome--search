@@ -37,19 +37,27 @@ _PROGRESS_INTERVAL = 5000
 _JAPANESE_KANJI = str.maketrans({
     "師": "师", "澤": "泽", "沢": "泽", "櫻": "樱", "桜": "樱", "駅": "站",
     "楽": "乐", "黒": "黑", "広": "广", "國": "国", "圀": "国", "円": "圆",
-    "図": "图", "関": "关", "気": "气", "聲": "声", "声": "声", "戀": "恋",
+    "図": "图", "関": "关", "気": "气", "聲": "声", "戀": "恋",
     "変": "变", "帰": "归", "売": "卖", "読": "读", "竜": "龙", "龍": "龙",
     "斉": "齐", "斎": "斋", "辺": "边", "邊": "边", "浜": "滨", "濱": "滨",
-    "実": "实", "學": "学", "学": "学", "栄": "荣", "榮": "荣", "夢": "梦",
+    "実": "实", "學": "学", "栄": "荣", "榮": "荣", "夢": "梦",
     "鉄": "铁", "鐵": "铁", "続": "续", "續": "续", "緑": "绿", "綠": "绿",
-    "歩": "步", "歳": "岁", "嵗": "岁", "恵": "惠", "惠": "惠", "徳": "德",
-    "靑": "青", "靜": "静", "静": "静", "駆": "驱", "壊": "坏", "涙": "泪",
-    "眞": "真", "真": "真", "髙": "高", "﨑": "崎", "崎": "崎",
+    "歩": "步", "歳": "岁", "嵗": "岁", "恵": "惠", "徳": "德",
+    "靑": "青", "靜": "静", "駆": "驱", "壊": "坏", "涙": "泪",
+    "眞": "真", "髙": "高", "﨑": "崎",
 })
 
 
 class IndexerError(RuntimeError):
     """A Subsonic API error or an invalid metadata response."""
+
+
+def strip_query_quotes(value: str) -> str:
+    """Unwrap the paired double quotes used by some clients for search terms."""
+    value = value.strip()
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1].strip()
+    return value
 
 
 def _normalize(value: str) -> str:
@@ -235,7 +243,10 @@ class SearchIndexer:
         if envelope.get("status") != "ok":
             error = envelope.get("error")
             if isinstance(error, dict):
-                detail = f"{error.get('code', 'unknown')}: {error.get('message', 'request failed')}"
+                # Upstream free-form messages may echo authentication parameters.
+                # Keep only a validated error code so IndexerError stays loggable.
+                code = error.get("code")
+                detail = f"error code {code}" if type(code) is int else "unknown error code"
             else:
                 detail = "missing success status or malformed error"
             raise IndexerError(f"Subsonic {method} failed ({detail})")
@@ -248,6 +259,10 @@ class SearchIndexer:
     def status(self) -> dict:
         """Safe public status; call in a worker, just like resolve_query."""
         return {**self._database.status(), "sync_status": self._sync_status}
+
+    def close(self) -> None:
+        """Release cached readers after the refresh task has stopped."""
+        self._database.close()
 
     @staticmethod
     def _entity_forms(
@@ -300,7 +315,8 @@ class SearchIndexer:
                                  count, len(seen_artists), len(seen_albums))
                     next_progress = (count // _PROGRESS_INTERVAL + 1) * _PROGRESS_INTERVAL
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0),
+                                     trust_env=False) as client:
             response = await self._request(client, "getArtists")
             artists = _object(response.get("artists"), "artists")
             for group in _objects(artists.get("index", []), "artist indexes"):
@@ -342,19 +358,31 @@ class SearchIndexer:
                 await self.refresh()
             except Exception as exc:  # noqa: BLE001 -- retry all refresh failures without secrets
                 # HTTP exception text can contain the token-bearing request URL.
+                if isinstance(exc, IndexerError):
+                    detail = str(exc)
+                    detail = re.sub(r"https?://\S+", "[redacted URL]", detail,
+                                    flags=re.IGNORECASE)
+                    for credential in (self.password, self.username):
+                        if credential:
+                            detail = detail.replace(credential, "[redacted]")
+                elif isinstance(exc, httpx.HTTPStatusError):
+                    detail = f"HTTPStatusError: HTTP {exc.response.status_code}"
+                else:
+                    detail = type(exc).__name__
                 _LOGGER.warning("Search index refresh failed; retaining previous index (%s)",
-                                type(exc).__name__)
+                                detail)
             await asyncio.sleep(self.refresh_interval)
 
     def resolve_query(self, raw_query: str, *, kind: str | None = None) -> list[str]:
         """Return the original query and bounded FTS-ranked real metadata values."""
-        normalized = _normalize(raw_query)
+        query = strip_query_quotes(raw_query)
+        normalized = _normalize(query)
         if (not normalized or len(raw_query) > 256 or self.max_query_variants == 1
                 or (len(normalized) == 1 and normalized.isascii() and normalized.isalpha())
                 or kind not in (None, "songs", "artists", "albums")):
             return [raw_query]
         # Do not abbreviate input: "Lemonade" must not match every "l" initial.
-        forms = tuple(dict.fromkeys(form for spelling in _spellings(raw_query)
+        forms = tuple(dict.fromkeys(form for spelling in _spellings(query)
                                     for form in (spelling, spelling.replace(" ", "")) if form))
         return self._database.resolve(raw_query, forms, limit=self.max_query_variants, kind=kind)
 

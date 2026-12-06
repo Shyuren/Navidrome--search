@@ -97,6 +97,7 @@ def library(monkeypatch):
     def client_factory(**kwargs):
         if "transport" not in kwargs:
             assert isinstance(kwargs["timeout"], httpx.Timeout)
+            assert kwargs["trust_env"] is False
             kwargs["transport"] = httpx.MockTransport(handle)
         return real_client(**kwargs)
 
@@ -116,9 +117,12 @@ async def test_traversal_authentication_and_deduplication(library, index):
     requests = library["requests"]
     assert len(requests) == 5  # all artists + two artist details + two unique albums
     assert len({r.url.params["s"] for r in requests}) == len(requests)
-    assert "Lemon" in index.resolve_query("米津玄师")
-    assert "Love Story" in index.resolve_query("霉霉")
-    assert "晴天" in index.resolve_query("葉惠美")
+    assert "米津玄師" in index.resolve_query("米津玄师")
+    assert "Taylor Swift" in index.resolve_query("霉霉")
+    assert "葉惠美" in index.resolve_query("yehuimei")
+    assert "Lemon" in index.resolve_query("米津玄师", kind="songs")
+    assert "Love Story" in index.resolve_query("霉霉", kind="songs")
+    assert "晴天" in index.resolve_query("葉惠美", kind="songs")
 
 
 @pytest.mark.asyncio
@@ -149,7 +153,7 @@ async def test_traversal_authentication_and_deduplication(library, index):
 )
 async def test_search_variants(library, index, query, expected):
     await index.refresh()
-    result = index.resolve_query(query)
+    result = index.resolve_query(query, kind="songs")
     assert result[0] == query
     assert expected in result
     assert len(result) == len(set(result))
@@ -220,33 +224,36 @@ def test_bounds_and_exact_match_priority(index):
     assert len(index.resolve_query("Artist")) <= 20
 
 
-@pytest.mark.parametrize("query", ["zjl", "Jay Chou", "葉惠美", "yehuimei"])
-def test_titles_fill_result_limit_before_artist_and_album_names(index, query):
+@pytest.mark.parametrize(("query", "name"), [
+    ("zjl", "周杰倫"), ("zhoujielun", "周杰倫"), ("Jay Chou", "周杰倫"),
+    ("jay chou", "周杰倫"), ("葉惠美", "葉惠美"), ("yehuimei", "葉惠美"),
+])
+def test_all_type_search_preserves_metadata_and_only_native_songs_expand(index, query, name):
     titles = [f"Track {i}" for i in range(40)]
-    seed_index(index,
-        [(title, "周杰倫", "葉惠美") for title in titles], []
-    )
-    assert index.resolve_query(query) == [query, *titles[:19]]
+    seed_index(index, [(title, "周杰倫", "葉惠美") for title in titles])
+    assert index.resolve_query(query) == list(dict.fromkeys((query, name)))
+    assert index.resolve_query(query, kind="songs") == [query, *titles[:19]]
 
 
-def test_artist_alias_titles_precede_metadata_fallback(index):
-    seed_index(index,
-        [("晴天", "周杰倫", "葉惠美"), ("東風破", "周杰倫", "葉惠美")], []
-    )
-    assert index.resolve_query("Jay Chou")[:4] == ["Jay Chou", "晴天", "東風破", "周杰倫"]
+def test_artist_alias_returns_original_name_instead_of_song_titles(index):
+    seed_index(index, [("晴天", "周杰倫", "葉惠美"), ("東風破", "周杰倫", "葉惠美")])
+    assert index.resolve_query("Jay Chou") == ["Jay Chou", "周杰倫"]
+    assert index.resolve_query("Jay Chou", kind="songs") == ["Jay Chou", "晴天", "東風破"]
 
 
 def test_aliases_are_bidirectional_and_scoped(index):
     seed_index(index,[("初戀", "宇多田光", "Test")], [])
     assert "初戀" in index.resolve_query("First Love")
-    assert "初戀" in index.resolve_query("Hikaru Utada")
+    assert "宇多田光" in index.resolve_query("Hikaru Utada")
+    assert "初戀" in index.resolve_query("Hikaru Utada", kind="songs")
     seed_index(index,[("Lemon", "Somebody", "Taylor Swift")], [])
     assert index.resolve_query("霉霉") == ["霉霉"]
 
 
 def test_traditional_alias_tag_maps_back_to_foreign_name(index):
     seed_index(index,[("Track", "邁克爾·傑克遜", "Album")], [])
-    assert "Track" in index.resolve_query("Michael Jackson")
+    assert "邁克爾·傑克遜" in index.resolve_query("Michael Jackson")
+    assert "Track" in index.resolve_query("Michael Jackson", kind="songs")
 
 
 def test_english_query_is_not_automatically_abbreviated(index):
@@ -268,7 +275,7 @@ def test_default_resolver(index):
     seed_index(index,[("晴天", "周杰倫", "葉惠美")], [])
     try:
         module.set_default_indexer(index)
-        assert "晴天" in module.resolve_query("zjl")
+        assert "周杰倫" in module.resolve_query("zjl")
     finally:
         module.set_default_indexer(None)
 
@@ -297,6 +304,7 @@ async def test_run_retries_and_propagates_cancellation(index, monkeypatch, caplo
                 await task
     assert attempts >= 2
     assert "retaining previous index" in caplog.text
+    assert "temporary failure" in caplog.text
 
 
 @pytest.mark.parametrize("interval", [0, -1, float("inf"), float("nan")])
@@ -321,12 +329,12 @@ async def test_custom_aliases_reload_merge_and_remove_without_restart(library, t
     index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path,
                           db_path=tmp_path / "index.db")
     await index.refresh()
-    assert "晴天" in index.resolve_query("杰伦同学")
+    assert "周杰倫" in index.resolve_query("杰伦同学")
     assert "Lemon" in index.resolve_query("酸酸", kind="songs")
     assert "葉惠美" in index.resolve_query("叶专", kind="albums")
     assert index.resolve_query("酸酸", kind="artists") == ["酸酸"]
-    assert "晴天" in index.resolve_query("Jay Chou")  # built-in canonical aliases survive
-    assert "Love Story" in index.resolve_query("霉霉")  # unrelated built-ins survive
+    assert "周杰倫" in index.resolve_query("Jay Chou")  # built-in canonical aliases survive
+    assert "Taylor Swift" in index.resolve_query("霉霉")  # unrelated built-ins survive
 
     path.write_text('{"artists":{"周杰伦":["周同学"]}}', encoding="utf-8")
     await index.refresh()
@@ -338,7 +346,7 @@ async def test_custom_aliases_reload_merge_and_remove_without_restart(library, t
     path.write_text("{}", encoding="utf-8")
     await index.refresh()
     assert index.resolve_query("周同学") == ["周同学"]
-    assert "晴天" in index.resolve_query("Jay Chou")
+    assert "周杰倫" in index.resolve_query("Jay Chou")
 
 
 @pytest.mark.asyncio
@@ -358,7 +366,7 @@ async def test_invalid_custom_aliases_keep_last_complete_snapshot(library, tmp_p
     with pytest.raises(IndexerError):
         await index.refresh()
     assert index.status()["last_sync"] == previous
-    assert "晴天" in index.resolve_query("杰伦同学")
+    assert "周杰倫" in index.resolve_query("杰伦同学")
 
 
 @pytest.mark.asyncio

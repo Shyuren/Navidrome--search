@@ -20,7 +20,7 @@ class RecordingIndex:
         return [term, "晴天"]
 
 
-@pytest.mark.parametrize("query", ["", "  \t\n", "　"])
+@pytest.mark.parametrize("query", ["", "  \t\n", "　", '""', '"  \t　"', '  ""  '])
 @pytest.mark.parametrize("path", ["/rest/search", "/rest/search2.view", "/rest/search3"])
 @pytest.mark.parametrize("method", ["GET", "POST"])
 async def test_empty_subsonic_search_never_uses_resolver(path, method, query):
@@ -40,15 +40,21 @@ async def test_empty_subsonic_search_never_uses_resolver(path, method, query):
     assert response.content == b"original"
     assert response.headers["etag"] == '"unchanged"'
     assert len(calls) == 1
+    if method == "GET":
+        assert calls[0].url.params["query"] == query
+    else:
+        from urllib.parse import parse_qs
+        assert parse_qs(calls[0].content.decode(), keep_blank_values=True)["query"] == [query]
+        assert calls[0].url.params["query"] == "qt"
     assert index.calls == []
 
 
 @pytest.mark.parametrize(("entity", "field"), [("song", "title"), ("artist", "name"),
                                                 ("album", "name")])
 @pytest.mark.parametrize(("container", "term"), [
-    (None, ""), (None, " \t\n　"),
+    (None, ""), (None, " \t\n　"), (None, '""'), (None, ' " \t　" '),
     *[(container, term) for container in ("filter", "_filter")
-      for term in ("", " \t\n　", None, False, 42, [])],
+      for term in ("", " \t\n　", '""', '" \t　"', None, False, 42, [])],
 ])
 async def test_empty_or_invalid_native_term_never_uses_resolver(entity, field, container, term):
     index = RecordingIndex()

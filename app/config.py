@@ -35,15 +35,21 @@ class Settings:
 
     @classmethod
     def from_env(cls):
+        def value(name, default):
+            raw = os.getenv(name)
+            # Keep meaningful whitespace in credentials/paths; only wholly
+            # empty values fall back, as with Compose's ${VAR:-default}.
+            return raw if raw is not None and raw.strip() else str(default)
+
         return cls(
-            navidrome_url=os.getenv("NAVIDROME_URL", cls.navidrome_url),
-            navidrome_user=os.getenv("NAVIDROME_USER", ""),
-            navidrome_password=os.getenv("NAVIDROME_PASSWORD", ""),
-            index_refresh_seconds=float(os.getenv("INDEX_REFRESH_SECONDS", "300")),
-            request_timeout_seconds=float(os.getenv("REQUEST_TIMEOUT_SECONDS", "60")),
-            max_search_results=int(os.getenv("MAX_SEARCH_RESULTS", "5000")),
-            max_query_variants=int(os.getenv("MAX_QUERY_VARIANTS", "8")),
-            index_db_path=os.getenv("INDEX_DB_PATH", cls.index_db_path),
-            custom_aliases_path=os.getenv("CUSTOM_ALIASES_PATH", ""),
-            max_concurrent_searches=int(os.getenv("MAX_CONCURRENT_SEARCHES", "4")),
+            navidrome_url=value("NAVIDROME_URL", cls.navidrome_url),
+            navidrome_user=value("NAVIDROME_USER", cls.navidrome_user),
+            navidrome_password=value("NAVIDROME_PASSWORD", cls.navidrome_password),
+            index_refresh_seconds=float(value("INDEX_REFRESH_SECONDS", cls.index_refresh_seconds)),
+            request_timeout_seconds=float(value("REQUEST_TIMEOUT_SECONDS", cls.request_timeout_seconds)),
+            max_search_results=int(value("MAX_SEARCH_RESULTS", cls.max_search_results)),
+            max_query_variants=int(value("MAX_QUERY_VARIANTS", cls.max_query_variants)),
+            index_db_path=value("INDEX_DB_PATH", cls.index_db_path),
+            custom_aliases_path=value("CUSTOM_ALIASES_PATH", cls.custom_aliases_path),
+            max_concurrent_searches=int(value("MAX_CONCURRENT_SEARCHES", cls.max_concurrent_searches)),
         )

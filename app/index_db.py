@@ -8,15 +8,19 @@ indexer, including cancellation cleanup. All other connections are thread-local.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from contextlib import closing
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from itertools import groupby
 from pathlib import Path
 
-_SCHEMA_VERSION = 1
+_LOGGER = logging.getLogger(__name__)
+_SCHEMA_VERSION = 2
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS index_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -44,7 +48,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entity_fts USING fts5(
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS entity_short_fts USING fts5(
     short_terms, kind, content='entities', content_rowid='id',
-    tokenize='unicode61 remove_diacritics 0'
+    tokenize='unicode61 remove_diacritics 0', detail=column
 );
 CREATE TABLE IF NOT EXISTS artists (
     id TEXT PRIMARY KEY,
@@ -77,10 +81,23 @@ def _short_token(value: str) -> str:
 
 
 def _short_terms(forms: Sequence[str]) -> str:
-    return " ".join(dict.fromkeys(
-        _short_token(form[start:start + size])
-        for form in forms for size in (1, 2) for start in range(len(form) - size + 1)
-    ))
+    tokens: dict[str, None] = {}
+    for form in forms:
+        # Latin/pinyin runs need only a two-character prefix. Keep sliding
+        # windows for CJK (including mixed-script names), never lone ASCII.
+        for latin, characters in groupby(
+            form, key=lambda character: character.isascii()
+            or "LATIN" in unicodedata.name(character, ""),
+        ):
+            text = "".join(characters)
+            if latin:
+                if len(text) >= 2:
+                    tokens[_short_token(text[:2])] = None
+            else:
+                for size in (1, 2):
+                    for start in range(len(text) - size + 1):
+                        tokens[_short_token(text[start:start + size])] = None
+    return " ".join(tokens)
 
 
 class IndexDatabase:
@@ -88,15 +105,64 @@ class IndexDatabase:
         self.path = Path(path)
         self.source_key = source_key
         self._initialized = False
-        self._initialization_lock = threading.Lock()
+        self._initialization_lock = threading.RLock()
+        self._local = threading.local()
+        self._readers: list[tuple[sqlite3.Connection, threading.Lock]] = []
 
-    def connect(self, *, writer: bool = False) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=1, check_same_thread=not writer)
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA cache_size=-8192")
-        if writer:
-            connection.execute("PRAGMA synchronous=NORMAL")
+    def connect(self, *, writer: bool = False, readonly: bool = False) -> sqlite3.Connection:
+        path = self.path.resolve().as_uri() + "?mode=ro" if readonly else self.path
+        # Cached readers stay on their owning thread; cross-thread access is
+        # enabled only so close/rebuild can reclaim idle worker connections.
+        connection = sqlite3.connect(path, timeout=15, uri=readonly,
+                                     check_same_thread=not (writer or readonly))
+        try:
+            connection.execute("PRAGMA busy_timeout=15000")
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA cache_size=-8192")
+            if readonly:
+                connection.execute("PRAGMA query_only=ON")
+            if writer:
+                connection.execute("PRAGMA synchronous=NORMAL")
+        except BaseException:
+            connection.close()
+            raise
         return connection
+
+    def _close_readers(self) -> None:
+        # Caller holds the lifecycle lock. Independent readers do not share a
+        # query lock; closing waits for each in-flight transaction to finish.
+        for connection, lock in self._readers:
+            with lock:
+                connection.close()
+        self._readers.clear()
+        self._local = threading.local()
+
+    def close(self) -> None:
+        with self._initialization_lock:
+            self._close_readers()
+            self._initialized = False
+
+    @contextmanager
+    def _reader(self):
+        with self._initialization_lock:
+            self.initialize()
+            reader = getattr(self._local, "reader", None)
+            if reader is None:
+                reader = (self.connect(readonly=True), threading.Lock())
+                self._local.reader = reader
+                self._readers.append(reader)
+            connection, lock = reader
+            lock.acquire()
+        try:
+            connection.execute("BEGIN")
+            yield connection
+        finally:
+            try:
+                # In particular, early returns and failed MATCH queries must
+                # release the WAL snapshot before this connection is reused.
+                connection.rollback()
+            finally:
+                lock.release()
 
     def initialize(self) -> None:
         # Existing databases need no traversal, count(*) or in-memory rebuild.
@@ -106,10 +172,18 @@ class IndexDatabase:
             if self._initialized:
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with closing(self.connect()) as connection:
+            connection = self.connect()
+            try:
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
                 if version not in (0, _SCHEMA_VERSION):
-                    raise sqlite3.DatabaseError("Unsupported search index schema version")
+                    _LOGGER.warning("Search index schema version %d does not match %d; "
+                                    "rebuilding an empty index", version, _SCHEMA_VERSION)
+                    connection.close()
+                    self._close_readers()
+                    for suffix in ("", "-wal", "-shm"):
+                        Path(str(self.path) + suffix).unlink(missing_ok=True)
+                    connection = self.connect()
+                    version = 0
                 if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                     raise sqlite3.DatabaseError("Search index requires SQLite WAL mode")
                 if version == 0:
@@ -121,6 +195,8 @@ class IndexDatabase:
                     except BaseException:
                         connection.rollback()
                         raise
+            finally:
+                connection.close()
             self._initialized = True
 
     def _state(self, connection: sqlite3.Connection) -> dict:
@@ -135,18 +211,15 @@ class IndexDatabase:
         }
 
     def status(self) -> dict:
-        self.initialize()
-        with closing(self.connect()) as connection:
+        with self._reader() as connection:
             return self._state(connection)
 
     def resolve(self, raw_query: str, forms: Sequence[str], *, limit: int, kind: str | None) -> list[str]:
-        self.initialize()
         result = [raw_query]
         seen = {raw_query}
         candidate_limit = min(max(limit * 4, 32), 256)
-        with closing(self.connect()) as connection:
-            # Pin the readiness check and both lookup phases to the same version.
-            connection.execute("BEGIN")
+        # Pin the readiness check and both lookup phases to the same version.
+        with self._reader() as connection:
             if not self._state(connection)["ready"]:
                 return result
             scope = " AND e.kind=?" if kind in {"artists", "albums"} else ""
@@ -165,9 +238,9 @@ class IndexDatabase:
                     result.append(name)
 
             def collect(matches: list) -> None:
-                # A song-title match is always preferred to a shared artist or
-                # album. Metadata matches then supply bounded, indexed song joins.
-                if kind is None or kind == "songs":
+                # Only the native song endpoint needs artist/album matches
+                # expanded into titles. Subsonic can search those names itself.
+                if kind == "songs":
                     for _, entity_kind, name in matches:
                         if entity_kind == "songs":
                             append(name)

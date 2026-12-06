@@ -33,7 +33,9 @@ server {
 
     # No URI suffix in proxy_pass: keep the original path, query, method,
     # form body, Authorization/Cookie and Subsonic credentials.
-    location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/(?:song|artist|album)|healthz|readyz)/?$ {
+    # /readyz is private: probe proxy:4534 directly from localhost/internal
+    # networks only. Do not publish library counts through this public gateway.
+    location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/(?:song|artist|album)|healthz)/?$ {
         proxy_pass http://navidrome_search;
     }
 

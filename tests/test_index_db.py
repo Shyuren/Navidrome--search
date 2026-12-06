@@ -1,0 +1,209 @@
+"""Short-index size bounds and cached SQLite reader lifecycle."""
+
+import logging
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from app.index_db import IndexDatabase, _short_terms, _short_token
+from app.indexer import SearchIndexer
+from tests.index_helpers import seed_index
+
+
+@pytest.mark.parametrize("form", ["a", "Z", "7", "*", '"', "'"])
+def test_short_index_omits_single_ascii_characters(form):
+    assert _short_terms([form]) == ""
+
+
+@pytest.mark.parametrize("form", ["qingtian", "love story", "lovestory", "étoile"])
+def test_latin_short_terms_only_store_two_character_prefix(form):
+    assert _short_terms([form]).split() == [_short_token(form[:2])]
+
+
+def test_short_index_preserves_cjk_windows_and_mixed_script_prefixes():
+    terms = set(_short_terms(["晴天", "晴天", "東京の夜", "hello世界"]).split())
+    assert terms == {_short_token(term) for term in (
+        "晴", "天", "晴天", "東", "京", "の", "夜", "東京", "京の", "の夜",
+        "he", "世", "界", "世界",
+    )}
+    assert len(_short_terms(["a" * 10000]).split()) == 1
+
+
+def test_short_fts_uses_column_details_and_prefix_search(tmp_path):
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
+    try:
+        seed_index(index, [("Qingtian", "Artist", "Album"), ("東京の夜", "Artist", "Album")])
+        with closing(index._database.connect()) as connection:
+            schema = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE name='entity_short_fts'",
+            ).fetchone()[0]
+            assert "detail=column" in schema
+            connection.execute(
+                "INSERT INTO entity_short_fts(entity_short_fts, rank) VALUES('integrity-check', 1)",
+            )
+        assert "Qingtian" in index.resolve_query("qi", kind="songs")
+        assert index.resolve_query("ti", kind="songs") == ["ti"]
+        assert "東京の夜" in index.resolve_query("の夜", kind="songs")
+        assert "東京の夜" in index.resolve_query("夜", kind="songs")
+    finally:
+        index.close()
+
+
+def test_read_connections_reuse_cache_and_are_readonly(tmp_path, monkeypatch):
+    database = IndexDatabase(tmp_path / "index #?.db", "source")
+    database.initialize()
+    connects = []
+    original = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        connects.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    try:
+        assert database.status()["ready"] is False
+        assert database.resolve("qt", ("qt",), limit=8, kind=None) == ["qt"]
+        with database._reader() as connection:
+            assert connection.execute("PRAGMA query_only").fetchone() == (1,)
+            assert connection.execute("PRAGMA busy_timeout").fetchone() == (15000,)
+            assert connection.execute("PRAGMA cache_size").fetchone() == (-8192,)
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                connection.execute("DELETE FROM index_state")
+            # URI mode=ro also protects the file if query_only is turned off.
+            connection.execute("PRAGMA query_only=OFF")
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                connection.execute("DELETE FROM index_state")
+        assert len(connects) == 1
+        assert connects[0]["timeout"] == 15
+        assert connects[0]["uri"] is True
+        assert not connection.in_transaction
+        with database._reader() as reused:
+            assert reused is connection
+    finally:
+        database.close()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
+
+
+def test_reader_failure_releases_snapshot_before_reuse(tmp_path):
+    database = IndexDatabase(tmp_path / "index.db", "source")
+    try:
+        with (pytest.raises(RuntimeError, match="failed query"),
+              database._reader() as connection):
+            connection.execute("SELECT * FROM index_state").fetchall()
+            raise RuntimeError("failed query")
+        assert not connection.in_transaction
+        assert database.status()["ready"] is False
+        with database._reader() as reused:
+            assert reused is connection
+    finally:
+        database.close()
+
+
+def test_workers_reuse_independent_readers_without_serializing_queries(tmp_path):
+    database = IndexDatabase(tmp_path / "index.db", "source")
+    barrier = threading.Barrier(2, timeout=5)
+
+    def read():
+        with database._reader() as connection:
+            barrier.wait()  # Both transactions must be able to run at once.
+            assert connection.execute("SELECT count(*) FROM entities").fetchone() == (0,)
+        assert database.status()["ready"] is False
+        with database._reader() as reused:
+            assert reused is connection
+            barrier.wait()
+        return connection
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(read) for _ in range(2)]
+            connections = [future.result(timeout=10) for future in futures]
+        assert connections[0] is not connections[1]
+        assert len(database._readers) == 2
+    finally:
+        database.close()
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+    assert database._readers == []
+    # Closing invalidates thread locals; reopening obtains a fresh connection.
+    assert database.status()["ready"] is False
+    database.close()
+
+
+def test_close_waits_for_active_reader(tmp_path):
+    database = IndexDatabase(tmp_path / "index.db", "source")
+    entered, closing_started, gate = threading.Event(), threading.Event(), threading.Event()
+
+    def read():
+        with database._reader() as connection:
+            entered.set()
+            assert gate.wait(5)
+            assert connection.execute("SELECT 1").fetchone() == (1,)
+        return connection
+
+    def close():
+        closing_started.set()
+        database.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reader = pool.submit(read)
+        try:
+            assert entered.wait(5)
+            closer = pool.submit(close)
+            assert closing_started.wait(5)
+            with pytest.raises(TimeoutError):
+                closer.result(timeout=0.05)
+        finally:
+            gate.set()
+        connection = reader.result(timeout=5)
+        closer.result(timeout=5)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("version", [1, 99])
+def test_schema_mismatch_rebuilds_empty_database_and_removes_sidecars(tmp_path, monkeypatch,
+                                                                    caplog, version):
+    path = tmp_path / "index.db"
+    index = SearchIndexer("http://upstream", db_path=path)
+    seed_index(index, [("晴天", "周杰倫", "葉惠美")])
+    assert index.status()["ready"] is True
+    reader = index._database._local.reader[0]
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE old_schema_marker (value TEXT)")
+        connection.execute(f"PRAGMA user_version={version}")
+    removed = []
+    unlink = Path.unlink
+
+    def record_unlink(target, **kwargs):
+        removed.append(target)
+        return unlink(target, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", record_unlink)
+    index._database._initialized = False
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.index_db"):
+            index._database.initialize()
+        assert removed == [path, Path(str(path) + "-wal"), Path(str(path) + "-shm")]
+        assert f"schema version {version} does not match 2" in caplog.text
+        assert "rebuilding an empty index" in caplog.text
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            reader.execute("SELECT 1")
+        assert index.status()["ready"] is False
+        assert index.status()["counts"] == {"songs": 0, "artists": 0, "albums": 0}
+        assert index.status()["last_sync"] is None
+        assert index.resolve_query("qt") == ["qt"]
+        with closing(sqlite3.connect(path)) as connection:
+            assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+            assert connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='old_schema_marker'",
+            ).fetchone() is None
+        seed_index(index, [("晴天", "周杰倫", "葉惠美")])
+        assert "晴天" in index.resolve_query("qt")
+    finally:
+        index.close()
