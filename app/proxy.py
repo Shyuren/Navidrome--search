@@ -266,7 +266,11 @@ def create_app(settings=None, *, indexer=None, transport=None):
                                        refresh_interval=settings.index_refresh_seconds,
                                        custom_aliases_path=settings.custom_aliases_path,
                                        db_path=settings.index_db_path,
-                                       max_query_variants=settings.max_query_variants)
+                                       max_query_variants=settings.max_query_variants,
+                                       page_size=settings.sync_page_size,
+                                       page_delay_ms=settings.sync_page_delay_ms,
+                                       full_reconcile_hours=settings.full_reconcile_hours,
+                                       navidrome_db_path=settings.navidrome_db_path)
 
     @asynccontextmanager
     async def lifespan(app):

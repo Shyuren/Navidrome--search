@@ -18,6 +18,10 @@ class Settings:
     index_db_path: str = "/data/search_index.db"
     custom_aliases_path: str = ""
     max_concurrent_searches: int = 4
+    sync_page_size: int = 500
+    sync_page_delay_ms: int = 0
+    full_reconcile_hours: float = 24
+    navidrome_db_path: str = ""
 
     def __post_init__(self):
         url = urlsplit(self.navidrome_url)
@@ -30,6 +34,12 @@ class Settings:
             raise ValueError("Refresh interval and request timeout must be positive and finite")
         if min(self.max_search_results, self.max_query_variants, self.max_concurrent_searches) < 1:
             raise ValueError("Search limits must be positive")
+        if type(self.sync_page_size) is not int or self.sync_page_size <= 0:
+            raise ValueError("SYNC_PAGE_SIZE must be a positive integer")
+        if type(self.sync_page_delay_ms) is not int or self.sync_page_delay_ms < 0:
+            raise ValueError("SYNC_PAGE_DELAY_MS must be a nonnegative integer")
+        if not math.isfinite(self.full_reconcile_hours) or self.full_reconcile_hours <= 0:
+            raise ValueError("FULL_RECONCILE_HOURS must be positive and finite")
         if not self.index_db_path.strip() or self.index_db_path == ":memory:":
             raise ValueError("INDEX_DB_PATH must be a persistent SQLite file")
 
@@ -52,4 +62,8 @@ class Settings:
             index_db_path=value("INDEX_DB_PATH", cls.index_db_path),
             custom_aliases_path=value("CUSTOM_ALIASES_PATH", cls.custom_aliases_path),
             max_concurrent_searches=int(value("MAX_CONCURRENT_SEARCHES", cls.max_concurrent_searches)),
+            sync_page_size=int(value("SYNC_PAGE_SIZE", cls.sync_page_size)),
+            sync_page_delay_ms=int(value("SYNC_PAGE_DELAY_MS", cls.sync_page_delay_ms)),
+            full_reconcile_hours=float(value("FULL_RECONCILE_HOURS", cls.full_reconcile_hours)),
+            navidrome_db_path=value("NAVIDROME_DB_PATH", cls.navidrome_db_path),
         )

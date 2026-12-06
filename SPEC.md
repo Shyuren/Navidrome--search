@@ -12,11 +12,16 @@ Python 3.11+、FastAPI、httpx 实现轻量透明反向代理，部署于 Navidr
 - 兼容旧版 `searchResult/match`、`offset/count` 与新版搜索各类结果分页；保留调用者的格式参数与认证参数。
 - `SearchIndexer.resolve_query(raw_query, *, kind=None) -> list[str]` 同步返回原查询与有限个真实元数据候选，支持按歌曲、歌手、专辑分类；`kind=None` 直接收集命中的歌曲、歌手、专辑原名，仅网页 `kind="songs"` 按需将歌手 / 专辑展开为单曲名，避免大曲库歌手原名被挤出候选。模块级 `resolve_query(raw_query)` 由 `set_default_indexer` 绑定运行实例。ASGI 在线程中执行同步查询，避免 SQLite 阻塞事件循环。
 - 每次增强查询仍使用调用者凭据访问上游。Subsonic `search2` / `search3` 每组扩词回源请求 `min(max_search_results, group_offset + group_count)` 条，从零开始，未指定 Count 默认为 20。按 ID 合并、去重并应用原分页，增强失败返回原始结果；本地索引不直接向调用者返回曲目记录。
-- 后台以独立索引账号遍历 Subsonic `getArtists` / `getArtist` / `getAlbum`，用 zhconv、pypinyin、JSON 别名生成检索词，保存在 SQLite FTS5 数据库，不再常驻全库歌曲列表或 Python 倒排索引。支持简繁、常见日文汉字归一化、全拼和首字母；拼音先统一简体再按词组生成。
+- 后台以独立索引账号同步元数据，默认通过 HTTP：先调用 Subsonic `getScanStatus`，来源匹配的完整索引在 `lastScan` / `count` 均未变化、别名未变化、没有待续传任务且未到全量对账周期时跳过同步，状态回到 `idle`。上游扫描中或报告扫描错误时延后同步；扫描标记不可用时保守执行全量，禁用偏移续传。同步结束再次校验扫描标记，变化时保留批次并重试，不清理旧代次。
+- 优先通过 `/auth/login` 获取原生令牌，以 `X-ND-Authorization: Bearer ...` 调用 `/api/artist`、`/api/album`、`/api/song`，使用 `_start` / `_end`、`_sort=updated_at`、`_order=DESC` 分页，并接收刷新令牌。增量按各类实体的上次成功 `updatedAt` 水位截断，同时间戳边界全部重读，严格更旧时停止；缺少时间戳的实体类别全量遍历。原生登录不可用时自动回退 Subsonic `getArtists` / `getArtist` / `getAlbum` 全量遍历，原生元数据接口返回 404 / 405 / 501 也会回退；分页读取的其他错误保留进度并重试，避免故障被误判为空库。
+- `SYNC_PAGE_SIZE=500` 控制原生页大小，`SYNC_PAGE_DELAY_MS=0` 控制页间毫秒延时（Subsonic 为歌曲批次间延时），`FULL_RECONCILE_HOURS=24` 控制周期全量对账；页大小与对账周期须为正，延时为非负整数，空白环境值回退默认值。`SyncSource.synchronize(writer)` 为可插拔数据源接口；`NAVIDROME_DB_PATH` 默认空，预留未来同机只读适配器，当前未配置时 DEBUG 日志说明使用 HTTP，配置但适配器不可用时告警并回退 HTTP，不打开或修改 Navidrome 数据库。
+- 用 zhconv、pypinyin、JSON 别名生成检索词，保存在 SQLite FTS5 数据库，不常驻全库歌曲列表或 Python 倒排索引。支持简繁、常见日文汉字归一化、全拼和首字母；拼音先统一简体再按词组生成。
 - `INDEX_DB_PATH` 默认 `/data/search_index.db`，须为可写的持久化文件路径；Compose 挂载独立的 `search-index-data:/data` 卷，镜像以 UID / GID `10001:10001` 运行。WAL 要求持久化整个目录，包括 `-wal` / `-shm` 文件；每份数据库仅由一个代理进程维护。
-- 每次完整同步使用一个 WAL 事务，最多每 500 首在线程中批量写入；歌曲按上游 ID 去重，歌手 / 专辑按遍历到的有效实体 ID 统计。元数据、检索词、统计和 UTC 同步时间一起提交，失败或取消全部回滚，读请求在刷新期间使用上一版完整索引。`CUSTOM_ALIASES_PATH` 每次刷新重新读取，与内置别名合并后随本次索引原子提交。
+- 每批最多 500 条在线程中 upsert 并提交 WAL 事务，元数据、检索词和本轮游标一起持久化；失败 / 取消只回滚未提交批次。来源、数据源、扫描标记、页大小、别名指纹、全量标记和基准水位匹配才续传，扫描标记不可用则从头幂等重读。歌曲按上游 ID upsert，不逐首执行冗余存在性查询；缺少 ID / 空白标题的歌曲跳过，Subsonic 子项计数偏差记录汇总告警，不输出原始脏记录或上游自由文本。
+- 成功遍历后才按 generation 分批删除全量对账中未见的歌曲 / 歌手 / 专辑，并清理无引用检索实体；清理游标同样持久化，按主键范围推进，避免反复扫描大表。增量只检查引用变更触发器收集的孤立候选。修改 / 删除 `entities` 前先用旧文本向两个外部内容 FTS5 表写入 `'delete'` 命令，再修改源行及精确词表，整个批次保持一致。
+- 首次完整成功前仍未就绪；已有索引的读者逐批看到已提交变更，失败不恢复到整轮开始时的快照。计数、UTC `last_sync` 和成功水位只在整轮完成后更新。别名每轮重读，变化时强制全量并逐批更新；失败保留已提交批次与待重试进度。删除和旧名称回收依赖成功结束的对账。
 - 启动仅初始化或打开数据库，不遍历已有曲库、不请求上游；同上游 URL、同索引账号的完整数据库可立即复用，来源以 SHA-256 指纹绑定，不保存密码或认证令牌。后台首次刷新异步执行；无索引凭据时不自动同步，仍可读取来源匹配的已有索引。数据库不可用时存活和搜索透传不受影响，后续访问或刷新会重试。
-- SQLite 连接超时为 15 秒，设置 `busy_timeout=15000` 和每连接 8 MiB 页缓存；读路径通过 `threading.local()` 复用独立的只读连接（`mode=ro`、`query_only=ON`），读事务结束即释放快照，关闭 / 重建数据库时等待在途读取完成并回收全部缓存连接。结构版本为 2；可读取但版本不匹配的旧库记录警告后删除索引文件及 `-wal` / `-shm` 并自动重建空库，等待后台同步恢复增强。无法打开的损坏库保留，不阻断代理存活或透传。
+- SQLite 连接超时为 15 秒，设置 `busy_timeout=15000` 和每连接 8 MiB 页缓存；读路径通过 `threading.local()` 复用独立的只读连接（`mode=ro`、`query_only=ON`），读事务结束即释放快照，关闭 / 重建数据库时等待在途读取完成并回收全部缓存连接。结构版本为 3；可读取但版本不匹配的旧库记录警告后删除索引文件及 `-wal` / `-shm` 并自动重建空库，等待后台同步恢复增强。无法打开的损坏库保留，不阻断代理存活或透传。
 - 查询先做 B-tree 精确匹配，再做 FTS5 trigram 子串检索并按 BM25 排序；1–2 字符使用 `detail=column` 的编码短词 FTS5 索引，不退回全表 `LIKE` 扫描。短词索引跳过单个 ASCII 字符，拉丁 / 拼音片段仅保留开头 2 字符前缀，中日韩等非拉丁片段保留 1–2 字符滑动窗口；精确匹配不受影响，3 字符及以上保留子串检索。默认 `MAX_QUERY_VARIANTS=8`，包含原查询；单个 ASCII 英文字母不增强。
 - 搜索识别与查询解析统一剥离首尾成对双引号及外围空白；空查询、剥离后为空白（如客户端全库同步的 `query=""`）、超过 256 字符的原查询或超过 64 KiB 的 POST 表单原样透传，不占增强并发名额、不查 FTS5；每个搜索响应最多缓冲 16 MiB，各类合并结果默认最多 5000 条。`MAX_CONCURRENT_SEARCHES` 默认 4，先限制活跃查询解析 / 增强搜索，再限制全局候选请求及响应读取；满载时只透传原始搜索。其余边界见 README。
 - `/healthz` 提供不依赖上游或索引就绪的 GET / HEAD 存活检查，镜像用它执行 `HEALTHCHECK`。`GET /readyz` 及 `/readyz/` 仅查询本地状态，返回 `ready`、实体计数、`last_sync` 和 `sync_status`；有来源匹配的完整索引时为 200，否则为 503。刷新中或刷新失败仍可使用旧索引。Nginx / Caddy 默认公网规则仅分流 `/healthz`；`/readyz` 仅供本机或内网探针直接调用代理，避免暴露曲库规模。
@@ -28,12 +33,12 @@ Python 3.11+、FastAPI、httpx 实现轻量透明反向代理，部署于 Navidr
 
 - `app/proxy.py`：FastAPI lifespan、透明反代、搜索拦截和结果合并。
 - `app/config.py`：环境变量配置与校验。
-- `app/indexer.py`：Subsonic 元数据同步、简繁 / 拼音 / 别名检索词生成及刷新生命周期。
-- `app/index_db.py`：SQLite FTS5 持久化、WAL 原子刷新、来源隔离与有界候选检索。
+- `app/indexer.py`：变更检测、原生分页 / 增量与 Subsonic 回退、数据源接口、检索词生成及刷新生命周期。
+- `app/index_db.py`：SQLite FTS5 持久化、批次 WAL 提交 / 续传、generation 清理、来源隔离与有界候选检索。
 - `app/aliases.json`：常见日欧美歌手及歌名的中文别名。
 - `docker-compose.dev.yml`：Navidrome 测试服务，仅绑定 `127.0.0.1:14533`。
 - `scripts/gen_mock_music.py`：用 lameenc 与 mutagen 生成五首一秒静音 MP3，包含中日英文 ID3。
-- `tests/`：索引、代理和音频生成测试；`test_persistent_index.py` 覆盖数据库复用、来源隔离、WAL 读取一致性、失败 / 取消回滚、FTS5 和就绪探针。
+- `tests/`：索引、代理和音频生成测试；`test_incremental_sync.py` 覆盖扫描跳过、原生分页 / 增量边界、失败 / 重启续传、回退、脏数据、generation 清理与双 FTS5 完整性；持久化测试覆盖复用、来源隔离、批次可见性、取消和就绪探针。
 - `Dockerfile` / `docker-compose.yml`：非 root 代理镜像和服主部署示例。
 - `deploy/nginx.conf.example` / `deploy/Caddyfile.example`：仅搜索走代理、其他请求直连 Navidrome 的分流配置。
 

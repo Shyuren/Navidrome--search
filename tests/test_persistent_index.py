@@ -66,7 +66,7 @@ async def test_other_upstream_or_index_account_cannot_reuse_stale_terms(library,
     assert "晴天" in index.resolve_query("qt")
 
 
-async def test_new_reader_sees_old_committed_library_during_refresh(library, index, monkeypatch):
+async def test_new_reader_sees_committed_batches_during_refresh(library, index, monkeypatch):
     monkeypatch.setattr(module, "_WRITE_BATCH_SIZE", 1)
     await index.refresh()
     before = index.status()
@@ -81,7 +81,7 @@ async def test_new_reader_sees_old_committed_library_during_refresh(library, ind
         assert reopened.status()["last_sync"] == before["last_sync"]
         assert index.status()["sync_status"] == "syncing"
         assert "晴天" in reopened.resolve_query("qingtian")
-        assert reopened.resolve_query("xinbiaoti") == ["xinbiaoti"]
+        assert "新标题" in reopened.resolve_query("xinbiaoti")
         library["gate"].set()
         await asyncio.wait_for(task, 2)
         assert "新标题" in reopened.resolve_query("xinbiaoti")
@@ -92,7 +92,7 @@ async def test_new_reader_sees_old_committed_library_during_refresh(library, ind
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_failed_and_cancelled_refresh_roll_back_written_batches(library, index, monkeypatch):
+async def test_failed_and_cancelled_refresh_retain_committed_batches(library, index, monkeypatch):
     monkeypatch.setattr(module, "_WRITE_BATCH_SIZE", 1)
     await index.refresh()
     before = index.status()
@@ -108,7 +108,8 @@ async def test_failed_and_cancelled_refresh_roll_back_written_batches(library, i
         assert index.status()["sync_status"] == "cancelled"
         assert index.status()["last_sync"] == before["last_sync"]
         assert "晴天" in index.resolve_query("qingtian")
-        assert index.resolve_query("banchengpin") == ["banchengpin"]
+        assert "半成品" in index.resolve_query("banchengpin")
+        assert index._database.sync_state()["progress"] is not None
         library["gate"].set()
         library["failure"] = "api"
         with pytest.raises(IndexerError):
@@ -226,13 +227,15 @@ async def test_duplicate_song_ids_count_once(library, index):
     assert index.status()["counts"]["songs"] == 8
 
 
-async def test_missing_song_id_does_not_commit_incomplete_library(library, index):
+async def test_missing_song_id_is_skipped_without_aborting_sync(library, index, caplog):
     await index.refresh()
     before = index.status()["last_sync"]
     del library["albums"]["a1"]["song"][0]["id"]
-    with pytest.raises(IndexerError, match="missing id"):
+    with caplog.at_level(logging.WARNING, logger="app.indexer"):
         await index.refresh()
-    assert index.status()["last_sync"] == before
+    assert index.status()["last_sync"] != before
+    assert index.status()["counts"]["songs"] == 7
+    assert "invalid songs skipped=1" in caplog.text
 
 
 async def test_database_write_failure_keeps_last_complete_index(library, index, monkeypatch):

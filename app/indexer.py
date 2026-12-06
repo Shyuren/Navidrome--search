@@ -1,9 +1,8 @@
-"""Persistent, locally searched metadata from the Subsonic JSON API.
+"""Change-triggered, resumable metadata synchronization and local search.
 
-``base_url`` includes any deployment prefix. Traversal deliberately omits
-musicFolderId to fetch all folders visible to the indexing account. SQLite writes,
-normalization and alias loading run in workers; no full-library Python snapshot
-is retained. The synchronous resolver must also be called in a worker by ASGI.
+HTTP prefers native paginated APIs and falls back to Subsonic traversal. Sources
+share a batch/checkpoint writer so a future same-host readonly source can plug in.
+SQLite and normalization run in workers; no full-library snapshot is retained.
 """
 
 from __future__ import annotations
@@ -16,10 +15,12 @@ import math
 import re
 import secrets
 import unicodedata
+from collections import Counter
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 from pypinyin import Style, lazy_pinyin
@@ -122,12 +123,13 @@ def _objects(value: Any, label: str) -> list[dict[str, Any]]:
     return [_object(item, label) for item in value]
 
 
-def _complete_children(parent: dict[str, Any], key: str, count_key: str) -> list[dict[str, Any]]:
+def _complete_children(
+    parent: dict[str, Any], key: str, count_key: str, warnings: Counter,
+) -> list[dict[str, Any]]:
     children = _objects(parent.get(key, []), key)
     count = parent.get(count_key)
-    if count is not None and (isinstance(count, bool) or not isinstance(count, int)
-                              or count != len(children)):
-        raise IndexerError(f"Incomplete Subsonic {key}: count does not match metadata")
+    if count is not None and (type(count) is not int or count != len(children)):
+        warnings["count mismatches"] += 1
     return children
 
 
@@ -136,9 +138,145 @@ def _text(value: Any) -> str:
 
 
 def _identifier(value: Any, label: str) -> str:
-    if isinstance(value, bool) or not isinstance(value, (str, int)) or str(value) == "":
+    if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).strip():
         raise IndexerError(f"Invalid Subsonic {label}: missing id")
     return str(value)
+
+
+def _timestamp(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat(timespec="microseconds")
+    except ValueError:
+        return None
+
+
+class SyncSource(Protocol):
+    """Extension point: source-owned traversal, writer-owned durable checkpoints.
+
+    A future readonly navidrome.db adapter implements this interface, writes
+    bounded batches and updates writer.progress['cursor'] before commit_batch().
+    It must provide a stable change marker before supporting offset resumption.
+    """
+
+    name: str
+
+    async def synchronize(self, writer: IndexWriter) -> None: ...
+
+
+class NativeApiSource:
+    name = "navidrome"
+
+    def __init__(self, indexer: SearchIndexer, client: httpx.AsyncClient, token: str):
+        self.indexer = indexer
+        self.client = client
+        self.token = token
+        self._page_requested = False
+        self._totals: dict[str, int] = {}
+
+    async def _page(self, kind: str, offset: int) -> list[dict]:
+        if self._page_requested and self.indexer.page_delay_ms:
+            await asyncio.sleep(self.indexer.page_delay_ms / 1000)
+        self._page_requested = True
+        response = await self.client.get(
+            f"{self.indexer.base_url}/api/{kind[:-1]}",
+            headers={"X-ND-Authorization": f"Bearer {self.token}"},
+            params={"_start": offset, "_end": offset + self.indexer.page_size,
+                    "_sort": "updated_at", "_order": "DESC"},
+        )
+        response.raise_for_status()
+        refreshed = response.headers.get("x-nd-authorization", "")
+        if refreshed:
+            self.token = refreshed.removeprefix("Bearer ")
+        try:
+            page = response.json()
+        except ValueError as exc:
+            raise IndexerError("Native metadata endpoint returned invalid JSON") from exc
+        if not isinstance(page, list) or any(not isinstance(item, dict) for item in page):
+            raise IndexerError("Native metadata endpoint returned an invalid page")
+        if len(page) > self.indexer.page_size:
+            raise IndexerError("Native metadata endpoint ignored pagination")
+        total_header = response.headers.get("x-total-count")
+        if total_header is not None:
+            try:
+                total = int(total_header)
+            except ValueError as exc:
+                raise IndexerError("Native metadata endpoint returned an invalid total") from exc
+            if total < 0 or (kind in self._totals and total != self._totals[kind]):
+                raise IndexerError("Native metadata total changed during synchronization")
+            self._totals[kind] = total
+            if (offset + len(page) > total
+                    or (len(page) < self.indexer.page_size and offset + len(page) < total)):
+                raise IndexerError("Native metadata endpoint returned an incomplete page")
+        return page
+
+    async def synchronize(self, writer: IndexWriter) -> None:
+        progress = writer.progress
+        cursor = progress["cursor"]
+        for kind in ("artists", "albums", "songs"):
+            if cursor.get(f"{kind}_done"):
+                continue
+            offset = cursor.get(kind, 0)
+            cutoff = None if progress["full"] else progress["watermarks"].get(kind)
+            previous = cursor.get(f"{kind}_timestamp")
+            while True:
+                page = await self._page(kind, offset)
+                signature = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
+                if page and offset and signature == cursor.get(f"{kind}_page"):
+                    raise IndexerError("Native metadata endpoint repeated a page")
+                eligible = []
+                stopped = False
+                for record in page:
+                    stamp = _timestamp(record.get("updatedAt", record.get("updated_at")))
+                    if stamp is None:
+                        # Older native versions may omit updatedAt. Traverse this
+                        # kind fully on future runs rather than guessing a cutoff.
+                        cursor[f"{kind}_no_watermark"] = True
+                    elif previous is not None and stamp > previous:
+                        raise IndexerError("Native metadata is not ordered by updated_at DESC")
+                    if stamp is not None:
+                        previous = stamp
+                    # Inclusive boundary: identical timestamps can cross pages,
+                    # and an edit may retain the last successful timestamp.
+                    if cutoff is not None and stamp is not None and stamp < cutoff:
+                        stopped = True
+                        break
+                    eligible.append(record)
+                for start in range(0, len(eligible), _WRITE_BATCH_SIZE):
+                    batch = eligible[start:start + _WRITE_BATCH_SIZE]
+                    await _worker(writer.add_records, kind, batch)
+                    offset += len(batch)
+                    cursor[kind] = offset
+                    cursor[f"{kind}_page"] = signature
+                    for record in batch:
+                        stamp = _timestamp(record.get("updatedAt", record.get("updated_at")))
+                        if stamp is not None:
+                            high = progress["high_watermarks"].get(kind)
+                            progress["high_watermarks"][kind] = max(high or stamp, stamp)
+                            cursor[f"{kind}_timestamp"] = stamp
+                    await _worker(writer.commit_batch)
+                    self.indexer._log_progress(writer.song_count)
+                if stopped or len(page) < self.indexer.page_size:
+                    cursor[f"{kind}_done"] = True
+                    if cursor.get(f"{kind}_no_watermark"):
+                        progress["high_watermarks"].pop(kind, None)
+                    await _worker(writer.commit_batch)
+                    break
+
+
+class SubsonicApiSource:
+    name = "subsonic"
+
+    def __init__(self, indexer: SearchIndexer, client: httpx.AsyncClient):
+        self.indexer = indexer
+        self.client = client
+
+    async def synchronize(self, writer: IndexWriter) -> None:
+        await self.indexer._fetch_subsonic(writer, self.client)
 
 
 class SearchIndexer:
@@ -153,11 +291,19 @@ class SearchIndexer:
         custom_aliases_path: str | Path | None = None,
         db_path: str | Path = "/data/search_index.db",
         max_query_variants: int = 8,
+        page_delay_ms: int = 0,
+        full_reconcile_hours: float = 24,
+        navidrome_db_path: str | Path | None = None,
+        source: SyncSource | None = None,
     ) -> None:
         if not math.isfinite(refresh_interval) or refresh_interval <= 0:
             raise ValueError("refresh_interval must be positive and finite")
-        if page_size <= 0:
-            raise ValueError("page_size must be positive")
+        if type(page_size) is not int or page_size <= 0:
+            raise ValueError("page_size must be a positive integer")
+        if type(page_delay_ms) is not int or page_delay_ms < 0:
+            raise ValueError("page_delay_ms must be a nonnegative integer")
+        if not math.isfinite(full_reconcile_hours) or full_reconcile_hours <= 0:
+            raise ValueError("full_reconcile_hours must be positive and finite")
         if max_query_variants < 1:
             raise ValueError("max_query_variants must be positive")
         if not str(db_path).strip() or str(db_path) == ":memory:":
@@ -167,6 +313,12 @@ class SearchIndexer:
         self.password = password
         self.refresh_interval = refresh_interval
         self.page_size = page_size
+        self.page_delay_ms = page_delay_ms
+        self.full_reconcile_hours = full_reconcile_hours
+        self.navidrome_db_path = Path(navidrome_db_path) if navidrome_db_path else None
+        self._source = source
+        self._warnings: Counter = Counter()
+        self._next_progress = _PROGRESS_INTERVAL
         self.max_query_variants = max_query_variants
         self.custom_aliases_path = Path(custom_aliases_path) if custom_aliases_path else None
         # Do not persist usernames, passwords, tokens or upstream response bodies.
@@ -274,18 +426,114 @@ class SearchIndexer:
                 forms.update(dict.fromkeys(aliases.get(kind, {}).get(key, ())))
         return tuple(forms)
 
+    async def _scan_status(self, client: httpx.AsyncClient) -> dict | None:
+        try:
+            response = await self._request(client, "getScanStatus")
+        except (httpx.HTTPError, IndexerError) as exc:
+            _LOGGER.info("Scan status unavailable; using conservative full traversal (%s)",
+                         type(exc).__name__)
+            return None
+        status = response.get("scanStatus")
+        if not isinstance(status, dict):
+            return None
+        if status.get("scanning") is True:
+            raise IndexerError("Upstream scan is still running; retry after it finishes")
+        if status.get("error"):
+            raise IndexerError("Upstream reported an unsuccessful scan; retrying later")
+        last_scan, count = status.get("lastScan"), status.get("count")
+        if (not isinstance(last_scan, (str, int)) or isinstance(last_scan, bool)
+                or not str(last_scan).strip() or type(count) is not int or count < 0):
+            return None
+        return {"lastScan": last_scan, "count": count}
+
+    def _local_source(self) -> SyncSource | None:
+        # Intentionally reserved: do not read an unversioned live Navidrome DB.
+        # A future readonly adapter can be returned here or injected as source=.
+        if self.navidrome_db_path is None:
+            _LOGGER.debug("NAVIDROME_DB_PATH not configured; using HTTP API synchronization")
+        else:
+            _LOGGER.warning("Local Navidrome DB adapter unavailable; using HTTP API synchronization")
+        return None
+
+    async def _http_source(self, client: httpx.AsyncClient) -> SyncSource:
+        try:
+            response = await client.post(
+                f"{self.base_url}/auth/login",
+                json={"username": self.username, "password": self.password},
+            )
+            response.raise_for_status()
+            payload = response.json()
+            token = payload.get("token") if isinstance(payload, dict) else None
+            if not isinstance(token, str) or not token.strip():
+                raise IndexerError("Native login returned no token")
+            return NativeApiSource(self, client, token)
+        except (httpx.HTTPError, ValueError, IndexerError) as exc:
+            _LOGGER.info("Native login unavailable; falling back to Subsonic API (%s)",
+                         type(exc).__name__)
+            return SubsonicApiSource(self, client)
+
+    def _log_progress(self, count: int) -> None:
+        if count >= self._next_progress:
+            _LOGGER.info("Search index sync progress: %d songs", count)
+            self._next_progress = (count // _PROGRESS_INTERVAL + 1) * _PROGRESS_INTERVAL
+
     async def refresh(self) -> None:
-        """Stream a complete library into one transaction, rolling back failures."""
+        """Check for changes, then commit resumable metadata/FTS batches."""
         async with self._refresh_lock:
             self._sync_status = "syncing"
             writer = None
+            self._warnings.clear()
+            self._next_progress = _PROGRESS_INTERVAL
             try:
                 aliases = await _worker(self._load_aliases, self.custom_aliases_path)
-                writer = IndexWriter(self._database,
-                                     lambda kind, value: self._entity_forms(kind, value, aliases))
-                await _worker(writer.begin)
-                await self._fetch_library(writer)
-                counts = await _worker(writer.commit)
+                aliases_hash = hashlib.sha256(
+                    json.dumps(aliases, ensure_ascii=False, sort_keys=True).encode(),
+                ).hexdigest()
+                state = await _worker(self._database.sync_state)
+                async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0),
+                                             trust_env=False) as client:
+                    scan = await self._scan_status(client)
+                    last_full = state["last_full_sync"]
+                    due = (not last_full or datetime.now(UTC) - datetime.fromisoformat(last_full)
+                           >= timedelta(hours=self.full_reconcile_hours))
+                    aliases_changed = aliases_hash != state["aliases_hash"]
+                    if (scan is not None and scan == state["scan"] and state["ready"]
+                            and not due and not aliases_changed and not state["progress"]):
+                        self._sync_status = "idle"
+                        _LOGGER.info("Search index unchanged; skipping synchronization")
+                        return
+                    source = self._source or self._local_source() or await self._http_source(client)
+                    full = (not state["ready"] or due or aliases_changed or scan is None
+                            or source.name != "navidrome")
+                    writer = IndexWriter(self._database,
+                                         lambda kind, value: self._entity_forms(kind, value, aliases))
+                    options = {
+                        "backend": source.name, "scan": scan, "aliases_hash": aliases_hash,
+                        "page_size": self.page_size, "full": full,
+                        "watermarks": state["watermarks"],
+                    }
+                    await _worker(writer.begin, options)
+                    try:
+                        await source.synchronize(writer)
+                    except httpx.HTTPStatusError as exc:
+                        if (source.name != "navidrome"
+                                or exc.response.status_code not in {404, 405, 501}):
+                            raise
+                        _LOGGER.info("Native metadata API unavailable; falling back to Subsonic API")
+                        await _worker(writer.close)
+                        writer = IndexWriter(self._database,
+                                             lambda kind, value: self._entity_forms(kind, value, aliases))
+                        options.update(backend="subsonic", full=True)
+                        await _worker(writer.begin, options)
+                        await SubsonicApiSource(self, client).synchronize(writer)
+                    if scan is not None and await self._scan_status(client) != scan:
+                        raise IndexerError("Upstream scan changed during synchronization; retrying")
+                    # Enumeration completed: only now can stale generations go.
+                    writer.progress["enumerated"] = True
+                    await _worker(writer.commit_batch)
+                    while not await _worker(writer.cleanup_batch):
+                        pass
+                    counts = await _worker(writer.commit)
                 self._sync_status = "idle"
                 _LOGGER.info("Search index refreshed: %d songs, %d artists, %d albums",
                              counts["songs"], counts["artists"], counts["albums"])
@@ -297,59 +545,71 @@ class SearchIndexer:
                 raise
             finally:
                 if writer is not None:
+                    if writer.skipped_songs:
+                        self._warnings["invalid songs skipped"] += writer.skipped_songs
                     await _worker(writer.close)
+                if self._warnings:
+                    _LOGGER.warning("Search index metadata warnings: %s", "; ".join(
+                        f"{key}={count}" for key, count in sorted(self._warnings.items())
+                    ))
 
-    async def _fetch_library(self, writer: IndexWriter) -> None:
-        songs: list[tuple[str, str, str, str, str]] = []
-        seen_artists: set[str] = set()
-        seen_albums: set[str] = set()
-        next_progress = _PROGRESS_INTERVAL
-
-        async def flush() -> None:
-            nonlocal next_progress
-            if songs:
-                count = await _worker(writer.add_songs, songs)
-                songs.clear()
-                if count >= next_progress:
-                    _LOGGER.info("Search index sync progress: %d songs, %d artists, %d albums",
-                                 count, len(seen_artists), len(seen_albums))
-                    next_progress = (count // _PROGRESS_INTERVAL + 1) * _PROGRESS_INTERVAL
-
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0),
-                                     trust_env=False) as client:
-            response = await self._request(client, "getArtists")
-            artists = _object(response.get("artists"), "artists")
-            for group in _objects(artists.get("index", []), "artist indexes"):
-                for artist_ref in _objects(group.get("artist", []), "artists"):
-                    artist_id = _identifier(artist_ref.get("id"), "artist")
-                    if artist_id in seen_artists:
-                        continue
-                    seen_artists.add(artist_id)
-                    response = await self._request(client, "getArtist", id=artist_id)
-                    artist = _object(response.get("artist"), "artist")
-                    artist_name = _text(artist.get("name")) or _text(artist_ref.get("name"))
-                    await _worker(writer.add_artist, artist_id, artist_name)
-                    for album_ref in _complete_children(artist, "album", "albumCount"):
-                        album_id = _identifier(album_ref.get("id"), "album")
-                        if album_id in seen_albums:
-                            continue
-                        seen_albums.add(album_id)
-                        response = await self._request(client, "getAlbum", id=album_id)
-                        album = _object(response.get("album"), "album")
-                        album_name = _text(album.get("name")) or _text(album_ref.get("name"))
-                        album_artist = _text(album.get("artist")) or artist_name
-                        await _worker(writer.add_album, album_id, album_name, album_artist)
-                        for song in _complete_children(album, "song", "songCount"):
-                            title = _text(song.get("title"))
-                            if not title.strip():
-                                raise IndexerError("Invalid Subsonic song: missing title")
-                            song_id = _identifier(song.get("id"), "song")
-                            song_artist = _text(song.get("artist")) or album_artist
-                            song_album = _text(song.get("album")) or album_name
-                            songs.append((song_id, title, song_artist, song_album, album_artist))
-                            if len(songs) >= _WRITE_BATCH_SIZE:
-                                await flush()
-            await flush()
+    async def _fetch_subsonic(self, writer: IndexWriter, client: httpx.AsyncClient) -> None:
+        response = await self._request(client, "getArtists")
+        artists = _object(response.get("artists"), "artists")
+        artist_refs = {}
+        for group in _objects(artists.get("index", []), "artist indexes"):
+            for artist in _objects(group.get("artist", []), "artists"):
+                try:
+                    artist_refs[_identifier(artist.get("id"), "artist")] = artist
+                except IndexerError:
+                    self._warnings["invalid artists skipped"] += 1
+        cursor = writer.progress["cursor"]
+        resume = (cursor.get("artist", 0), cursor.get("album", 0), cursor.get("song", 0))
+        seen_albums = set()
+        for artist_offset, (artist_id, artist_ref) in enumerate(sorted(artist_refs.items())):
+            if artist_offset < resume[0]:
+                continue
+            response = await self._request(client, "getArtist", id=artist_id)
+            artist = _object(response.get("artist"), "artist")
+            artist_name = _text(artist.get("name")) or _text(artist_ref.get("name"))
+            await _worker(writer.add_artist, artist_id, artist_name)
+            album_refs = {}
+            for album in _complete_children(artist, "album", "albumCount", self._warnings):
+                try:
+                    album_refs[_identifier(album.get("id"), "album")] = album
+                except IndexerError:
+                    self._warnings["invalid albums skipped"] += 1
+            for album_offset, (album_id, album_ref) in enumerate(sorted(album_refs.items())):
+                if artist_offset == resume[0] and album_offset < resume[1]:
+                    continue
+                if album_id in seen_albums:
+                    continue
+                seen_albums.add(album_id)
+                response = await self._request(client, "getAlbum", id=album_id)
+                album = _object(response.get("album"), "album")
+                album_name = _text(album.get("name")) or _text(album_ref.get("name"))
+                album_artist = _text(album.get("artist")) or artist_name
+                await _worker(writer.add_album, album_id, album_name, album_artist)
+                records = _complete_children(album, "song", "songCount", self._warnings)
+                start = resume[2] if (artist_offset, album_offset) == resume[:2] else 0
+                size = min(self.page_size, _WRITE_BATCH_SIZE)
+                for offset in range(start, len(records), size):
+                    songs = [
+                        (song.get("id"), _text(song.get("title")),
+                         _text(song.get("artist")) or album_artist,
+                         _text(song.get("album")) or album_name, album_artist)
+                        for song in records[offset:offset + size]
+                    ]
+                    await _worker(writer.add_songs, songs)
+                    cursor.update(artist=artist_offset, album=album_offset, song=offset + len(songs))
+                    await _worker(writer.commit_batch)
+                    self._log_progress(writer.song_count)
+                    if self.page_delay_ms:
+                        await asyncio.sleep(self.page_delay_ms / 1000)
+                cursor.update(artist=artist_offset, album=album_offset + 1, song=0)
+                await _worker(writer.commit_batch)
+            cursor.update(artist=artist_offset + 1, album=0, song=0)
+            await _worker(writer.commit_batch)
 
     async def run(self) -> None:
         """Refresh immediately, then periodically; cancellation propagates to the caller."""

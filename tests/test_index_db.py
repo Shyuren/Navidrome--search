@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.index_db import IndexDatabase, _short_terms, _short_token
+from app.index_db import _SCHEMA_VERSION, IndexDatabase, _short_terms, _short_token
 from app.indexer import SearchIndexer
 from tests.index_helpers import seed_index
 
@@ -190,7 +190,7 @@ def test_schema_mismatch_rebuilds_empty_database_and_removes_sidecars(tmp_path, 
         with caplog.at_level(logging.WARNING, logger="app.index_db"):
             index._database.initialize()
         assert removed == [path, Path(str(path) + "-wal"), Path(str(path) + "-shm")]
-        assert f"schema version {version} does not match 2" in caplog.text
+        assert f"schema version {version} does not match {_SCHEMA_VERSION}" in caplog.text
         assert "rebuilding an empty index" in caplog.text
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             reader.execute("SELECT 1")
@@ -199,7 +199,7 @@ def test_schema_mismatch_rebuilds_empty_database_and_removes_sidecars(tmp_path, 
         assert index.status()["last_sync"] is None
         assert index.resolve_query("qt") == ["qt"]
         with closing(sqlite3.connect(path)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (_SCHEMA_VERSION,)
             assert connection.execute(
                 "SELECT name FROM sqlite_master WHERE name='old_schema_marker'",
             ).fetchone() is None

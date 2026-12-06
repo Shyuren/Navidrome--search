@@ -49,6 +49,10 @@ def library(monkeypatch):
     state["artists"] = artists
 
     async def handle(request):
+        if request.url.path == "/music/auth/login":
+            return httpx.Response(404)
+        if request.url.path == "/music/rest/getScanStatus.view":
+            return httpx.Response(200, json={"subsonic-response": {"status": "ok"}})
         state["requests"].append(request)
         assert request.url.path.startswith("/music/rest/")
         params = request.url.params
@@ -167,7 +171,7 @@ async def test_empty_and_unknown_queries_do_not_expand(library, index):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["api", "malformed_error", "json", "http", "timeout", "shape", "envelope", "missing_title", "incomplete"])
+@pytest.mark.parametrize("failure", ["api", "malformed_error", "json", "http", "timeout", "shape", "envelope"])
 async def test_failed_refresh_retains_snapshot(library, index, failure):
     await index.refresh()
     before = index.resolve_query("zjl")

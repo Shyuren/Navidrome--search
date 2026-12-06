@@ -1,13 +1,13 @@
 """Bounded-memory SQLite metadata storage and FTS5 candidate lookup.
 
-Each refresh uses one WAL transaction. Readers use independent connections and
-see the previous complete library until both metadata and search terms commit.
-Only the refresh writer crosses worker threads; its calls are serialized by the
-indexer, including cancellation cleanup. All other connections are thread-local.
+Metadata, FTS terms and resumable progress commit together in bounded WAL batches.
+Readers see complete batches; readiness and successful watermarks advance only
+when a sync finishes. Only the serialized writer crosses worker threads.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -18,9 +18,10 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import groupby
 from pathlib import Path
+from uuid import uuid4
 
 _LOGGER = logging.getLogger(__name__)
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS index_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -28,7 +29,16 @@ CREATE TABLE IF NOT EXISTS index_state (
     last_sync TEXT NOT NULL,
     songs INTEGER NOT NULL,
     artists INTEGER NOT NULL,
-    albums INTEGER NOT NULL
+    albums INTEGER NOT NULL,
+    last_full_sync TEXT,
+    scan TEXT,
+    watermarks TEXT NOT NULL DEFAULT '{}',
+    aliases_hash TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sync_progress (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    source_key TEXT NOT NULL,
+    payload TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS entities (
     id INTEGER PRIMARY KEY,
@@ -52,25 +62,62 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entity_short_fts USING fts5(
 );
 CREATE TABLE IF NOT EXISTS artists (
     id TEXT PRIMARY KEY,
-    entity_id INTEGER NOT NULL REFERENCES entities(id)
+    entity_id INTEGER NOT NULL REFERENCES entities(id),
+    generation TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS albums (
     id TEXT PRIMARY KEY,
     entity_id INTEGER NOT NULL REFERENCES entities(id),
-    artist_id INTEGER REFERENCES entities(id)
+    artist_id INTEGER REFERENCES entities(id),
+    generation TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS songs (
     id TEXT PRIMARY KEY,
     title_id INTEGER NOT NULL REFERENCES entities(id),
     artist_id INTEGER REFERENCES entities(id),
     album_id INTEGER REFERENCES entities(id),
-    album_artist_id INTEGER REFERENCES entities(id)
+    album_artist_id INTEGER REFERENCES entities(id),
+    generation TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS artists_entity ON artists(entity_id);
+CREATE INDEX IF NOT EXISTS albums_entity ON albums(entity_id);
+CREATE INDEX IF NOT EXISTS albums_artist ON albums(artist_id);
+CREATE INDEX IF NOT EXISTS artists_generation ON artists(generation);
+CREATE INDEX IF NOT EXISTS albums_generation ON albums(generation);
+CREATE INDEX IF NOT EXISTS songs_generation ON songs(generation);
 CREATE INDEX IF NOT EXISTS songs_title ON songs(title_id);
 CREATE INDEX IF NOT EXISTS songs_artist ON songs(artist_id);
 CREATE INDEX IF NOT EXISTS songs_album ON songs(album_id);
 CREATE INDEX IF NOT EXISTS songs_album_artist ON songs(album_artist_id);
+CREATE TABLE IF NOT EXISTS entity_gc (entity_id INTEGER PRIMARY KEY);
 """
+# Queue the OLD references only when metadata actually changes (generation-only
+# touches must not create a 450k-entry garbage queue on every reconciliation).
+for _table, _columns in (
+    ("songs", ("title_id", "artist_id", "album_id", "album_artist_id")),
+    ("albums", ("entity_id", "artist_id")), ("artists", ("entity_id",)),
+):
+    _enqueue = " ".join(
+        f"INSERT INTO entity_gc SELECT old.{column} WHERE old.{column} IS NOT NULL "
+        "ON CONFLICT(entity_id) DO NOTHING;"
+        for column in _columns
+    )
+    _changed = " OR ".join(f"old.{column} IS NOT new.{column}" for column in _columns)
+    _SCHEMA += (
+        f"CREATE TRIGGER IF NOT EXISTS {_table}_gc_update AFTER UPDATE ON {_table} "
+        f"WHEN {_changed} BEGIN {_enqueue} END;\n"
+        f"CREATE TRIGGER IF NOT EXISTS {_table}_gc_delete AFTER DELETE ON {_table} "
+        f"BEGIN {_enqueue} END;\n"
+    )
+
+
+_UNREFERENCED_ENTITY = " AND ".join(
+    f"NOT EXISTS (SELECT 1 FROM {table} r WHERE r.{column}=e.id)"
+    for table, columns in (
+        ("songs", ("title_id", "artist_id", "album_id", "album_artist_id")),
+        ("artists", ("entity_id",)), ("albums", ("entity_id", "artist_id")),
+    ) for column in columns
+)
 
 
 def _short_token(value: str) -> str:
@@ -214,6 +261,26 @@ class IndexDatabase:
         with self._reader() as connection:
             return self._state(connection)
 
+    def sync_state(self) -> dict:
+        """Private scheduling state; never exposed by readiness endpoints."""
+        with self._reader() as connection:
+            row = connection.execute(
+                "SELECT last_full_sync, scan, watermarks, aliases_hash FROM index_state "
+                "WHERE singleton=1 AND source_key=?", (self.source_key,),
+            ).fetchone()
+            progress = connection.execute(
+                "SELECT payload FROM sync_progress WHERE singleton=1 AND source_key=?",
+                (self.source_key,),
+            ).fetchone()
+            return {
+                **self._state(connection),
+                "last_full_sync": row[0] if row else None,
+                "scan": json.loads(row[1]) if row and row[1] else None,
+                "watermarks": json.loads(row[2]) if row else {},
+                "aliases_hash": row[3] if row else "",
+                "progress": json.loads(progress[0]) if progress else None,
+            }
+
     def resolve(self, raw_query: str, forms: Sequence[str], *, limit: int, kind: str | None) -> list[str]:
         result = [raw_query]
         seen = {raw_query}
@@ -291,7 +358,12 @@ class IndexDatabase:
 
 
 class IndexWriter:
-    """One bounded-cache writer, used sequentially through asyncio.to_thread."""
+    """Serialized, bounded writer with durable batch checkpoints.
+
+    Only the uncommitted batch rolls back on close. Successful watermarks and
+    readiness never advance until commit(); generation cleanup is deferred until
+    all source pages have been read successfully.
+    """
 
     def __init__(self, database: IndexDatabase, forms: Callable[[str, str], tuple[str, ...]]):
         self.database = database
@@ -299,15 +371,88 @@ class IndexWriter:
         self.connection: sqlite3.Connection | None = None
         self._entities: OrderedDict[tuple[str, str], int] = OrderedDict()
         self.song_count = 0
+        self.skipped_songs = 0
+        self.progress: dict = {}
 
-    def begin(self) -> None:
+    def begin(self, options: dict | None = None) -> None:
         self.database.initialize()
         self.connection = self.database.connect(writer=True)
-        self.connection.execute("BEGIN IMMEDIATE")
-        for table in ("entity_fts", "entity_short_fts"):
-            self.connection.execute(f"INSERT INTO {table}({table}) VALUES('delete-all')")
-        for table in ("songs", "albums", "artists", "entity_forms", "entities"):
-            self.connection.execute(f"DELETE FROM {table}")
+        connection = self.connection
+        owners = connection.execute(
+            "SELECT source_key FROM index_state UNION SELECT source_key FROM sync_progress",
+        ).fetchall()
+        saved = connection.execute(
+            "SELECT payload FROM sync_progress WHERE singleton=1",
+        ).fetchone()
+        resetting = bool(saved and json.loads(saved[0]).get("resetting"))
+        if resetting or any(owner != self.database.source_key for (owner,) in owners):
+            self._reset_source()
+        options = options or {}
+        saved = connection.execute(
+            "SELECT payload FROM sync_progress WHERE singleton=1 AND source_key=?",
+            (self.database.source_key,),
+        ).fetchone()
+        previous = json.loads(saved[0]) if saved else None
+        identity = ("backend", "scan", "aliases_hash", "page_size", "full", "watermarks")
+        if (options.get("scan") is not None and previous
+                and all(previous.get(key) == options.get(key) for key in identity)):
+            self.progress = previous
+        else:
+            self.progress = {
+                **options, "generation": uuid4().hex, "cursor": {},
+                "high_watermarks": ({} if options.get("full", True)
+                                    else dict(options.get("watermarks", {}))),
+                "processed_songs": 0,
+            }
+        self.song_count = self.progress.get("processed_songs", 0)
+        self.commit_batch()
+
+    def _reset_source(self) -> None:
+        """Invalidate ownership first, then clear the old source in bounded commits."""
+        connection = self.connection
+        connection.execute("DELETE FROM index_state")
+        connection.execute("INSERT OR REPLACE INTO sync_progress VALUES(1, ?, ?)",
+                           (self.database.source_key, '{"resetting":true}'))
+        connection.commit()
+        for table in ("songs", "albums", "artists"):
+            while True:
+                rows = connection.execute(f"SELECT id FROM {table} LIMIT 500").fetchall()
+                if not rows:
+                    break
+                connection.executemany(f"DELETE FROM {table} WHERE id=?", rows)
+                connection.execute("DELETE FROM entity_gc")
+                connection.commit()
+        while True:
+            rows = connection.execute(
+                "SELECT id, kind, terms, short_terms FROM entities LIMIT 500",
+            ).fetchall()
+            if not rows:
+                break
+            self._remove_entities(rows)
+            connection.commit()
+        connection.execute("DELETE FROM entity_gc")
+        connection.execute("DELETE FROM sync_progress")
+        connection.commit()
+
+    def _delete_fts(self, row: tuple) -> None:
+        entity_id, kind, terms, short_terms = row
+        # External-content FTS5 requires the OLD text before touching its source
+        # row. Both indexes, exact forms and the source mutate in one transaction.
+        self.connection.execute(
+            "INSERT INTO entity_fts(entity_fts, rowid, terms, kind) VALUES('delete', ?, ?, ?)",
+            (entity_id, terms, kind),
+        )
+        self.connection.execute(
+            "INSERT INTO entity_short_fts(entity_short_fts, rowid, short_terms, kind) "
+            "VALUES('delete', ?, ?, ?)", (entity_id, short_terms, kind),
+        )
+
+    def _remove_entities(self, rows: Sequence[tuple]) -> None:
+        for row in rows:
+            self._delete_fts(row)
+            self.connection.execute("DELETE FROM entity_forms WHERE entity_id=?", (row[0],))
+            self.connection.execute("DELETE FROM entities WHERE id=?", (row[0],))
+        self._entities.clear()
 
     def _entity(self, kind: str, name: str) -> int | None:
         if not name.strip():
@@ -317,16 +462,25 @@ class IndexWriter:
             self._entities.move_to_end(key)
             return self._entities[key]
         connection = self.connection
-        row = connection.execute("SELECT id FROM entities WHERE kind=? AND name=?", key).fetchone()
-        if row:
+        row = connection.execute(
+            "SELECT id, kind, terms, short_terms FROM entities WHERE kind=? AND name=?", key,
+        ).fetchone()
+        forms = self.forms(kind, name)
+        terms, short_terms = "\n".join(forms), _short_terms(forms)
+        if row and (row[2], row[3]) == (terms, short_terms):
             entity_id = row[0]
         else:
-            forms = self.forms(kind, name)
-            terms, short_terms = "\n".join(forms), _short_terms(forms)
-            entity_id = connection.execute(
-                "INSERT INTO entities(kind, name, terms, short_terms) VALUES(?, ?, ?, ?)",
-                (kind, name, terms, short_terms),
-            ).lastrowid
+            if row:
+                entity_id = row[0]
+                self._delete_fts(row)
+                connection.execute("DELETE FROM entity_forms WHERE entity_id=?", (entity_id,))
+                connection.execute("UPDATE entities SET terms=?, short_terms=? WHERE id=?",
+                                   (terms, short_terms, entity_id))
+            else:
+                entity_id = connection.execute(
+                    "INSERT INTO entities(kind, name, terms, short_terms) VALUES(?, ?, ?, ?)",
+                    (kind, name, terms, short_terms),
+                ).lastrowid
             connection.executemany("INSERT INTO entity_forms(form, entity_id) VALUES(?, ?)",
                                    ((form, entity_id) for form in forms))
             connection.execute("INSERT INTO entity_fts(rowid, terms, kind) VALUES(?, ?, ?)",
@@ -341,34 +495,153 @@ class IndexWriter:
     def add_artist(self, source_id: str, name: str) -> None:
         entity_id = self._entity("artists", name)
         if entity_id is not None:
-            self.connection.execute("INSERT OR IGNORE INTO artists VALUES(?, ?)",
-                                    (source_id, entity_id))
+            self.connection.execute(
+                "INSERT INTO artists VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "entity_id=excluded.entity_id, generation=excluded.generation",
+                (source_id, entity_id, self.progress["generation"]),
+            )
 
     def add_album(self, source_id: str, name: str, artist: str) -> None:
         entity_id = self._entity("albums", name)
         artist_id = self._entity("artists", artist)
         if entity_id is not None:
-            self.connection.execute("INSERT OR IGNORE INTO albums VALUES(?, ?, ?)",
-                                    (source_id, entity_id, artist_id))
+            self.connection.execute(
+                "INSERT INTO albums VALUES(?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "entity_id=excluded.entity_id, artist_id=excluded.artist_id, "
+                "generation=excluded.generation",
+                (source_id, entity_id, artist_id, self.progress["generation"]),
+            )
 
     def add_songs(self, songs: Sequence[tuple[str, str, str, str, str]]) -> int:
         for source_id, title, artist, album, album_artist in songs:
-            if self.connection.execute("SELECT 1 FROM songs WHERE id=?", (source_id,)).fetchone():
+            if (isinstance(source_id, bool) or not isinstance(source_id, (str, int))
+                    or not str(source_id).strip() or not isinstance(title, str) or not title.strip()):
+                self.skipped_songs += 1
                 continue
-            values = (source_id, self._entity("songs", title), self._entity("artists", artist),
-                      self._entity("albums", album), self._entity("artists", album_artist))
-            self.connection.execute("INSERT INTO songs VALUES(?, ?, ?, ?, ?)", values)
+            values = (str(source_id), self._entity("songs", title), self._entity("artists", artist),
+                      self._entity("albums", album), self._entity("artists", album_artist),
+                      self.progress["generation"])
+            self.connection.execute(
+                "INSERT INTO songs VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "title_id=excluded.title_id, artist_id=excluded.artist_id, album_id=excluded.album_id, "
+                "album_artist_id=excluded.album_artist_id, generation=excluded.generation", values,
+            )
             self.song_count += 1
         return self.song_count
 
+    def add_records(self, kind: str, records: Sequence[dict]) -> None:
+        """Normalize one native page slice without retaining library-wide data."""
+        if kind == "songs":
+            def text(record, *keys):
+                return next((record[key] for key in keys if isinstance(record.get(key), str)), "")
+
+            self.add_songs([
+                (record.get("id"), text(record, "title"), text(record, "artist"),
+                 text(record, "album"), text(record, "albumArtist", "album_artist", "artist"))
+                for record in records
+            ])
+        else:
+            for record in records:
+                source_id, name = record.get("id"), record.get("name")
+                if (not isinstance(source_id, (str, int)) or isinstance(source_id, bool)
+                        or not str(source_id).strip() or not isinstance(name, str) or not name.strip()):
+                    continue
+                if kind == "artists":
+                    self.add_artist(str(source_id), name)
+                elif kind == "albums":
+                    artist = record.get("albumArtist") or record.get("artist") or ""
+                    self.add_album(str(source_id), name, artist if isinstance(artist, str) else "")
+                else:
+                    raise ValueError("Unknown metadata kind")
+
+    def commit_batch(self) -> None:
+        self.progress["processed_songs"] = self.song_count
+        self.connection.execute(
+            "INSERT INTO sync_progress VALUES(1, ?, ?) ON CONFLICT(singleton) DO UPDATE SET "
+            "source_key=excluded.source_key, payload=excluded.payload",
+            (self.database.source_key, json.dumps(self.progress, sort_keys=True)),
+        )
+        self.connection.commit()
+
+    def cleanup_batch(self, size: int = 500) -> bool:
+        """Scan each primary-key range once; never repeatedly scan 450k live rows."""
+        if self.progress.get("cleanup_done"):
+            return True
+        cursor = self.progress.setdefault("cleanup", {})
+        if not self.progress.get("full", True):
+            ids = self.connection.execute(
+                "SELECT entity_id FROM entity_gc ORDER BY entity_id LIMIT ?", (size,),
+            ).fetchall()
+            if ids:
+                rows = self.connection.execute(
+                    "SELECT e.id, e.kind, e.terms, e.short_terms FROM entities e "
+                    "WHERE e.id IN (SELECT entity_id FROM entity_gc ORDER BY entity_id LIMIT ?) "
+                    f"AND {_UNREFERENCED_ENTITY}", (size,),
+                ).fetchall()
+                self._remove_entities(rows)
+                self.connection.executemany("DELETE FROM entity_gc WHERE entity_id=?", ids)
+            self.progress["cleanup_done"] = len(ids) < size
+            self.commit_batch()
+            return self.progress["cleanup_done"]
+        if self.progress.get("full", True):
+            for table in ("songs", "albums", "artists"):
+                if cursor.get(f"{table}_done"):
+                    continue
+                rows = self.connection.execute(
+                    f"SELECT id, generation FROM {table} WHERE id>? ORDER BY id LIMIT ?",
+                    (cursor.get(table, ""), size),
+                ).fetchall()
+                self.connection.executemany(
+                    f"DELETE FROM {table} WHERE id=?",
+                    ((source_id,) for source_id, generation in rows
+                     if generation != self.progress["generation"]),
+                )
+                if rows:
+                    cursor[table] = rows[-1][0]
+                if len(rows) < size:
+                    cursor[f"{table}_done"] = True
+                self.commit_batch()
+                return False
+        # First select a bounded ID range, then test references inside it. A
+        # LIMIT on orphan matches alone would rescan all earlier live entities.
+        ids = self.connection.execute(
+            "SELECT id FROM entities WHERE id>? ORDER BY id LIMIT ?",
+            (cursor.get("entities", 0), size),
+        ).fetchall()
+        if ids:
+            rows = self.connection.execute(
+                "SELECT e.id, e.kind, e.terms, e.short_terms FROM entities e WHERE "
+                f"e.id>? AND e.id<=? AND {_UNREFERENCED_ENTITY}",
+                (cursor.get("entities", 0), ids[-1][0]),
+            ).fetchall()
+            self._remove_entities(rows)
+            cursor["entities"] = ids[-1][0]
+            self.connection.execute("DELETE FROM entity_gc WHERE entity_id<=?", (ids[-1][0],))
+        self.progress["cleanup_done"] = len(ids) < size
+        self.commit_batch()
+        return self.progress["cleanup_done"]
+
     def commit(self) -> dict:
+        # The synchronous convenience API also finishes in bounded transactions.
+        while not self.cleanup_batch():
+            pass
         counts = {kind: self.connection.execute(f"SELECT count(*) FROM {kind}").fetchone()[0]
                   for kind in ("songs", "artists", "albums")}
+        now = datetime.now(UTC).isoformat()
+        previous = self.connection.execute(
+            "SELECT last_full_sync FROM index_state WHERE singleton=1",
+        ).fetchone()
+        last_full = now if self.progress.get("full", True) else (previous[0] if previous else None)
         self.connection.execute(
-            "INSERT OR REPLACE INTO index_state VALUES(1, ?, ?, ?, ?, ?)",
-            (self.database.source_key, datetime.now(UTC).isoformat(),
-             counts["songs"], counts["artists"], counts["albums"]),
+            "INSERT OR REPLACE INTO index_state "
+            "(singleton, source_key, last_sync, songs, artists, albums, last_full_sync, "
+            "scan, watermarks, aliases_hash) VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (self.database.source_key, now, counts["songs"], counts["artists"], counts["albums"],
+             last_full, json.dumps(self.progress.get("scan")),
+             json.dumps(self.progress.get("high_watermarks", {})),
+             self.progress.get("aliases_hash", "")),
         )
+        self.connection.execute("DELETE FROM sync_progress")
         self.connection.commit()
         return counts
 
