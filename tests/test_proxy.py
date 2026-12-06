@@ -11,7 +11,7 @@ from app.proxy import clean_headers, create_app
 
 
 class Index:
-    def resolve_query(self, term):
+    def resolve_query(self, term, *, kind=None):
         return [term, "晴天", "紅豆"] if term == "qt" else [term]
 
 
@@ -36,8 +36,9 @@ def reply(body=b"", status=200, headers=None):
 
 
 @asynccontextmanager
-async def client_for(handler, **kwargs):
-    app = create_app(Settings(**kwargs), indexer=Index(), transport=httpx.MockTransport(handler))
+async def client_for(handler, *, indexer=None, **kwargs):
+    app = create_app(Settings(**kwargs), indexer=indexer or Index(),
+                     transport=httpx.MockTransport(handler))
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as client,

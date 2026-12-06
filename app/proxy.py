@@ -31,11 +31,12 @@ HOP_HEADERS = {
 ENTITY_HEADERS = {b"content-length", b"content-encoding", b"etag", b"content-md5", b"digest"}
 SUBSONIC_GROUPS = ("artist", "album", "song")
 RESULT_KEYS = ("searchResult", "searchResult2", "searchResult3")
+NATIVE_PATHS = {"/api/song": "songs", "/api/artist": "artists", "/api/album": "albums"}
 SEARCH_PATHS = {
     f"/rest/{name}{suffix}"
     for name in ("search", "search2", "search3")
     for suffix in ("", ".view")
-} | {"/api/song"}
+} | NATIVE_PATHS.keys()
 MAX_SEARCH_BYTES = 16 * 1024 * 1024
 MAX_QUERY_LENGTH = 256
 MAX_FORM_BYTES = 64 * 1024
@@ -63,6 +64,8 @@ class Search:
     query: list
     form: list | None
     filter_data: dict | None = None
+    entity: str | None = None
+    filter_param: str | None = None
 
     def params(self, term, limit):
         query, form = list(self.query), list(self.form) if self.form is not None else None
@@ -103,11 +106,6 @@ class Search:
                     replace(target, key, value)
         return query, form
 
-    @property
-    def filter_param(self):
-        items = self.query if self.location == "query" else self.form
-        return next(k for k, _ in items if k in {"filter", "_filter"})
-
     def value(self, key, default):
         values = dict(self.query)
         values.update(dict(self.form or []))
@@ -121,19 +119,25 @@ def detect_search(path, method, query, form):
     if method not in {"GET", "POST"}:
         return None
     path = path.rstrip("/")
-    subsonic = path in SEARCH_PATHS and path != "/api/song"
-    native = path == "/api/song" and method == "GET"
+    subsonic = path in SEARCH_PATHS and path not in NATIVE_PATHS
+    native = path in NATIVE_PATHS and method == "GET"
     kind = "legacy" if path in {"/rest/search", "/rest/search.view"} else "subsonic"
     if not subsonic and not native:
         return None
     locations = [("form", form), ("query", query)] if subsonic else [("query", query)]
     for location, items in locations:
         values = dict(items or [])
-        keys = ["query"] if subsonic else ["title", "q", "query"]
+        keys = ["query"] if subsonic else [
+            "title" if NATIVE_PATHS[path] == "songs" else "name", "q", "query"
+        ]
         for key in keys:
-            if isinstance(values.get(key), str) and values[key].strip():
+            if key in values:
+                # A blank form term overrides the URL term just like a nonblank
+                # one; never turn an empty library listing into an expanded search.
+                if not isinstance(values[key], str) or not values[key].strip():
+                    return None
                 return Search(kind if subsonic else "native", values[key], key,
-                              location, query, form)
+                              location, query, form, entity=NATIVE_PATHS.get(path))
         if native:
             for filter_param in ("filter", "_filter"):
                 try:
@@ -142,8 +146,11 @@ def detect_search(path, method, query, form):
                     continue
                 if isinstance(data, dict):
                     for key in keys:
-                        if isinstance(data.get(key), str) and data[key].strip():
-                            return Search("native", data[key], key, location, query, form, data)
+                        if key in data:
+                            if not isinstance(data[key], str) or not data[key].strip():
+                                return None
+                            return Search("native", data[key], key, location, query, form, data,
+                                          NATIVE_PATHS[path], filter_param)
     return None
 
 
@@ -151,7 +158,7 @@ def parse_payload(body, kind):
     if kind == "native":
         value = json.loads(body)
         if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-            raise ValueError("Invalid native song response")
+            raise ValueError("Invalid native search response")
         return "native", value
     if body.lstrip().startswith(b"<"):
         root = safe_xml(body)
@@ -185,7 +192,7 @@ def merge_payloads(payloads, spec, limit):
                 unique.setdefault(item["id"], item)
         items = list(unique.values())
         params = dict(spec.query)
-        field = params.get("_sort", "title")
+        field = params.get("_sort", "title" if spec.entity == "songs" else "name")
         reverse = params.get("_order", "ASC").upper() == "DESC"
 
         def sort_key(item):
@@ -249,7 +256,8 @@ def create_app(settings=None, *, indexer=None, transport=None):
     settings = settings or Settings.from_env()
     indexer = indexer or SearchIndexer(settings.navidrome_url, settings.navidrome_user,
                                        settings.navidrome_password,
-                                       refresh_interval=settings.index_refresh_seconds)
+                                       refresh_interval=settings.index_refresh_seconds,
+                                       custom_aliases_path=settings.custom_aliases_path)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -274,7 +282,8 @@ def create_app(settings=None, *, indexer=None, transport=None):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.indexer = indexer
-    search_slots = asyncio.Semaphore(4)
+    search_slots = asyncio.Semaphore(settings.max_concurrent_searches)
+    expansion_slots = asyncio.Semaphore(settings.max_concurrent_searches)
 
     async def send(request, query=None, form=None, body=None, *, search=False):
         raw_path = request.scope.get("raw_path", request.url.path.encode()).decode("ascii")
@@ -352,6 +361,12 @@ def create_app(settings=None, *, indexer=None, transport=None):
         await upstream.aclose()
         return bytes(data)
 
+    @app.api_route("/healthz", methods=["GET", "HEAD"])
+    @app.api_route("/healthz/", methods=["GET", "HEAD"])
+    async def healthz():
+        # Liveness is independent of Navidrome availability and index readiness.
+        return {"status": "ok"}
+
     @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"])
     async def proxy(request: Request, path: str):
         body, form = b"" if request.method in {"GET", "HEAD"} else None, None
@@ -384,15 +399,30 @@ def create_app(settings=None, *, indexer=None, transport=None):
         terms = []
         if spec and len(spec.term) <= MAX_QUERY_LENGTH:
             try:
-                terms = list(dict.fromkeys([spec.term] + indexer.resolve_query(spec.term)))
+                resolved = (indexer.resolve_query(spec.term, kind=spec.entity)
+                            if spec.entity else indexer.resolve_query(spec.term))
+                terms = list(dict.fromkeys([spec.term] + resolved))
                 terms = terms[:settings.max_query_variants]
             except Exception:
                 log.exception("Query resolver unavailable; forwarding original search")
+        admitted = False
+        if len(terms) > 1:
+            # No await separates this check and the immediate acquisition. Bound
+            # both buffered searches and their fan-out; overload stays transparent.
+            if expansion_slots.locked():
+                terms = []
+            else:
+                await expansion_slots.acquire()
+                admitted = True
         try:
             original = await send(request, body=body, search=bool(spec and len(terms) > 1))
             if not spec or len(terms) <= 1 or original.status_code != 200:
                 return stream_response(original)
-            original_body = await original_payload(original)
+            try:
+                original_body = await original_payload(original)
+            except BaseException:
+                await original.aclose()
+                raise
             if isinstance(original_body, Response):
                 return original_body
             try:
@@ -431,6 +461,9 @@ def create_app(settings=None, *, indexer=None, transport=None):
         except (httpx.HTTPError, ValueError):
             log.warning("Upstream request failed")
             return Response("Upstream unavailable", status_code=502)
+        finally:
+            if admitted:
+                expansion_slots.release()
 
     return app
 

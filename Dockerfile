@@ -17,4 +17,7 @@ RUN python -m pip install . \
 USER navidrome-proxy
 EXPOSE 4534
 
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4534/healthz', timeout=2).close()"]
+
 CMD ["uvicorn", "app.proxy:app", "--host", "0.0.0.0", "--port", "4534"]

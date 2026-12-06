@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 
 import httpx
@@ -299,3 +300,120 @@ def test_invalid_refresh_interval(interval):
 def test_invalid_page_size():
     with pytest.raises(ValueError):
         SearchIndexer("http://navidrome", page_size=0)
+
+
+@pytest.mark.asyncio
+async def test_custom_aliases_reload_merge_and_remove_without_restart(library, tmp_path):
+    path = tmp_path / "aliases.json"
+    path.write_text(json.dumps({
+        "artists": {"周杰伦": ["杰伦同学"]},
+        "songs": {"Lemon": ["酸酸"]},
+        "albums": {"葉惠美": ["叶专"]},
+    }), encoding="utf-8")
+    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path)
+    await index.refresh()
+    assert "晴天" in index.resolve_query("杰伦同学")
+    assert "Lemon" in index.resolve_query("酸酸", kind="songs")
+    assert "葉惠美" in index.resolve_query("叶专", kind="albums")
+    assert index.resolve_query("酸酸", kind="artists") == ["酸酸"]
+    assert "晴天" in index.resolve_query("Jay Chou")  # built-in canonical aliases survive
+    assert "Love Story" in index.resolve_query("霉霉")  # unrelated built-ins survive
+
+    path.write_text('{"artists":{"周杰伦":["周同学"]}}', encoding="utf-8")
+    await index.refresh()
+    assert "周杰倫" in index.resolve_query("周同学", kind="artists")
+    assert index.resolve_query("杰伦同学") == ["杰伦同学"]
+    assert index.resolve_query("酸酸") == ["酸酸"]
+    assert index.resolve_query("叶专") == ["叶专"]
+
+    path.write_text("{}", encoding="utf-8")
+    await index.refresh()
+    assert index.resolve_query("周同学") == ["周同学"]
+    assert "晴天" in index.resolve_query("Jay Chou")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contents", [
+    b"not JSON", b"\xff", b"[]", b"null", b'{"artist":{}}', b'{"artists":[]}',
+    b'{"songs":{"Lemon":"alias"}}', b'{"songs":{"Lemon":[42]}}',
+    b'{"songs":{"Lemon":[" "]}}', b'{"songs":{" ":["alias"]}}',
+])
+async def test_invalid_custom_aliases_keep_last_complete_snapshot(library, tmp_path, contents):
+    path = tmp_path / "aliases.json"
+    path.write_text('{"artists":{"周杰伦":["杰伦同学"]}}', encoding="utf-8")
+    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path)
+    await index.refresh()
+    previous = index._snapshot
+    previous_aliases = index._aliases
+    path.write_bytes(contents)
+    with pytest.raises(IndexerError):
+        await index.refresh()
+    assert index._snapshot is previous
+    assert index._aliases is previous_aliases
+    assert "晴天" in index.resolve_query("杰伦同学")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("directory", [False, True])
+async def test_unreadable_alias_path_does_not_prevent_startup_or_replace_index(tmp_path, directory):
+    path = tmp_path / "aliases.json"
+    if directory:
+        path.mkdir()
+    index = SearchIndexer("http://navidrome", custom_aliases_path=path)
+    assert index.resolve_query("qt") == ["qt"]
+    with pytest.raises(IndexerError, match="Unable to read aliases"):
+        await index.refresh()
+    assert index._snapshot is module._EMPTY_SNAPSHOT
+
+
+@pytest.mark.asyncio
+async def test_alias_reload_is_atomic_with_library_refresh(library, tmp_path):
+    path = tmp_path / "aliases.json"
+    path.write_text('{"songs":{"Lemon":["别名一"]}}', encoding="utf-8")
+    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path)
+    await index.refresh()
+    before = index._snapshot
+    path.write_text('{"songs":{"Lemon":["别名二"]}}', encoding="utf-8")
+    library["failure"] = "api"
+    with pytest.raises(IndexerError):
+        await index.refresh()
+    assert index._snapshot is before
+    assert "Lemon" in index.resolve_query("别名一")
+    assert index.resolve_query("别名二") == ["别名二"]
+    library["failure"] = None
+    await index.refresh()
+    assert "Lemon" in index.resolve_query("别名二")
+    assert index.resolve_query("别名一") == ["别名一"]
+
+
+@pytest.mark.parametrize(("simplified", "traditional", "pinyin", "initials", "misreading"), [
+    ("重庆", "重慶", "chongqing", "cq", "zhongqing"),
+    ("长安", "長安", "changan", "ca", "zhangan"),
+    ("音乐", "音樂", "yinyue", "yy", "yinle"),
+    ("银行", "銀行", "yinhang", "yh", "yinxing"),
+])
+@pytest.mark.parametrize("traditional_tags", [False, True])
+def test_polyphonic_phrases_use_simplified_context(
+    index, simplified, traditional, pinyin, initials, misreading, traditional_tags
+):
+    title = traditional if traditional_tags else simplified
+    index._snapshot = index._build_snapshot([(title, "Artist", "Album")], [])
+    for query in (simplified, traditional, pinyin, initials, pinyin.upper(), f"  {pinyin}  "):
+        assert title in index.resolve_query(query, kind="songs")
+    assert index.resolve_query(misreading) == [misreading]
+
+
+def test_nfkc_query_normalization(index):
+    index._snapshot = index._build_snapshot([("音樂", "Artist", "Album")], [])
+    assert "音樂" in index.resolve_query("　ＹＩＮＹＵＥ　")
+    assert index.resolve_query("　\t\n") == ["　\t\n"]
+
+
+def test_shared_alias_can_resolve_multiple_canonical_names(tmp_path):
+    path = tmp_path / "aliases.json"
+    path.write_text('{"artists":{"One":["共同别名"],"Two":["共同别名"]}}', encoding="utf-8")
+    index = SearchIndexer("http://upstream")
+    aliases = index._load_aliases(path)
+    index._snapshot = index._build_snapshot([], [("artists", "One"), ("artists", "Two")],
+                                            aliases=aliases)
+    assert set(index.resolve_query("共同别名", kind="artists")) == {"共同别名", "One", "Two"}

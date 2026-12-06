@@ -8,12 +8,13 @@ Python 3.11+、FastAPI、httpx 实现轻量透明反向代理，部署于 Navidr
 
 - 普通请求通过 httpx 流式转发请求和响应，保留 Range、认证、Cookie、重复响应头、音频与封面；过滤 HTTP hop-by-hop 头。仅 HTTP，不支持 WebSocket。
 - 同一程序支持全流量透明反代和 Nginx / Caddy 搜索路径分流；`NAVIDROME_URL` 始终指向真正的 Navidrome。
-- 拦截 `/rest/search`、`/rest/search2`、`/rest/search3` 及 `.view`，支持 GET、POST 表单、XML / JSON；网页端拦截 `/api/song`。
+- 拦截 `/rest/search`、`/rest/search2`、`/rest/search3` 及 `.view`，支持 GET、POST 表单、XML / JSON；网页端拦截 `/api/song`、`/api/artist`、`/api/album`，按实体选择候选，Nginx / Caddy 模板同步分流。
 - 兼容旧版 `searchResult/match`、`offset/count` 与新版搜索各类结果分页；保留调用者的格式参数与认证参数。
 - `SearchIndexer.resolve_query(raw_query) -> list[str]` 同步返回原查询与候选元数据词。模块级同名函数由 `set_default_indexer` 绑定运行实例。
 - 每次增强查询仍使用调用者凭据访问上游。按 ID 合并、去重并应用原分页，增强失败返回原始结果。
-- 后台以独立索引账号使用 Subsonic API 获取曲库，以 zhconv、pypinyin、JSON 别名构建内存索引。完整刷新后原子替换，失败保留旧索引。
-- 查询词、搜索结果及缓冲大小有限制；见 README 中搜索边界。索引首次刷新异步进行，不阻塞代理启动。
+- 后台以独立索引账号使用 Subsonic API 获取曲库，以 zhconv、pypinyin、JSON 别名构建内存索引。拼音先统一简体再按词组生成；`CUSTOM_ALIASES_PATH` 外部别名在每次刷新时与内置别名合并，完整刷新后一起原子替换，失败保留旧索引。
+- 空查询直接透传；查询词、搜索结果及缓冲大小有限制。`MAX_CONCURRENT_SEARCHES` 限制活跃增强搜索和全局候选请求数，满载时只透传原始搜索；见 README 中搜索边界。索引首次刷新异步进行，不阻塞代理启动。
+- `/healthz` 提供不依赖上游或索引就绪的 GET / HEAD 存活检查，镜像和网关模板同步支持。
 
 ## 目录分工
 

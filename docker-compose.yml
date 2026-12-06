@@ -20,7 +20,16 @@ services:
       NAVIDROME_URL: http://navidrome:4533
       NAVIDROME_USER: ${NAVIDROME_USER:-}
       NAVIDROME_PASSWORD: ${NAVIDROME_PASSWORD:-}
-      INDEX_REFRESH_SECONDS: "300"
+      INDEX_REFRESH_SECONDS: ${INDEX_REFRESH_SECONDS:-300}
+      REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-60}
+      MAX_QUERY_VARIANTS: ${MAX_QUERY_VARIANTS:-20}
+      MAX_SEARCH_RESULTS: ${MAX_SEARCH_RESULTS:-5000}
+      MAX_CONCURRENT_SEARCHES: ${MAX_CONCURRENT_SEARCHES:-4}
+      CUSTOM_ALIASES_PATH: ${CUSTOM_ALIASES_PATH:-}
+    # Optional: mount the directory to make atomic file replacements visible.
+    # Set CUSTOM_ALIASES_PATH=/aliases/aliases.json in .env to enable it.
+    # volumes:
+    #   - ./custom-aliases:/aliases:ro
     depends_on:
       - navidrome
     restart: unless-stopped

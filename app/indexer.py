@@ -54,25 +54,28 @@ def _spellings(value: str) -> tuple[str, ...]:
 @lru_cache(maxsize=16384)
 def _variants(value: str) -> tuple[str, ...]:
     variants: dict[str, None] = {}
-    for text in _spellings(value):
-        for candidate in (
-            text,
-            "".join(lazy_pinyin(text, errors=lambda part: part)),
-            "".join(lazy_pinyin(text, style=Style.FIRST_LETTER, errors=_latin_initials)),
-        ):
-            normalized = _normalize(candidate)
-            if normalized:
-                variants[normalized] = None
-                variants[normalized.replace(" ", "")] = None
+    # Phrase dictionaries use simplified Chinese. Transliteration of traditional
+    # spellings alone misreads e.g. 重慶 / 長安 / 音樂 / 銀行.
+    text = convert(_normalize(value), "zh-cn")
+    for candidate in (
+        *_spellings(value),
+        "".join(lazy_pinyin(text, errors=lambda part: part)),
+        "".join(lazy_pinyin(text, style=Style.FIRST_LETTER, errors=_latin_initials)),
+    ):
+        normalized = _normalize(candidate)
+        if normalized:
+            variants[normalized] = None
+            variants[normalized.replace(" ", "")] = None
     return tuple(variants)
 
 
 @dataclass(frozen=True)
 class _Snapshot:
     postings: Mapping[str, tuple[str, ...]]
+    scoped_postings: Mapping[str, Mapping[str, tuple[str, ...]]]
 
 
-_EMPTY_SNAPSHOT = _Snapshot(MappingProxyType({}))
+_EMPTY_SNAPSHOT = _Snapshot(MappingProxyType({}), MappingProxyType({}))
 
 
 def _object(value: Any, label: str) -> dict[str, Any]:
@@ -114,6 +117,8 @@ class SearchIndexer:
         password: str = "",
         refresh_interval: float = 300,
         page_size: int = 500,
+        *,
+        custom_aliases_path: str | Path | None = None,
     ) -> None:
         if not math.isfinite(refresh_interval) or refresh_interval <= 0:
             raise ValueError("refresh_interval must be positive and finite")
@@ -124,18 +129,42 @@ class SearchIndexer:
         self.password = password
         self.refresh_interval = refresh_interval
         self.page_size = page_size
+        self.custom_aliases_path = Path(custom_aliases_path) if custom_aliases_path else None
         self._snapshot = _EMPTY_SNAPSHOT
         self._refresh_lock = asyncio.Lock()
         self._aliases = self._load_aliases()
 
     @staticmethod
-    def _load_aliases() -> dict[str, dict[str, tuple[str, ...]]]:
-        with Path(__file__).with_name("aliases.json").open(encoding="utf-8") as source:
-            groups = json.load(source)
+    def _load_aliases(custom_path: Path | None = None) -> dict[str, dict[str, tuple[str, ...]]]:
+        groups: dict[str, dict[str, list[str]]] = {
+            kind: {} for kind in ("artists", "albums", "songs")
+        }
+        paths = [Path(__file__).with_name("aliases.json")]
+        if custom_path is not None:
+            paths.append(custom_path)
+        for path in paths:
+            try:
+                with path.open(encoding="utf-8") as source:
+                    data = json.load(source)
+            except (OSError, ValueError, UnicodeError) as exc:
+                raise IndexerError(f"Unable to read aliases from {path}") from exc
+            if not isinstance(data, dict) or data.keys() - groups.keys():
+                raise IndexerError(f"Invalid alias groups in {path}")
+            for kind, entries in data.items():
+                if not isinstance(entries, dict):
+                    raise IndexerError(f"Invalid {kind} aliases in {path}: expected an object")
+                for canonical, alternatives in entries.items():
+                    if (not isinstance(canonical, str) or not canonical.strip()
+                            or not isinstance(alternatives, list)
+                            or any(not isinstance(name, str) or not name.strip()
+                                   for name in alternatives)):
+                        raise IndexerError(f"Invalid {kind} alias entry in {path}")
+                    groups[kind].setdefault(canonical, []).extend(alternatives)
+
         aliases: dict[str, dict[str, tuple[str, ...]]] = {}
-        for kind in ("artists", "songs"):
+        for kind, group in groups.items():
             entries: dict[str, tuple[str, ...]] = {}
-            for canonical, alternatives in groups[kind].items():
+            for canonical, alternatives in group.items():
                 # Match either a canonical tag or one of its translated spellings.
                 # Aliases remain scoped to their metadata kind.
                 names = (canonical, *alternatives)
@@ -143,7 +172,7 @@ class SearchIndexer:
                 for name in names:
                     for spelling in _spellings(name):
                         for form in (spelling, spelling.replace(" ", "")):
-                            entries[form] = forms
+                            entries[form] = tuple(dict.fromkeys((*entries.get(form, ()), *forms)))
             aliases[kind] = entries
         return aliases
 
@@ -182,6 +211,7 @@ class SearchIndexer:
     async def refresh(self) -> None:
         """Fetch a complete library; raise on failure without changing the snapshot."""
         async with self._refresh_lock:
+            aliases = await asyncio.to_thread(self._load_aliases, self.custom_aliases_path)
             songs: list[tuple[str, str, str]] = []
             metadata: list[tuple[str, str]] = []
             seen_artists: set[str] = set()
@@ -219,20 +249,28 @@ class SearchIndexer:
                                 # Also associate compilation tracks with their album artist.
                                 if album_artist and album_artist != song_artist:
                                     songs.append((title, album_artist, song_album))
-            snapshot = self._build_snapshot(songs, metadata)
+            snapshot = self._build_snapshot(songs, metadata, aliases=aliases)
+            self._aliases = aliases
             self._snapshot = snapshot
             _LOGGER.info("Search index refreshed: %d songs, %d keys", len(songs), len(snapshot.postings))
 
     def _build_snapshot(
-        self, songs: list[tuple[str, str, str]], metadata: list[tuple[str, str]]
+        self, songs: list[tuple[str, str, str]], metadata: list[tuple[str, str]],
+        *, aliases: Mapping[str, Mapping[str, tuple[str, ...]]] | None = None,
     ) -> _Snapshot:
+        alias_groups = self._aliases if aliases is None else aliases
         postings: dict[str, dict[str, None]] = {}
+        scoped: dict[str, dict[str, dict[str, None]]] = {
+            kind: {} for kind in ("songs", "artists", "albums")
+        }
 
-        def add(kind: str, value: str, targets: tuple[str, ...]) -> None:
+        def add(
+            kind: str, value: str, targets: tuple[str, ...], *, scope: str
+        ) -> None:
             if not value.strip():
                 return
             forms = dict.fromkeys(_variants(value))
-            aliases = self._aliases.get(kind, {})
+            aliases = alias_groups.get(kind, {})
             for spelling in _spellings(value):
                 for key in (spelling, spelling.replace(" ", "")):
                     forms.update(dict.fromkeys(aliases.get(key, ())))
@@ -241,19 +279,29 @@ class SearchIndexer:
                 for target in targets:
                     if target and len(matches) < _MAX_RESULTS:
                         matches[target] = None
+                matches = scoped[scope].setdefault(form, {})
+                for target in targets:
+                    if target and len(matches) < _MAX_RESULTS:
+                        matches[target] = None
 
         # Reserve bounded postings for song titles before adding metadata fallbacks.
         for title, _, _ in songs:
-            add("songs", title, (title,))
+            add("songs", title, (title,), scope="songs")
         for title, artist, album in songs:
-            add("artists", artist, (title,))
-            add("albums", album, (title,))
+            add("artists", artist, (title,), scope="songs")
+            add("albums", album, (title,), scope="songs")
         for _, artist, album in songs:
-            add("artists", artist, (artist,))
-            add("albums", album, (album,))
+            add("artists", artist, (artist,), scope="artists")
+            add("albums", album, (album,), scope="albums")
         for kind, value in metadata:
-            add(kind, value, (value,))
-        return _Snapshot(MappingProxyType({key: tuple(values) for key, values in postings.items()}))
+            add(kind, value, (value,), scope=kind)
+        return _Snapshot(
+            MappingProxyType({key: tuple(values) for key, values in postings.items()}),
+            MappingProxyType({
+                kind: MappingProxyType({key: tuple(values) for key, values in entries.items()})
+                for kind, entries in scoped.items()
+            }),
+        )
 
     async def run(self) -> None:
         """Refresh immediately, then periodically; cancellation propagates to the caller."""
@@ -264,7 +312,7 @@ class SearchIndexer:
                 _LOGGER.warning("Search index refresh failed; retaining previous snapshot", exc_info=True)
             await asyncio.sleep(self.refresh_interval)
 
-    def resolve_query(self, raw_query: str) -> list[str]:
+    def resolve_query(self, raw_query: str, *, kind: str | None = None) -> list[str]:
         """Return the original query and up to 19 matching real metadata values."""
         result = [raw_query]
         if not raw_query.strip():
@@ -274,6 +322,7 @@ class SearchIndexer:
         forms = tuple(dict.fromkeys(form for spelling in _spellings(raw_query)
                                     for form in (spelling, spelling.replace(" ", ""))))
         snapshot = self._snapshot
+        postings = snapshot.postings if kind is None else snapshot.scoped_postings.get(kind, {})
         seen = {raw_query}
 
         def append(targets: tuple[str, ...]) -> bool:
@@ -287,9 +336,9 @@ class SearchIndexer:
 
         # Exact spellings, aliases and transliterations take priority over partials.
         for form in forms:
-            if append(snapshot.postings.get(form, ())):
+            if append(postings.get(form, ())):
                 return result
-        for key, targets in snapshot.postings.items():
+        for key, targets in postings.items():
             if any(form in key for form in forms) and append(targets):
                 break
         return result

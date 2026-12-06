@@ -22,6 +22,7 @@ mock_music
 music
 data
 navidrome-data
+custom-aliases
 .claude
 .idea
 .vscode

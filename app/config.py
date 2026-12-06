@@ -15,6 +15,8 @@ class Settings:
     request_timeout_seconds: float = 60
     max_search_results: int = 5000
     max_query_variants: int = 20
+    custom_aliases_path: str = ""
+    max_concurrent_searches: int = 4
 
     def __post_init__(self):
         url = urlsplit(self.navidrome_url)
@@ -25,7 +27,7 @@ class Settings:
         if any(not math.isfinite(value) or value <= 0
                for value in (self.index_refresh_seconds, self.request_timeout_seconds)):
             raise ValueError("Refresh interval and request timeout must be positive and finite")
-        if self.max_search_results < 1 or self.max_query_variants < 1:
+        if min(self.max_search_results, self.max_query_variants, self.max_concurrent_searches) < 1:
             raise ValueError("Search limits must be positive")
 
     @classmethod
@@ -38,4 +40,6 @@ class Settings:
             request_timeout_seconds=float(os.getenv("REQUEST_TIMEOUT_SECONDS", "60")),
             max_search_results=int(os.getenv("MAX_SEARCH_RESULTS", "5000")),
             max_query_variants=int(os.getenv("MAX_QUERY_VARIANTS", "20")),
+            custom_aliases_path=os.getenv("CUSTOM_ALIASES_PATH", ""),
+            max_concurrent_searches=int(os.getenv("MAX_CONCURRENT_SEARCHES", "4")),
         )

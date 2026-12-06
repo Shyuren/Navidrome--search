@@ -31,3 +31,6 @@ htmlcov/
 /music/
 /data/
 /navidrome-data/
+
+# Runtime alias overrides are supplied by the deployment, not the image.
+/custom-aliases/
