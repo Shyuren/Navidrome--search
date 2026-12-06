@@ -16,7 +16,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from itertools import groupby
+from itertools import groupby, pairwise, zip_longest
 from pathlib import Path
 from uuid import uuid4
 
@@ -129,21 +129,28 @@ def _short_token(value: str) -> str:
 
 def _short_terms(forms: Sequence[str]) -> str:
     tokens: dict[str, None] = {}
+
+    def latin(character: str) -> bool:
+        return character.isascii() or "LATIN" in unicodedata.name(character, "")
+
     for form in forms:
         # Latin/pinyin runs need only a two-character prefix. Keep sliding
-        # windows for CJK (including mixed-script names), never lone ASCII.
-        for latin, characters in groupby(
-            form, key=lambda character: character.isascii()
-            or "LATIN" in unicodedata.name(character, ""),
-        ):
+        # windows for CJK and word-character pairs crossing script boundaries.
+        for is_latin, characters in groupby(form, key=latin):
             text = "".join(characters)
-            if latin:
-                if len(text) >= 2:
+            if is_latin:
+                if len(text) >= 2 and all(character.isalnum() for character in text[:2]):
                     tokens[_short_token(text[:2])] = None
             else:
                 for size in (1, 2):
                     for start in range(len(text) - size + 1):
-                        tokens[_short_token(text[start:start + size])] = None
+                        term = text[start:start + size]
+                        if all(character.isalnum() for character in term):
+                            tokens[_short_token(term)] = None
+        for first, second in pairwise(form):
+            if (first.isalnum() and second.isalnum()
+                    and latin(first) != latin(second)):
+                tokens[_short_token(first + second)] = None
     return " ".join(tokens)
 
 
@@ -290,14 +297,19 @@ class IndexDatabase:
             if not self._state(connection)["ready"]:
                 return result
             scope = " AND e.kind=?" if kind in {"artists", "albums"} else ""
-            parameters = (*forms, *((kind,) if scope else ()), candidate_limit)
-            exact = connection.execute(
-                "SELECT e.id, e.kind, e.name FROM entity_forms f "
-                "JOIN entities e ON e.id=f.entity_id "
-                f"WHERE f.form IN ({','.join('?' for _ in forms)}){scope} "
-                "GROUP BY e.id ORDER BY CASE e.kind WHEN 'songs' THEN 0 "
-                "WHEN 'artists' THEN 1 ELSE 2 END, e.id LIMIT ?", parameters,
-            ).fetchall()
+            exact = []
+            # Bound each kind separately before sharing the output slots. A
+            # global song-first LIMIT can hide even exact artist/album matches.
+            for exact_kind in (("artists", "albums", "songs") if kind is None else (kind,)):
+                exact_scope = " AND e.kind=?" if kind is None or scope else ""
+                parameters = (*forms, *((exact_kind,) if exact_scope else ()), candidate_limit)
+                exact.extend(connection.execute(
+                    "SELECT e.id, e.kind, e.name FROM entity_forms f "
+                    "JOIN entities e ON e.id=f.entity_id "
+                    f"WHERE f.form IN ({','.join('?' for _ in forms)}){exact_scope} "
+                    "GROUP BY e.id ORDER BY CASE e.kind WHEN 'songs' THEN 0 "
+                    "WHEN 'artists' THEN 1 ELSE 2 END, e.id LIMIT ?", parameters,
+                ).fetchall())
 
             def append(name: str) -> None:
                 if name not in seen and len(result) < limit:
@@ -325,7 +337,14 @@ class IndexDatabase:
                             f"WHERE ({condition}) LIMIT ?", (*ids, limit),
                         ):
                             append(name)
-                if kind != "songs":
+                elif kind is None:
+                    groups = [[name for _, entity_kind, name in matches if entity_kind == group]
+                              for group in ("artists", "albums", "songs")]
+                    for names in zip_longest(*groups):
+                        for name in names:
+                            if name is not None:
+                                append(name)
+                else:
                     for _, _, name in matches:
                         append(name)
 
@@ -492,13 +511,16 @@ class IndexWriter:
             self._entities.popitem(last=False)
         return entity_id
 
+    def _generation(self, kind: str) -> str:
+        return self.progress.get("generations", {}).get(kind, self.progress["generation"])
+
     def add_artist(self, source_id: str, name: str) -> None:
         entity_id = self._entity("artists", name)
         if entity_id is not None:
             self.connection.execute(
                 "INSERT INTO artists VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
                 "entity_id=excluded.entity_id, generation=excluded.generation",
-                (source_id, entity_id, self.progress["generation"]),
+                (source_id, entity_id, self._generation("artists")),
             )
 
     def add_album(self, source_id: str, name: str, artist: str) -> None:
@@ -509,7 +531,7 @@ class IndexWriter:
                 "INSERT INTO albums VALUES(?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
                 "entity_id=excluded.entity_id, artist_id=excluded.artist_id, "
                 "generation=excluded.generation",
-                (source_id, entity_id, artist_id, self.progress["generation"]),
+                (source_id, entity_id, artist_id, self._generation("albums")),
             )
 
     def add_songs(self, songs: Sequence[tuple[str, str, str, str, str]]) -> int:
@@ -520,7 +542,7 @@ class IndexWriter:
                 continue
             values = (str(source_id), self._entity("songs", title), self._entity("artists", artist),
                       self._entity("albums", album), self._entity("artists", album_artist),
-                      self.progress["generation"])
+                      self._generation("songs"))
             self.connection.execute(
                 "INSERT INTO songs VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
                 "title_id=excluded.title_id, artist_id=excluded.artist_id, album_id=excluded.album_id, "
@@ -594,7 +616,7 @@ class IndexWriter:
                 self.connection.executemany(
                     f"DELETE FROM {table} WHERE id=?",
                     ((source_id,) for source_id, generation in rows
-                     if generation != self.progress["generation"]),
+                     if generation != self._generation(table)),
                 )
                 if rows:
                     cursor[table] = rows[-1][0]

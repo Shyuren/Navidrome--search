@@ -26,7 +26,7 @@ def native_library(monkeypatch, tmp_path):
     state = {
         "scan": {"lastScan": stamp(10), "count": 6, "scanning": False},
         "scan_available": True, "login_status": 200, "native_status": 200,
-        "bad_page": None,
+        "bad_page": None, "sort_status": {}, "unordered_updated": set(), "totals": {},
         "requests": [], "fail": None, "gate_at": None,
         "entered": asyncio.Event(), "gate": asyncio.Event(),
         "artists": [{"id": "artist", "name": "周杰倫", "updatedAt": stamp(8)}],
@@ -63,8 +63,11 @@ def native_library(monkeypatch, tmp_path):
             assert request.headers["x-nd-authorization"] == f"Bearer {state['token']}"
             kind = path.rsplit("/", 1)[1] + "s"
             offset, end = int(request.url.params["_start"]), int(request.url.params["_end"])
-            assert request.url.params["_sort"] == "updated_at"
-            assert request.url.params["_order"] == "DESC"
+            sort = request.url.params["_sort"]
+            assert sort in {"id", "updated_at"}
+            assert request.url.params["_order"] == ("ASC" if sort == "id" else "DESC")
+            if (kind, sort) in state["sort_status"]:
+                return httpx.Response(state["sort_status"][kind, sort])
             if state["gate_at"] == (kind, offset):
                 state["entered"].set()
                 await state["gate"].wait()
@@ -72,9 +75,12 @@ def native_library(monkeypatch, tmp_path):
                 return httpx.Response(503)
             # Native JWTRefresher returns a bare token, not a Bearer prefix.
             state["token"] = f"refreshed-token-{len(state['requests'])}"
-            rows = sorted(state[kind], key=lambda row: row.get("updatedAt", ""), reverse=True)
+            rows = sorted(state[kind], key=lambda row: str(row.get(
+                "id" if sort == "id" else "updatedAt", "")), reverse=sort == "updated_at")
+            if sort == "updated_at" and kind in state["unordered_updated"]:
+                rows.reverse()
             page = rows[offset:end]
-            total = len(rows)
+            total = state["totals"].get((kind, offset), len(rows))
             if kind == "songs":
                 if state["bad_page"] == "truncated":
                     page = page[:1]
@@ -136,6 +142,8 @@ async def test_native_full_paging_and_token_refresh(native_library):
     assert index.status()["counts"] == {"songs": 6, "artists": 1, "albums": 1}
     assert offsets(state, "songs") == [0, 2, 4, 6]
     assert all("getArtists" not in request.url.path for request in state["requests"])
+    assert all(request.url.params["_sort"] == "id" for request in state["requests"]
+               if "/api/" in request.url.path)
     assert "测试歌曲0" in index.resolve_query("ceshigequ0")
     private_state = index._database.sync_state()
     assert private_state["watermarks"]["songs"].startswith("2026-11-08")
@@ -144,6 +152,135 @@ async def test_native_full_paging_and_token_refresh(native_library):
     assert "private-password" not in json.dumps(private_state)
     assert "initial-token" not in json.dumps(private_state)
     assert_integrity(index)
+
+
+async def test_full_id_order_records_maximum_timestamp_across_pages(native_library):
+    state = native_library
+    index = state["index"]
+    # updatedAt deliberately increases across id pages, then decreases again.
+    for row, day in zip(state["songs"], (4, 5, 12, 8, 7, 6), strict=True):
+        row["updatedAt"] = stamp(day)
+    await index.refresh()
+    assert index._database.sync_state()["watermarks"]["songs"].startswith("2026-11-12")
+    assert index.status()["counts"]["songs"] == 6
+    assert_integrity(index)
+
+
+@pytest.mark.parametrize("status", [400, 401, 404, 405, 422, 500, 501, 503])
+async def test_incremental_sort_http_failure_falls_back_only_for_that_kind(native_library, status):
+    state = native_library
+    index = state["index"]
+    await index.refresh()
+    state["scan"]["lastScan"] = stamp(11)
+    state["sort_status"]["artists", "updated_at"] = status
+    state["artists"][0].update(name="新歌手", updatedAt=stamp(11))
+    state["requests"].clear()
+    await index.refresh()
+    artist_sorts = [request.url.params["_sort"] for request in state["requests"]
+                    if request.url.path == "/music/api/artist"]
+    assert artist_sorts == ["updated_at", "id"]
+    assert all(request.url.params["_sort"] == "updated_at" for request in state["requests"]
+               if request.url.path in {"/music/api/album", "/music/api/song"})
+    assert offsets(state, "songs") == [0, 2]
+    assert "新歌手" in index.resolve_query("xingeshou", kind="artists")
+    assert not any("getArtists" in request.url.path for request in state["requests"])
+    assert_integrity(index)
+
+
+@pytest.mark.parametrize("kind", ["artists", "albums", "songs"])
+async def test_unordered_incremental_kind_restarts_by_id(native_library, kind):
+    state = native_library
+    index = state["index"]
+    if kind != "songs":
+        state[kind] += [{"id": f"z{i}", "name": f"Entity {i}", "updatedAt": stamp(day)}
+                        for i, day in enumerate((6, 5))]
+    await index.refresh()
+    state["scan"]["lastScan"] = stamp(11)
+    state[kind][-1]["updatedAt"] = stamp(11)
+    state["unordered_updated"].add(kind)
+    state["requests"].clear()
+    await index.refresh()
+    requests = [request for request in state["requests"]
+                if request.url.path == f"/music/api/{kind[:-1]}"]
+    assert requests[0].url.params["_sort"] == "updated_at"
+    assert requests[1].url.params["_sort"] == "id"
+    assert requests[1].url.params["_start"] == "0"
+    assert all(request.url.params["_sort"] == "id" for request in requests[1:])
+    assert index._database.sync_state()["watermarks"][kind].startswith("2026-11-11")
+    assert_integrity(index)
+
+
+async def test_missing_incremental_timestamp_restarts_only_that_kind_by_id(native_library):
+    state = native_library
+    index = state["index"]
+    await index.refresh()
+    state["scan"]["lastScan"] = stamp(11)
+    state["artists"][0].pop("updatedAt")
+    state["artists"][0]["name"] = "缺失时间戳"
+    state["requests"].clear()
+    await index.refresh()
+    artist_requests = [request for request in state["requests"]
+                       if request.url.path == "/music/api/artist"]
+    assert [request.url.params["_sort"] for request in artist_requests] == ["updated_at", "id"]
+    assert "artists" not in index._database.sync_state()["watermarks"]
+    assert "缺失时间戳" in index.resolve_query("queshishijianchuo", kind="artists")
+    assert_integrity(index)
+
+
+async def test_changed_total_resets_only_affected_cursor_before_retry(native_library):
+    state = native_library
+    index = state["index"]
+    state["totals"]["songs", 2] = 7
+    with pytest.raises(IndexerError, match="total changed"):
+        await index.refresh()
+    progress = index._database.sync_state()["progress"]
+    assert progress["cursor"]["artists_done"]
+    assert progress["cursor"]["albums_done"]
+    assert progress["cursor"]["songs_sort"] == "id"
+    assert "songs" not in progress["cursor"]
+    assert "songs_total" not in progress["cursor"]
+    assert "songs" not in progress["high_watermarks"]
+    assert index.status()["ready"] is False
+    # Committed batches remain readable, but the unsafe offset is never reused.
+    state["totals"].clear()
+    state["songs"][0]["updatedAt"] = stamp(3)
+    state["requests"].clear()
+    index.close()
+    reopened = SearchIndexer(index.base_url, index.username, index.password,
+                             page_size=2, db_path=index._database.path)
+    await reopened.refresh()
+    assert offsets(state, "artists") == []
+    assert offsets(state, "albums") == []
+    assert offsets(state, "songs") == [0, 2, 4, 6]
+    assert reopened.status()["counts"]["songs"] == 6
+    assert_integrity(reopened)
+
+
+async def test_total_checkpoint_detects_change_after_restart(native_library):
+    state = native_library
+    index = state["index"]
+    state["songs"][0]["updatedAt"] = stamp(20)
+    state["fail"] = ("songs", 2)
+    with pytest.raises(httpx.HTTPStatusError):
+        await index.refresh()
+    assert index._database.sync_state()["progress"]["cursor"]["songs_total"] == 6
+    index.close()
+    reopened = SearchIndexer(index.base_url, index.username, index.password,
+                             page_size=2, db_path=index._database.path)
+    state["fail"] = None
+    # Keep the scan marker unchanged to exercise the saved per-kind total.
+    state["songs"].pop(0)
+    state["requests"].clear()
+    with pytest.raises(IndexerError, match="total changed"):
+        await reopened.refresh()
+    assert offsets(state, "songs") == [2]
+    state["requests"].clear()
+    await reopened.refresh()
+    assert offsets(state, "songs") == [0, 2, 4]
+    assert reopened.status()["counts"]["songs"] == 5
+    assert reopened._database.sync_state()["watermarks"]["songs"].startswith("2026-11-08")
+    assert reopened.resolve_query("ceshigequ0") == ["ceshigequ0"]
+    assert_integrity(reopened)
 
 
 async def test_unchanged_scan_skips_login_and_pages(native_library):
@@ -243,7 +380,11 @@ async def test_incremental_failure_preserves_success_watermark_and_committed_edi
     state["fail"] = None
     state["requests"].clear()
     await index.refresh()
-    assert offsets(state, "songs") == [2]
+    # The failed incremental request switched only songs to an id traversal;
+    # its committed fallback checkpoint survives the retry.
+    assert offsets(state, "songs") == [2, 4, 6]
+    assert all(request.url.params["_sort"] == "id" for request in state["requests"]
+               if "/api/" in request.url.path)
     assert index._database.sync_state()["progress"] is None
     assert_integrity(index)
 

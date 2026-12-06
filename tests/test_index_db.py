@@ -14,12 +14,12 @@ from app.indexer import SearchIndexer
 from tests.index_helpers import seed_index
 
 
-@pytest.mark.parametrize("form", ["a", "Z", "7", "*", '"', "'"])
+@pytest.mark.parametrize("form", ["a", "Z", "7", "*", '"', "'", "  ", "!?", "？！"])
 def test_short_index_omits_single_ascii_characters(form):
     assert _short_terms([form]) == ""
 
 
-@pytest.mark.parametrize("form", ["qingtian", "love story", "lovestory", "étoile"])
+@pytest.mark.parametrize("form", ["qingtian", "love story", "lovestory", "étoile", "café", "naïve"])
 def test_latin_short_terms_only_store_two_character_prefix(form):
     assert _short_terms([form]).split() == [_short_token(form[:2])]
 
@@ -28,7 +28,7 @@ def test_short_index_preserves_cjk_windows_and_mixed_script_prefixes():
     terms = set(_short_terms(["晴天", "晴天", "東京の夜", "hello世界"]).split())
     assert terms == {_short_token(term) for term in (
         "晴", "天", "晴天", "東", "京", "の", "夜", "東京", "京の", "の夜",
-        "he", "世", "界", "世界",
+        "he", "o世", "世", "界", "世界",
     )}
     assert len(_short_terms(["a" * 10000]).split()) == 1
 
@@ -49,6 +49,39 @@ def test_short_fts_uses_column_details_and_prefix_search(tmp_path):
         assert index.resolve_query("ti", kind="songs") == ["ti"]
         assert "東京の夜" in index.resolve_query("の夜", kind="songs")
         assert "東京の夜" in index.resolve_query("夜", kind="songs")
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize(("query", "title"), [
+    ("k歌", "k歌之王"), ("a梦", "哆啦a梦"), ("b站", "我的b站"), ("歌k", "好歌k王"),
+])
+def test_short_fts_matches_mixed_ascii_cjk_boundaries(tmp_path, query, title):
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
+    try:
+        seed_index(index, [(title, "Artist", "Album")])
+        assert title in index.resolve_query(query, kind="songs")
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("song_count", [12, 80])
+def test_all_kind_exact_matches_reserve_artist_and_album_slots(tmp_path, song_count):
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
+    # Every distinct title has the exact same zjl initials, even above the SQL
+    # candidate limit; artist and album rows are deliberately inserted last.
+    titles = [first + second + third
+              for first in "早再最在" for second in "家间江见" for third in "来里路蓝流"]
+    try:
+        seed_index(index, [(title, "Other Artist", "Other Album")
+                           for title in titles[:song_count]]
+                   + [("晴天", "周杰伦", "紫禁楼")])
+        result = index.resolve_query("zjl", kind=None)
+        assert result[0] == "zjl"
+        assert len(result) == index.max_query_variants
+        assert "周杰伦" in result
+        assert "紫禁楼" in result
+        assert any(title in result for title in titles[:song_count])
     finally:
         index.close()
 

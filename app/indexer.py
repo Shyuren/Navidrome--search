@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol
+from uuid import uuid4
 
 import httpx
 from pypinyin import Style, lazy_pinyin
@@ -168,6 +169,14 @@ class SyncSource(Protocol):
     async def synchronize(self, writer: IndexWriter) -> None: ...
 
 
+class _NativePaginationError(IndexerError):
+    """An offset is no longer safe to resume without restarting this kind."""
+
+
+class _NativeSortError(IndexerError):
+    """This kind cannot safely use an updated_at cutoff."""
+
+
 class NativeApiSource:
     name = "navidrome"
 
@@ -176,9 +185,10 @@ class NativeApiSource:
         self.client = client
         self.token = token
         self._page_requested = False
-        self._totals: dict[str, int] = {}
 
-    async def _page(self, kind: str, offset: int) -> list[dict]:
+    async def _page(
+        self, kind: str, offset: int, sort: str, expected_total: int | None,
+    ) -> tuple[list[dict], int | None]:
         if self._page_requested and self.indexer.page_delay_ms:
             await asyncio.sleep(self.indexer.page_delay_ms / 1000)
         self._page_requested = True
@@ -186,12 +196,12 @@ class NativeApiSource:
             f"{self.indexer.base_url}/api/{kind[:-1]}",
             headers={"X-ND-Authorization": f"Bearer {self.token}"},
             params={"_start": offset, "_end": offset + self.indexer.page_size,
-                    "_sort": "updated_at", "_order": "DESC"},
+                    "_sort": sort, "_order": "ASC" if sort == "id" else "DESC"},
         )
-        response.raise_for_status()
         refreshed = response.headers.get("x-nd-authorization", "")
         if refreshed:
             self.token = refreshed.removeprefix("Bearer ")
+        response.raise_for_status()
         try:
             page = response.json()
         except ValueError as exc:
@@ -199,20 +209,42 @@ class NativeApiSource:
         if not isinstance(page, list) or any(not isinstance(item, dict) for item in page):
             raise IndexerError("Native metadata endpoint returned an invalid page")
         if len(page) > self.indexer.page_size:
-            raise IndexerError("Native metadata endpoint ignored pagination")
+            raise _NativePaginationError("Native metadata endpoint ignored pagination")
+        total = expected_total
         total_header = response.headers.get("x-total-count")
         if total_header is not None:
             try:
                 total = int(total_header)
             except ValueError as exc:
-                raise IndexerError("Native metadata endpoint returned an invalid total") from exc
-            if total < 0 or (kind in self._totals and total != self._totals[kind]):
-                raise IndexerError("Native metadata total changed during synchronization")
-            self._totals[kind] = total
-            if (offset + len(page) > total
-                    or (len(page) < self.indexer.page_size and offset + len(page) < total)):
-                raise IndexerError("Native metadata endpoint returned an incomplete page")
-        return page
+                raise _NativePaginationError(
+                    "Native metadata endpoint returned an invalid total",
+                ) from exc
+            if total < 0 or (expected_total is not None and total != expected_total):
+                raise _NativePaginationError("Native metadata total changed during synchronization")
+        if total is not None and (
+            offset + len(page) > total
+            or (len(page) < self.indexer.page_size and offset + len(page) < total)
+        ):
+            raise _NativePaginationError("Native metadata endpoint returned an incomplete page")
+        return page, total
+
+    async def _reset_kind(self, writer: IndexWriter, kind: str, sort: str) -> None:
+        # Keep other kinds and committed rows. Clear the unsafe offset, total,
+        # page signature and provisional watermark together, durably for retries.
+        progress = writer.progress
+        cursor = progress["cursor"]
+        for key in list(cursor):
+            if key == kind or key.startswith(f"{kind}_"):
+                del cursor[key]
+        cursor[f"{kind}_sort"] = sort
+        if progress["full"]:
+            # Rows committed before a total change must be seen again before
+            # cleanup can keep them; other kinds retain their own generations.
+            progress.setdefault("generations", {})[kind] = uuid4().hex
+        progress["high_watermarks"].pop(kind, None)
+        if sort == "updated_at" and kind in progress["watermarks"]:
+            progress["high_watermarks"][kind] = progress["watermarks"][kind]
+        await _worker(writer.commit_batch)
 
     async def synchronize(self, writer: IndexWriter) -> None:
         progress = writer.progress
@@ -220,52 +252,87 @@ class NativeApiSource:
         for kind in ("artists", "albums", "songs"):
             if cursor.get(f"{kind}_done"):
                 continue
-            offset = cursor.get(kind, 0)
-            cutoff = None if progress["full"] else progress["watermarks"].get(kind)
-            previous = cursor.get(f"{kind}_timestamp")
-            while True:
-                page = await self._page(kind, offset)
-                signature = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
-                if page and offset and signature == cursor.get(f"{kind}_page"):
-                    raise IndexerError("Native metadata endpoint repeated a page")
-                eligible = []
-                stopped = False
-                for record in page:
-                    stamp = _timestamp(record.get("updatedAt", record.get("updated_at")))
-                    if stamp is None:
-                        # Older native versions may omit updatedAt. Traverse this
-                        # kind fully on future runs rather than guessing a cutoff.
-                        cursor[f"{kind}_no_watermark"] = True
-                    elif previous is not None and stamp > previous:
-                        raise IndexerError("Native metadata is not ordered by updated_at DESC")
-                    if stamp is not None:
-                        previous = stamp
-                    # Inclusive boundary: identical timestamps can cross pages,
-                    # and an edit may retain the last successful timestamp.
-                    if cutoff is not None and stamp is not None and stamp < cutoff:
-                        stopped = True
-                        break
+            sort = cursor.get(f"{kind}_sort")
+            if sort not in {"id", "updated_at"}:
+                sort = ("id" if progress["full"] or not progress["watermarks"].get(kind)
+                        else "updated_at")
+                # Also invalidates checkpoints written by the old sorting policy.
+                await self._reset_kind(writer, kind, sort)
+            try:
+                try:
+                    await self._synchronize_kind(writer, kind, sort)
+                except (httpx.HTTPStatusError, _NativeSortError):
+                    if sort != "updated_at":
+                        raise
+                    _LOGGER.info("Native %s incremental sort unavailable; retrying by id ASC", kind)
+                    sort = "id"
+                    await self._reset_kind(writer, kind, sort)
+                    await self._synchronize_kind(writer, kind, sort)
+            except _NativePaginationError:
+                await self._reset_kind(writer, kind, sort)
+                raise
+
+    async def _synchronize_kind(self, writer: IndexWriter, kind: str, sort: str) -> None:
+        progress = writer.progress
+        cursor = progress["cursor"]
+        offset = cursor.get(kind, 0)
+        cutoff = progress["watermarks"].get(kind) if sort == "updated_at" else None
+        previous = cursor.get(f"{kind}_timestamp")
+        previous_id = cursor.get(f"{kind}_id")
+        while True:
+            page, total = await self._page(kind, offset, sort, cursor.get(f"{kind}_total"))
+            signature = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
+            if page and offset and signature == cursor.get(f"{kind}_page"):
+                raise _NativePaginationError("Native metadata endpoint repeated a page")
+            eligible = []
+            stopped = False
+            for record in page:
+                stamp = _timestamp(record.get("updatedAt", record.get("updated_at")))
+                if sort == "updated_at":
+                    if stamp is None or (previous is not None and stamp > previous):
+                        raise _NativeSortError("Native metadata is not ordered by updated_at DESC")
+                    previous = stamp
+                else:
+                    source_id = record.get("id")
+                    if (isinstance(source_id, (str, int)) and not isinstance(source_id, bool)
+                            and str(source_id).strip()):
+                        source_id = str(source_id)
+                        if previous_id is not None and source_id <= previous_id:
+                            raise _NativePaginationError("Native metadata is not ordered by id ASC")
+                        previous_id = source_id
+                if stamp is None:
+                    cursor[f"{kind}_no_watermark"] = True
+                # Validate the whole page's ordering, including rows below the
+                # inclusive cutoff, before committing any part of this page.
+                if cutoff is not None and stamp < cutoff:
+                    stopped = True
+                if not stopped:
                     eligible.append(record)
-                for start in range(0, len(eligible), _WRITE_BATCH_SIZE):
-                    batch = eligible[start:start + _WRITE_BATCH_SIZE]
-                    await _worker(writer.add_records, kind, batch)
-                    offset += len(batch)
-                    cursor[kind] = offset
-                    cursor[f"{kind}_page"] = signature
-                    for record in batch:
-                        stamp = _timestamp(record.get("updatedAt", record.get("updated_at")))
-                        if stamp is not None:
-                            high = progress["high_watermarks"].get(kind)
-                            progress["high_watermarks"][kind] = max(high or stamp, stamp)
-                            cursor[f"{kind}_timestamp"] = stamp
-                    await _worker(writer.commit_batch)
-                    self.indexer._log_progress(writer.song_count)
-                if stopped or len(page) < self.indexer.page_size:
-                    cursor[f"{kind}_done"] = True
-                    if cursor.get(f"{kind}_no_watermark"):
-                        progress["high_watermarks"].pop(kind, None)
-                    await _worker(writer.commit_batch)
-                    break
+            cursor[f"{kind}_total"] = total
+            for start in range(0, len(eligible), _WRITE_BATCH_SIZE):
+                batch = eligible[start:start + _WRITE_BATCH_SIZE]
+                await _worker(writer.add_records, kind, batch)
+                offset += len(batch)
+                cursor[kind] = offset
+                cursor[f"{kind}_page"] = signature
+                for record in batch:
+                    stamp = _timestamp(record.get("updatedAt", record.get("updated_at")))
+                    if stamp is not None:
+                        high = progress["high_watermarks"].get(kind)
+                        progress["high_watermarks"][kind] = max(high or stamp, stamp)
+                        cursor[f"{kind}_timestamp"] = stamp
+                    source_id = record.get("id")
+                    if (isinstance(source_id, (str, int)) and not isinstance(source_id, bool)
+                            and str(source_id).strip()):
+                        cursor[f"{kind}_id"] = str(source_id)
+                await _worker(writer.commit_batch)
+                self.indexer._log_progress(writer.song_count)
+            if stopped or len(page) < self.indexer.page_size:
+                cursor[f"{kind}_done"] = True
+                if cursor.get(f"{kind}_no_watermark"):
+                    progress["high_watermarks"].pop(kind, None)
+                await _worker(writer.commit_batch)
+                break
 
 
 class SubsonicApiSource:
