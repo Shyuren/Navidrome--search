@@ -1,6 +1,6 @@
 # Navidrome 中文搜索增强代理
 
-Python 3.11+ / FastAPI / httpx 实现的轻量搜索代理。无需改动音乐文件或客户端，支持中文简繁互搜、全拼 / 首字母以及常见日欧美歌手和歌曲的中文别名。
+Python 3.11+ / FastAPI / httpx 实现的轻量搜索代理。无需改动音乐文件或客户端，支持中文简繁互搜、常见日文汉字归一化、全拼 / 首字母以及常见日欧美歌手和歌曲的中文别名。元数据与检索词保存在本地 SQLite FTS5 数据库，重启可直接复用，适用于中小曲库与 45 万首级大曲库。
 
 支持两种部署方式，**同一份代码，无需切换运行参数**：生产多人服推荐让 Nginx / Caddy 仅转发搜索请求；个人小服可以让所有请求都经过本代理。两种方式均由 `NAVIDROME_URL` 指向真正的 Navidrome，不能指向网关或代理自身，以免请求循环。
 
@@ -13,7 +13,7 @@ Python 3.11+ / FastAPI / httpx 实现的轻量搜索代理。无需改动音乐�
                        └─ 登录 / 封面 / 音频 → navidrome:4533
 ```
 
-精确分流 `/rest/search`、`/rest/search2`、`/rest/search3`（每种均含 `.view`）及网页 `/api/song`、`/api/artist`、`/api/album`，同时保留 GET 查询、POST 表单和鉴权。`/healthz` 也指向代理，用于检查代理进程。不要去掉 `/rest` 前缀或改写请求体。
+精确分流 `/rest/search`、`/rest/search2`、`/rest/search3`（每种均含 `.view`）及网页 `/api/song`、`/api/artist`、`/api/album`，同时保留 GET 查询、POST 表单和鉴权。`/healthz` 和 `/readyz` 也指向代理，分别用于进程存活和索引就绪检查。不要去掉 `/rest` 前缀或改写请求体。
 
 先按下方 Compose 启动服务。若网关运行在宿主机，在 `.env` 设置 `PROXY_BIND=127.0.0.1`，将两个模板中的 `proxy:4534`、`navidrome:4533` 分别改成 `127.0.0.1:4534`、`127.0.0.1:4533`。Compose 默认仅将 Navidrome 发布到宿主机回环地址。
 
@@ -36,7 +36,7 @@ proxy_connect_timeout 3s;
 proxy_read_timeout 3600s;
 proxy_send_timeout 3600s;
 
-location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/(?:song|artist|album)|healthz)/?$ {
+location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/(?:song|artist|album)|healthz|readyz)/?$ {
     proxy_pass http://proxy:4534;
 }
 location / {
@@ -52,7 +52,7 @@ location / {
 
 ```caddyfile
 music.example.com {
-    @search path_regexp search ^/(rest/search(2|3)?(\.view)?|api/(song|artist|album)|healthz)/?$
+    @search path_regexp search ^/(rest/search(2|3)?(\.view)?|api/(song|artist|album)|healthz|readyz)/?$
     handle @search {
         reverse_proxy proxy:4534
     }
@@ -94,19 +94,22 @@ services:
       NAVIDROME_PASSWORD: ${NAVIDROME_PASSWORD:-}
       INDEX_REFRESH_SECONDS: ${INDEX_REFRESH_SECONDS:-300}
       REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-60}
-      MAX_QUERY_VARIANTS: ${MAX_QUERY_VARIANTS:-20}
+      INDEX_DB_PATH: ${INDEX_DB_PATH:-/data/search_index.db}
+      MAX_QUERY_VARIANTS: ${MAX_QUERY_VARIANTS:-8}
       MAX_SEARCH_RESULTS: ${MAX_SEARCH_RESULTS:-5000}
       MAX_CONCURRENT_SEARCHES: ${MAX_CONCURRENT_SEARCHES:-4}
       CUSTOM_ALIASES_PATH: ${CUSTOM_ALIASES_PATH:-}
-    # 启用外部别名时，取消目录挂载的注释并在 .env 设置容器内路径。
-    # volumes:
-    #   - ./custom-aliases:/aliases:ro
+    volumes:
+      - search-index-data:/data
+      # 可选外部别名目录；在 .env 设置容器内路径。
+      # - ./custom-aliases:/aliases:ro
     depends_on:
       - navidrome
     restart: unless-stopped
 
 volumes:
   navidrome-data:
+  search-index-data:
 ```
 
 1. 修改音乐目录挂载，或把已有音乐放到 `./music`。
@@ -132,9 +135,19 @@ volumes:
 
 5. 客户端地址由 Navidrome 的 `:4533` 改为代理的 `:4534`；如使用域名，只需让现有网关的上游端口改为 4534。公网 HTTPS 由现有网关提供。
 
-索引凭据只用于后台读取元数据。每次增强搜索仍携带**当前调用者的凭据**访问上游，代理不会使用索引账号替用户搜索或播放。索引账号不可见的曲目仍可通过原始搜索找到，但没有拼音增强。未配置索引凭据时请求可正常透传。
+索引凭据只用于后台读取元数据。每次增强搜索仍携带**当前调用者的凭据**访问上游，代理不会使用索引账号替用户搜索或播放。索引账号不可见的曲目仍可通过原始搜索找到，但没有拼音增强。缺少索引账号或密码时不自动同步；保留相同 `NAVIDROME_URL` 和 `NAVIDROME_USER`、仅清空密码时，仍可复用已有完整索引。清空或更换账号会使旧索引的来源校验不匹配；没有可复用索引时请求正常透传。
 
 已有 Navidrome 时，只部署 `proxy`，删除对示例 `navidrome` 服务的依赖，将 `NAVIDROME_URL` 改为已有实例在代理容器内可达的地址。URL 可带部署前缀，例如 `http://navidrome:4533/music`；代理外部路径应为 `/rest/...`、`/api/...`，网关需负责剥离外部前缀。上述分流模板假设部署在域名根路径；使用子路径时需同步调整匹配和路径映射。
+
+## 持久化索引与大曲库
+
+- `INDEX_DB_PATH` 默认 `/data/search_index.db`，必须是文件路径，不能使用空路径或 `:memory:`。启动只初始化或打开数据库，不把全库加载进 Python，也不等待上游扫描；已有来源匹配的完整索引立即可查，后台再刷新。首次没有数据库时，在第一次完整同步前搜索透明透传。
+- Compose 默认挂载独立的 `search-index-data:/data` 命名卷，容器重建不会丢失索引；不需要持久化时可移除该挂载。镜像预先创建 UID / GID `10001:10001` 可写的 `/data`，新命名卷继承其权限。若换成宿主机目录，例如 `./data:/data`，先创建目录并执行 `sudo chown 10001:10001 ./data`；已有卷也须确认相同权限。不要与 Navidrome 自身的 `/data` 共用同一目录。
+- 使用 WAL 模式；必须挂载**整个目录**，不能仅挂载 `.db` 文件，因为 SQLite 还要创建 `-wal` / `-shm` 文件。目录须可写，建议使用本机磁盘而非 NFS / SMB。备份时停止代理后复制目录，或使用 SQLite 在线备份接口，不要在运行中只复制主文件。数据库包含曲库名称，应按私有元数据保护，不含索引密码或认证令牌。
+- 同步以最多 500 首为一批在线程中写入，一个事务同时更新歌曲、歌手、专辑、简繁 / 拼音 / 别名检索词和统计信息。WAL 读连接在刷新期间仍读取上一版完整索引；失败或取消则回滚，包括已经写入的批次。完整刷新成功后原子提交。进程被终止后，SQLite 会恢复到上次已提交状态。
+- 不再常驻全库歌曲列表或 Python 倒排映射；同类同名元数据只保存一份检索词，通过带索引的关联列查找歌曲。写入缓存最多 8192 个元数据名称，拼音缓存最多 16384 项，SQLite 每连接页缓存目标为 8 MiB；同步仍需保存歌手 / 专辑 ID 去重集合，以及单次上游响应，因此这些上游实体的数量和单张专辑大小仍会影响峰值内存。每次查询只读取有限个候选：先用 B-tree 精确匹配，再用 FTS5 trigram 子串检索和 BM25 相关性排序；1–2 字符另用编码短词 FTS5 表，避免退回全表 `LIKE` 扫描。单个 ASCII 英文字母则不增强。
+- 45 万首级曲库首次建立索引仍需遍历所有歌手和专辑，耗时取决于上游响应、磁盘及元数据长度，并非秒级同步；**秒级复用是指已有数据库的启动读取**。全量事务的 WAL 会额外占用磁盘，建议预留至少当前索引大小 2–3 倍的空间。大库可将 `INDEX_REFRESH_SECONDS` 调至 `3600` 或更长；同步结束后才开始等待刷新间隔，不会叠加同步任务。每处理约 5000 首输出一条 INFO 进度，完成时输出各实体计数。
+- 数据库绑定上游 URL 与索引账号的不可逆指纹。换上游或账号时，旧数据不会作为该来源的索引提供增强，成功同步后替换；仅修改密码不影响复用。每份数据库供一个代理进程维护，多实例请各用独立数据库 / 卷。需要 SQLite FTS5 及 trigram tokenizer；镜像自带支持，本地 Python 可用 `sqlite3` 检查。数据库路径不可写、损坏或不支持 FTS5 时，代理仍存活并透传搜索，`/readyz` 显示未就绪；修复后自动重试。现有无法打开的数据库不会被应用删除。
 
 ## 外部别名与热加载
 
@@ -158,6 +171,19 @@ Compose 使用步骤：创建 `custom-aliases` 目录，将示例复制为 `cust
 
 `GET /healthz` 返回 `200 {"status":"ok"}`，也支持 `HEAD`。端点只检查代理是否能够响应，不连接上游，不依赖索引账号或首次刷新完成；它不代表 Navidrome 可用或索引已经就绪。Nginx / Caddy 模板将它转发到代理，镜像通过同一端点提供 Docker `HEALTHCHECK`。
 
+`GET /readyz`（也支持末尾 `/`）就绪时返回 `200`，尚未完整同步、来源不匹配或数据库不可用时返回 `503`。仅提供计数和同步状态，不返回凭据、上游地址、查询或具体曲目；不访问上游。首次同步中 `ready=false`，已有索引在后台刷新或刷新失败时仍为 `true`，与存活探针区分使用：
+
+```json
+{
+  "ready": true,
+  "counts": {"songs": 450000, "artists": 3000, "albums": 30000},
+  "last_sync": "2026-12-06T12:00:00+00:00",
+  "sync_status": "idle"
+}
+```
+
+上例为字段示意，不代表实际曲库统计。`last_sync` 为上次成功提交的 UTC 时间，未完成时为 `null`；计数来自同次提交，刷新中仍显示上一版，歌曲按上游 ID 去重，歌手 / 专辑统计遍历到的上游实体 ID，合辑歌手关联不会重复计算歌曲。`sync_status` 为 `idle`、`syncing`、`failed` 或 `cancelled`；无法读取数据库时为 `unavailable`。就绪只表示存在完整本地索引，不保证上游可访问或索引绝对实时。
+
 ## 本地开发与自测
 
 需要 Python 3.11+；真实 Navidrome 环境需要 Docker Engine 与 Compose 插件。MP3 使用 LAME Python 绑定生成，无需系统 ffmpeg。
@@ -172,6 +198,8 @@ docker compose -f docker-compose.dev.yml up -d
 export NAVIDROME_URL=http://127.0.0.1:14533
 export NAVIDROME_USER=your-test-user
 export NAVIDROME_PASSWORD=your-test-password
+# 本地可写目录，避免使用容器默认的 /data；已被 Git 忽略。
+export INDEX_DB_PATH=./data/search_index.db
 .venv/bin/uvicorn app.proxy:app --host 127.0.0.1 --port 4534
 ```
 
@@ -182,9 +210,10 @@ export NAVIDROME_PASSWORD=your-test-password
 ```sh
 .venv/bin/pytest -q
 .venv/bin/ruff check app tests scripts
+docker compose config --quiet
 ```
 
-测试使用模拟 HTTP 上游，无需运行 Navidrome。覆盖简繁、全拼 / 首字母、多音字归一化、外部别名热加载与原子刷新、六个 Subsonic 路径的 GET / POST 与 JSON / XML、网页歌曲 / 歌手 / 专辑分类筛选、分页去重、认证隔离、空查询和缓冲失败回退。并发测试覆盖全局候选请求及响应读取上限、满载透传、取消与失败后的资源释放；健康检查测试验证不依赖上游和索引。音频测试验证 Range 相关头与首块数据在上游完成前到达下游。实际客户端兼容性还应使用自己的曲库与客户端验证。
+测试使用模拟 HTTP 上游，无需运行 Navidrome。覆盖简繁、常见日文汉字归一化、全拼 / 首字母、多音字归一化、外部别名热加载与原子刷新、六个 Subsonic 路径的 GET / POST 与 JSON / XML、网页歌曲 / 歌手 / 专辑分类筛选、分页去重、认证隔离、空查询和缓冲失败回退。持久化测试覆盖数据库重开复用、来源隔离、WAL 读取一致性、分批写入的失败 / 取消回滚、FTS5 完整性、短词与特殊字符查询、排序及候选数限制。并发测试覆盖全局候选请求及响应读取上限、满载透传、取消与失败后的资源释放；健康检查测试验证不依赖上游、数据库故障时存活与透传仍可用、SQLite 查询不阻塞事件循环。音频测试验证 Range 相关头与首块数据在上游完成前到达下游。实际客户端兼容性还应使用自己的曲库与客户端验证。
 
 ## 搜索行为与边界
 
@@ -192,11 +221,11 @@ export NAVIDROME_PASSWORD=your-test-password
 - 兼容旧版 `searchResult/match`、`offset/count` 与新版 `searchResult2/3` 的 artist / album / song 分页。上游不支持的接口或错误响应保持原样，不替上游补造接口。
 - 网页 `/api/song` 支持 `title` / `q` / `query`，`/api/artist` 和 `/api/album` 支持 `name` / `q` / `query`；均支持 JSON 编码 `filter` / `_filter` 中对应字段，保留其他筛选、排序与认证参数。三类接口分别使用歌曲标题、歌手名、专辑名候选，歌曲候选还可通过所属歌手与专辑的拼音和别名找到。
 - 每个候选词从零查询上游，再按 ID 去重、应用原分页。网页端按 `_sort` / `_order` 排序并更新 `X-Total-Count`；中文排序采用 Python 字符串规则，可能与数据库略有差别。
-- 默认每次最多 20 个查询词、每类最多 5000 条合并结果；空查询、纯空白、原始查询超过 256 字符或 POST 表单超过 64 KiB 时直接透传，不调用查询解析器。POST 表单中的空查询优先于 URL 中的旧查询。每个搜索响应最多缓冲 16 MiB；原始响应超限时转为流式透传，候选响应超限或增强失败时返回原始结果。宽泛查询可能截断，总数是当前候选集合数量。
-- `MAX_CONCURRENT_SEARCHES` 默认 4，同时约束活跃增强搜索数及全局候选上游请求数，候选响应读取期间也占用名额。达到增强搜索上限后，新请求只透传原始搜索，不排队增强；普通请求与音频不占用这些名额。
+- 默认每次最多 8 个查询词（含原查询，由 `MAX_QUERY_VARIANTS` 控制）、每类最多 5000 条合并结果；空查询、纯空白、原始查询超过 256 字符或 POST 表单超过 64 KiB 时直接透传，不调用查询解析器。POST 表单中的空查询优先于 URL 中的旧查询。单个 ASCII 英文字母不增强；将 `MAX_QUERY_VARIANTS=1` 可禁用查询扩展。每个搜索响应最多缓冲 16 MiB；原始响应超限时转为流式透传，候选响应超限或增强失败时返回原始结果。宽泛查询可能截断，总数是当前候选集合数量。
+- `MAX_CONCURRENT_SEARCHES` 默认 4，在启动本地查询解析前占用增强名额，同时约束活跃增强搜索数及全局候选上游请求数，候选响应读取期间也占用名额。SQLite 查询在线程中执行，避免阻塞事件循环。达到增强搜索上限后，新请求只透传原始搜索，不排队增强；普通请求与音频不占用这些名额。
 - 拼音先统一简体再按词组生成全拼和首字母，避免「重慶、長安、音樂、銀行」在繁体输入下产生错误读音；简繁原文仍可互搜。
 - 普通请求不经过搜索缓冲。过滤 HTTP hop-by-hop 头，保留认证、Cookie、重复响应头和音频字节；支持 HTTP，当前不支持 WebSocket。
-- 索引仅在内存，重启后重新建立。内置别名位于 [app/aliases.json](app/aliases.json)；部署时用 `CUSTOM_ALIASES_PATH` 扩充并热加载，无需修改应用或镜像。
+- 索引持久化在 `INDEX_DB_PATH`，重启复用来源匹配的完整数据库，后台再全量刷新；同步失败或取消时保留上次提交。内置别名位于 [app/aliases.json](app/aliases.json)；部署时用 `CUSTOM_ALIASES_PATH` 扩充并热加载，无需修改应用或镜像。
 
 ## 配置
 
@@ -205,9 +234,10 @@ export NAVIDROME_PASSWORD=your-test-password
 | `NAVIDROME_URL` | `http://127.0.0.1:14533` | 真正上游地址；Compose 中为 `http://navidrome:4533` |
 | `NAVIDROME_USER` | 空 | 索引账号 |
 | `NAVIDROME_PASSWORD` | 空 | 索引密码 |
-| `INDEX_REFRESH_SECONDS` | `300` | 后台刷新周期 |
+| `INDEX_DB_PATH` | `/data/search_index.db` | SQLite FTS5 文件路径；持久化整个所在目录，本地开发可设为 `./data/search_index.db` |
+| `INDEX_REFRESH_SECONDS` | `300` | 每次同步结束后等待的秒数；大曲库可调至 `3600` 或更长 |
 | `REQUEST_TIMEOUT_SECONDS` | `60` | 建连及搜索读取超时；普通流不设读取超时 |
-| `MAX_QUERY_VARIANTS` | `20` | 每次搜索最大查询词数 |
+| `MAX_QUERY_VARIANTS` | `8` | 每次搜索最大查询词数，包含原查询；设为 `1` 禁用扩展 |
 | `MAX_SEARCH_RESULTS` | `5000` | 各类合并结果上限 |
 | `MAX_CONCURRENT_SEARCHES` | `4` | 活跃增强搜索数及全局候选请求并发上限；满载时仅透传原始搜索 |
 | `CUSTOM_ALIASES_PATH` | 空 | 外部别名 JSON 路径，每次索引刷新重新读取；容器内须挂载可读文件 |
@@ -221,7 +251,8 @@ export NAVIDROME_PASSWORD=your-test-password
 ```text
 app/config.py             环境变量配置与校验
 app/proxy.py              流式反代、搜索识别与结果合并
-app/indexer.py            Subsonic 同步、简繁 / 拼音 / 别名索引
+app/indexer.py            Subsonic 同步、简繁 / 拼音 / 别名检索词生成
+app/index_db.py           SQLite FTS5 持久化、WAL 事务和候选检索
 app/aliases.json          常见外文歌手 / 歌曲中文别名
 deploy/                   Nginx / Caddy 按路径分流模板
 scripts/gen_mock_music.py 五首带 ID3 的静音 MP3 生成器

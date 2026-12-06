@@ -257,11 +257,18 @@ def create_app(settings=None, *, indexer=None, transport=None):
     indexer = indexer or SearchIndexer(settings.navidrome_url, settings.navidrome_user,
                                        settings.navidrome_password,
                                        refresh_interval=settings.index_refresh_seconds,
-                                       custom_aliases_path=settings.custom_aliases_path)
+                                       custom_aliases_path=settings.custom_aliases_path,
+                                       db_path=settings.index_db_path,
+                                       max_query_variants=settings.max_query_variants)
 
     @asynccontextmanager
     async def lifespan(app):
         set_default_indexer(indexer)
+        if isinstance(indexer, SearchIndexer):
+            try:
+                await indexer.initialize()
+            except Exception as exc:  # noqa: BLE001 -- an optional index cannot stop proxy startup
+                log.warning("Search index unavailable at startup (%s)", type(exc).__name__)
         async with httpx.AsyncClient(
             transport=transport, follow_redirects=False, trust_env=False,
             timeout=httpx.Timeout(settings.request_timeout_seconds, read=None),
@@ -271,7 +278,7 @@ def create_app(settings=None, *, indexer=None, transport=None):
             if settings.navidrome_user and settings.navidrome_password:
                 task = asyncio.create_task(indexer.run())
             else:
-                log.warning("Index credentials unset; search requests will pass through")
+                log.warning("Index credentials unset; automatic index refresh disabled")
             try:
                 yield
             finally:
@@ -367,6 +374,17 @@ def create_app(settings=None, *, indexer=None, transport=None):
         # Liveness is independent of Navidrome availability and index readiness.
         return {"status": "ok"}
 
+    @app.get("/readyz")
+    @app.get("/readyz/")
+    async def readyz():
+        try:
+            status = await asyncio.to_thread(indexer.status)
+        except Exception:  # noqa: BLE001 -- status must not expose internal errors or credentials
+            status = {"ready": False, "counts": {"songs": 0, "artists": 0, "albums": 0},
+                      "last_sync": None, "sync_status": "unavailable"}
+        return Response(json.dumps(status), status_code=200 if status["ready"] else 503,
+                        media_type="application/json")
+
     @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"])
     async def proxy(request: Request, path: str):
         body, form = b"" if request.method in {"GET", "HEAD"} else None, None
@@ -397,24 +415,28 @@ def create_app(settings=None, *, indexer=None, transport=None):
         spec = detect_search(request.url.path, request.method,
                              list(request.query_params.multi_items()), form) if search_path else None
         terms = []
-        if spec and len(spec.term) <= MAX_QUERY_LENGTH:
-            try:
-                resolved = (indexer.resolve_query(spec.term, kind=spec.entity)
-                            if spec.entity else indexer.resolve_query(spec.term))
-                terms = list(dict.fromkeys([spec.term] + resolved))
-                terms = terms[:settings.max_query_variants]
-            except Exception:
-                log.exception("Query resolver unavailable; forwarding original search")
         admitted = False
-        if len(terms) > 1:
-            # No await separates this check and the immediate acquisition. Bound
-            # both buffered searches and their fan-out; overload stays transparent.
-            if expansion_slots.locked():
-                terms = []
-            else:
+        try:
+            term = spec.term.strip() if spec else ""
+            single_letter = len(term) == 1 and term.isascii() and term.isalpha()
+            if (spec and len(spec.term) <= MAX_QUERY_LENGTH and not single_letter
+                    and settings.max_query_variants > 1 and not expansion_slots.locked()):
+                # Reserve capacity before dispatching SQLite work as well as
+                # upstream fan-out. Overload must not queue unbounded workers.
                 await expansion_slots.acquire()
                 admitted = True
-        try:
+                try:
+                    resolved = await asyncio.to_thread(
+                        indexer.resolve_query, spec.term,
+                        **({"kind": spec.entity} if spec.entity else {}),
+                    )
+                    terms = list(dict.fromkeys([spec.term] + resolved))[:settings.max_query_variants]
+                except Exception as exc:  # noqa: BLE001 -- any resolver failure must pass through
+                    log.warning("Query resolver unavailable; forwarding original search (%s)",
+                                type(exc).__name__)
+                if len(terms) <= 1:
+                    expansion_slots.release()
+                    admitted = False
             original = await send(request, body=body, search=bool(spec and len(terms) > 1))
             if not spec or len(terms) <= 1 or original.status_code != 200:
                 return stream_response(original)

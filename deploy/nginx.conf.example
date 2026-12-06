@@ -33,7 +33,7 @@ server {
 
     # No URI suffix in proxy_pass: keep the original path, query, method,
     # form body, Authorization/Cookie and Subsonic credentials.
-    location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/(?:song|artist|album)|healthz)/?$ {
+    location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/(?:song|artist|album)|healthz|readyz)/?$ {
         proxy_pass http://navidrome_search;
     }
 

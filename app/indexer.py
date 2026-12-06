@@ -1,9 +1,9 @@
-"""Immutable, locally searched metadata snapshots from the Subsonic JSON API.
+"""Persistent, locally searched metadata from the Subsonic JSON API.
 
-``base_url`` is the Navidrome root URL (including any deployment prefix).
-The all-artists traversal deliberately does not select a musicFolderId: Subsonic
-then returns every music folder available to the configured account. ``page_size``
-is accepted for API compatibility; this traversal uses no paginated endpoints.
+``base_url`` includes any deployment prefix. Traversal deliberately omits
+musicFolderId to fetch all folders visible to the indexing account. SQLite writes,
+normalization and alias loading run in workers; no full-library Python snapshot
+is retained. The synchronous resolver must also be called in a worker by ASGI.
 """
 
 from __future__ import annotations
@@ -17,20 +17,35 @@ import re
 import secrets
 import unicodedata
 from collections.abc import Mapping
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
 import httpx
 from pypinyin import Style, lazy_pinyin
 from zhconv import convert
 
+from app.index_db import IndexDatabase, IndexWriter
+
 __all__ = ["IndexerError", "SearchIndexer", "resolve_query", "set_default_indexer"]
 
 _LOGGER = logging.getLogger(__name__)
-_MAX_RESULTS = 20
+_WRITE_BATCH_SIZE = 500
+_PROGRESS_INTERVAL = 5000
+# Common Japanese shinjitai and music-library characters not all covered by
+# zhconv. This deliberately stays small; it is not Japanese transliteration.
+_JAPANESE_KANJI = str.maketrans({
+    "師": "师", "澤": "泽", "沢": "泽", "櫻": "樱", "桜": "樱", "駅": "站",
+    "楽": "乐", "黒": "黑", "広": "广", "國": "国", "圀": "国", "円": "圆",
+    "図": "图", "関": "关", "気": "气", "聲": "声", "声": "声", "戀": "恋",
+    "変": "变", "帰": "归", "売": "卖", "読": "读", "竜": "龙", "龍": "龙",
+    "斉": "齐", "斎": "斋", "辺": "边", "邊": "边", "浜": "滨", "濱": "滨",
+    "実": "实", "學": "学", "学": "学", "栄": "荣", "榮": "荣", "夢": "梦",
+    "鉄": "铁", "鐵": "铁", "続": "续", "續": "续", "緑": "绿", "綠": "绿",
+    "歩": "步", "歳": "岁", "嵗": "岁", "恵": "惠", "惠": "惠", "徳": "德",
+    "靑": "青", "靜": "静", "静": "静", "駆": "驱", "壊": "坏", "涙": "泪",
+    "眞": "真", "真": "真", "髙": "高", "﨑": "崎", "崎": "崎",
+})
 
 
 class IndexerError(RuntimeError):
@@ -46,9 +61,14 @@ def _latin_initials(value: str) -> str:
     return re.sub(r"[A-Za-z]+", lambda match: match[0][0], value)
 
 
+def _simplified(value: str) -> str:
+    return convert(_normalize(value).translate(_JAPANESE_KANJI), "zh-cn")
+
+
 def _spellings(value: str) -> tuple[str, ...]:
     normalized = _normalize(value)
-    return tuple(dict.fromkeys((normalized, convert(normalized, "zh-cn"), convert(normalized, "zh-tw"))))
+    return tuple(dict.fromkeys((normalized, convert(normalized, "zh-cn"),
+                                convert(normalized, "zh-tw"), _simplified(value))))
 
 
 @lru_cache(maxsize=16384)
@@ -56,7 +76,7 @@ def _variants(value: str) -> tuple[str, ...]:
     variants: dict[str, None] = {}
     # Phrase dictionaries use simplified Chinese. Transliteration of traditional
     # spellings alone misreads e.g. 重慶 / 長安 / 音樂 / 銀行.
-    text = convert(_normalize(value), "zh-cn")
+    text = _simplified(value)
     for candidate in (
         *_spellings(value),
         "".join(lazy_pinyin(text, errors=lambda part: part)),
@@ -69,13 +89,17 @@ def _variants(value: str) -> tuple[str, ...]:
     return tuple(variants)
 
 
-@dataclass(frozen=True)
-class _Snapshot:
-    postings: Mapping[str, tuple[str, ...]]
-    scoped_postings: Mapping[str, Mapping[str, tuple[str, ...]]]
-
-
-_EMPTY_SNAPSHOT = _Snapshot(MappingProxyType({}), MappingProxyType({}))
+async def _worker(function, *args):
+    # to_thread cannot stop an already running SQLite operation. Wait for it
+    # before rolling back or closing the writer, including on cancellation.
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await task
+        finally:
+            raise
 
 
 def _object(value: Any, label: str) -> dict[str, Any]:
@@ -119,20 +143,29 @@ class SearchIndexer:
         page_size: int = 500,
         *,
         custom_aliases_path: str | Path | None = None,
+        db_path: str | Path = "/data/search_index.db",
+        max_query_variants: int = 8,
     ) -> None:
         if not math.isfinite(refresh_interval) or refresh_interval <= 0:
             raise ValueError("refresh_interval must be positive and finite")
         if page_size <= 0:
             raise ValueError("page_size must be positive")
+        if max_query_variants < 1:
+            raise ValueError("max_query_variants must be positive")
+        if not str(db_path).strip() or str(db_path) == ":memory:":
+            raise ValueError("db_path must be a persistent SQLite file")
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
         self.refresh_interval = refresh_interval
         self.page_size = page_size
+        self.max_query_variants = max_query_variants
         self.custom_aliases_path = Path(custom_aliases_path) if custom_aliases_path else None
-        self._snapshot = _EMPTY_SNAPSHOT
+        # Do not persist usernames, passwords, tokens or upstream response bodies.
+        source_key = hashlib.sha256(f"{self.base_url}\n{username}".encode()).hexdigest()
+        self._database = IndexDatabase(db_path, source_key)
         self._refresh_lock = asyncio.Lock()
-        self._aliases = self._load_aliases()
+        self._sync_status = "idle"
 
     @staticmethod
     def _load_aliases(custom_path: Path | None = None) -> dict[str, dict[str, tuple[str, ...]]]:
@@ -208,140 +241,122 @@ class SearchIndexer:
             raise IndexerError(f"Subsonic {method} failed ({detail})")
         return envelope
 
+    async def initialize(self) -> None:
+        """Open the persisted index without rebuilding it or contacting Navidrome."""
+        await _worker(self._database.initialize)
+
+    def status(self) -> dict:
+        """Safe public status; call in a worker, just like resolve_query."""
+        return {**self._database.status(), "sync_status": self._sync_status}
+
+    @staticmethod
+    def _entity_forms(
+        kind: str, value: str, aliases: Mapping[str, Mapping[str, tuple[str, ...]]],
+    ) -> tuple[str, ...]:
+        forms = dict.fromkeys(_variants(value))
+        for spelling in _spellings(value):
+            for key in (spelling, spelling.replace(" ", "")):
+                forms.update(dict.fromkeys(aliases.get(kind, {}).get(key, ())))
+        return tuple(forms)
+
     async def refresh(self) -> None:
-        """Fetch a complete library; raise on failure without changing the snapshot."""
+        """Stream a complete library into one transaction, rolling back failures."""
         async with self._refresh_lock:
-            aliases = await asyncio.to_thread(self._load_aliases, self.custom_aliases_path)
-            songs: list[tuple[str, str, str]] = []
-            metadata: list[tuple[str, str]] = []
-            seen_artists: set[str] = set()
-            seen_albums: set[str] = set()
-            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
-                response = await self._request(client, "getArtists")
-                artists = _object(response.get("artists"), "artists")
-                for group in _objects(artists.get("index", []), "artist indexes"):
-                    for artist_ref in _objects(group.get("artist", []), "artists"):
-                        artist_id = _identifier(artist_ref.get("id"), "artist")
-                        if artist_id in seen_artists:
+            self._sync_status = "syncing"
+            writer = None
+            try:
+                aliases = await _worker(self._load_aliases, self.custom_aliases_path)
+                writer = IndexWriter(self._database,
+                                     lambda kind, value: self._entity_forms(kind, value, aliases))
+                await _worker(writer.begin)
+                await self._fetch_library(writer)
+                counts = await _worker(writer.commit)
+                self._sync_status = "idle"
+                _LOGGER.info("Search index refreshed: %d songs, %d artists, %d albums",
+                             counts["songs"], counts["artists"], counts["albums"])
+            except asyncio.CancelledError:
+                self._sync_status = "cancelled"
+                raise
+            except Exception:
+                self._sync_status = "failed"
+                raise
+            finally:
+                if writer is not None:
+                    await _worker(writer.close)
+
+    async def _fetch_library(self, writer: IndexWriter) -> None:
+        songs: list[tuple[str, str, str, str, str]] = []
+        seen_artists: set[str] = set()
+        seen_albums: set[str] = set()
+        next_progress = _PROGRESS_INTERVAL
+
+        async def flush() -> None:
+            nonlocal next_progress
+            if songs:
+                count = await _worker(writer.add_songs, songs)
+                songs.clear()
+                if count >= next_progress:
+                    _LOGGER.info("Search index sync progress: %d songs, %d artists, %d albums",
+                                 count, len(seen_artists), len(seen_albums))
+                    next_progress = (count // _PROGRESS_INTERVAL + 1) * _PROGRESS_INTERVAL
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            response = await self._request(client, "getArtists")
+            artists = _object(response.get("artists"), "artists")
+            for group in _objects(artists.get("index", []), "artist indexes"):
+                for artist_ref in _objects(group.get("artist", []), "artists"):
+                    artist_id = _identifier(artist_ref.get("id"), "artist")
+                    if artist_id in seen_artists:
+                        continue
+                    seen_artists.add(artist_id)
+                    response = await self._request(client, "getArtist", id=artist_id)
+                    artist = _object(response.get("artist"), "artist")
+                    artist_name = _text(artist.get("name")) or _text(artist_ref.get("name"))
+                    await _worker(writer.add_artist, artist_id, artist_name)
+                    for album_ref in _complete_children(artist, "album", "albumCount"):
+                        album_id = _identifier(album_ref.get("id"), "album")
+                        if album_id in seen_albums:
                             continue
-                        seen_artists.add(artist_id)
-                        response = await self._request(client, "getArtist", id=artist_id)
-                        artist = _object(response.get("artist"), "artist")
-                        artist_name = _text(artist.get("name")) or _text(artist_ref.get("name"))
-                        metadata.append(("artists", artist_name))
-                        for album_ref in _complete_children(artist, "album", "albumCount"):
-                            album_id = _identifier(album_ref.get("id"), "album")
-                            if album_id in seen_albums:
-                                continue
-                            seen_albums.add(album_id)
-                            response = await self._request(client, "getAlbum", id=album_id)
-                            album = _object(response.get("album"), "album")
-                            album_name = _text(album.get("name")) or _text(album_ref.get("name"))
-                            album_artist = _text(album.get("artist")) or artist_name
-                            metadata.extend((("albums", album_name), ("artists", album_artist)))
-                            for song in _complete_children(album, "song", "songCount"):
-                                title = _text(song.get("title"))
-                                if not title:
-                                    raise IndexerError("Invalid Subsonic song: missing title")
-                                song_artist = _text(song.get("artist")) or album_artist
-                                song_album = _text(song.get("album")) or album_name
-                                songs.append((title, song_artist, song_album))
-                                # Also associate compilation tracks with their album artist.
-                                if album_artist and album_artist != song_artist:
-                                    songs.append((title, album_artist, song_album))
-            snapshot = self._build_snapshot(songs, metadata, aliases=aliases)
-            self._aliases = aliases
-            self._snapshot = snapshot
-            _LOGGER.info("Search index refreshed: %d songs, %d keys", len(songs), len(snapshot.postings))
-
-    def _build_snapshot(
-        self, songs: list[tuple[str, str, str]], metadata: list[tuple[str, str]],
-        *, aliases: Mapping[str, Mapping[str, tuple[str, ...]]] | None = None,
-    ) -> _Snapshot:
-        alias_groups = self._aliases if aliases is None else aliases
-        postings: dict[str, dict[str, None]] = {}
-        scoped: dict[str, dict[str, dict[str, None]]] = {
-            kind: {} for kind in ("songs", "artists", "albums")
-        }
-
-        def add(
-            kind: str, value: str, targets: tuple[str, ...], *, scope: str
-        ) -> None:
-            if not value.strip():
-                return
-            forms = dict.fromkeys(_variants(value))
-            aliases = alias_groups.get(kind, {})
-            for spelling in _spellings(value):
-                for key in (spelling, spelling.replace(" ", "")):
-                    forms.update(dict.fromkeys(aliases.get(key, ())))
-            for form in forms:
-                matches = postings.setdefault(form, {})
-                for target in targets:
-                    if target and len(matches) < _MAX_RESULTS:
-                        matches[target] = None
-                matches = scoped[scope].setdefault(form, {})
-                for target in targets:
-                    if target and len(matches) < _MAX_RESULTS:
-                        matches[target] = None
-
-        # Reserve bounded postings for song titles before adding metadata fallbacks.
-        for title, _, _ in songs:
-            add("songs", title, (title,), scope="songs")
-        for title, artist, album in songs:
-            add("artists", artist, (title,), scope="songs")
-            add("albums", album, (title,), scope="songs")
-        for _, artist, album in songs:
-            add("artists", artist, (artist,), scope="artists")
-            add("albums", album, (album,), scope="albums")
-        for kind, value in metadata:
-            add(kind, value, (value,), scope=kind)
-        return _Snapshot(
-            MappingProxyType({key: tuple(values) for key, values in postings.items()}),
-            MappingProxyType({
-                kind: MappingProxyType({key: tuple(values) for key, values in entries.items()})
-                for kind, entries in scoped.items()
-            }),
-        )
+                        seen_albums.add(album_id)
+                        response = await self._request(client, "getAlbum", id=album_id)
+                        album = _object(response.get("album"), "album")
+                        album_name = _text(album.get("name")) or _text(album_ref.get("name"))
+                        album_artist = _text(album.get("artist")) or artist_name
+                        await _worker(writer.add_album, album_id, album_name, album_artist)
+                        for song in _complete_children(album, "song", "songCount"):
+                            title = _text(song.get("title"))
+                            if not title.strip():
+                                raise IndexerError("Invalid Subsonic song: missing title")
+                            song_id = _identifier(song.get("id"), "song")
+                            song_artist = _text(song.get("artist")) or album_artist
+                            song_album = _text(song.get("album")) or album_name
+                            songs.append((song_id, title, song_artist, song_album, album_artist))
+                            if len(songs) >= _WRITE_BATCH_SIZE:
+                                await flush()
+            await flush()
 
     async def run(self) -> None:
         """Refresh immediately, then periodically; cancellation propagates to the caller."""
         while True:
             try:
                 await self.refresh()
-            except Exception:
-                _LOGGER.warning("Search index refresh failed; retaining previous snapshot", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 -- retry all refresh failures without secrets
+                # HTTP exception text can contain the token-bearing request URL.
+                _LOGGER.warning("Search index refresh failed; retaining previous index (%s)",
+                                type(exc).__name__)
             await asyncio.sleep(self.refresh_interval)
 
     def resolve_query(self, raw_query: str, *, kind: str | None = None) -> list[str]:
-        """Return the original query and up to 19 matching real metadata values."""
-        result = [raw_query]
-        if not raw_query.strip():
-            return result
-        # Index entries already contain pinyin and initials. Abbreviating an
-        # English query here would make e.g. "Lemonade" match any "l" entry.
+        """Return the original query and bounded FTS-ranked real metadata values."""
+        normalized = _normalize(raw_query)
+        if (not normalized or len(raw_query) > 256 or self.max_query_variants == 1
+                or (len(normalized) == 1 and normalized.isascii() and normalized.isalpha())
+                or kind not in (None, "songs", "artists", "albums")):
+            return [raw_query]
+        # Do not abbreviate input: "Lemonade" must not match every "l" initial.
         forms = tuple(dict.fromkeys(form for spelling in _spellings(raw_query)
-                                    for form in (spelling, spelling.replace(" ", ""))))
-        snapshot = self._snapshot
-        postings = snapshot.postings if kind is None else snapshot.scoped_postings.get(kind, {})
-        seen = {raw_query}
-
-        def append(targets: tuple[str, ...]) -> bool:
-            for target in targets:
-                if target not in seen:
-                    seen.add(target)
-                    result.append(target)
-                    if len(result) == _MAX_RESULTS:
-                        return True
-            return False
-
-        # Exact spellings, aliases and transliterations take priority over partials.
-        for form in forms:
-            if append(postings.get(form, ())):
-                return result
-        for key, targets in postings.items():
-            if any(form in key for form in forms) and append(targets):
-                break
-        return result
+                                    for form in (spelling, spelling.replace(" ", "")) if form))
+        return self._database.resolve(raw_query, forms, limit=self.max_query_variants, kind=kind)
 
 
 _default_indexer: SearchIndexer | None = None

@@ -57,7 +57,8 @@ async def test_health_is_available_while_first_index_refresh_is_pending():
 
 async def test_missing_custom_alias_file_does_not_block_health(tmp_path):
     path = tmp_path / "missing.json"
-    app = create_app(Settings(custom_aliases_path=str(path)))
+    app = create_app(Settings(custom_aliases_path=str(path),
+                              index_db_path=str(tmp_path / "index.db")))
     assert app.state.indexer.custom_aliases_path == path
     async with (
         app.router.lifespan_context(app),

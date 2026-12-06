@@ -7,13 +7,14 @@ from pathlib import Path
 import pytest
 
 from app.indexer import SearchIndexer
+from tests.index_helpers import seed_index
 from tests.test_proxy import client_for, reply
 
 
 @pytest.fixture
-def native_index():
-    index = SearchIndexer("http://upstream")
-    index._snapshot = index._build_snapshot([
+def native_index(tmp_path):
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
+    seed_index(index, [
         ("晴天", "青田", "秋天"),
         ("紅豆", "秋田", "气体"),
     ], [])
@@ -27,8 +28,6 @@ def native_index():
 ])
 def test_query_candidates_stay_in_entity_scope(native_index, kind, expected):
     assert set(native_index.resolve_query("qt", kind=kind)) == {"qt", *expected}
-    with pytest.raises(TypeError):
-        native_index._snapshot.scoped_postings[kind]["qt"] = ("bad",)
 
 
 @pytest.mark.parametrize(("entity", "terms"), [

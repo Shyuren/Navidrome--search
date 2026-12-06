@@ -12,7 +12,8 @@ COPY app ./app
 RUN python -m pip install . \
     && groupadd --gid 10001 navidrome-proxy \
     && useradd --uid 10001 --gid navidrome-proxy --no-create-home \
-        --shell /usr/sbin/nologin navidrome-proxy
+        --shell /usr/sbin/nologin navidrome-proxy \
+    && install -d -o 10001 -g 10001 -m 0750 /data
 
 USER navidrome-proxy
 EXPOSE 4534

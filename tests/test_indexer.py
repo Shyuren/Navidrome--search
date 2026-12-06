@@ -8,6 +8,7 @@ import pytest
 
 from app import indexer as module
 from app.indexer import IndexerError, SearchIndexer
+from tests.index_helpers import seed_index
 
 
 @pytest.fixture
@@ -40,6 +41,12 @@ def library(monkeypatch):
             ],
         },
     }
+
+    for album_id, album in albums.items():
+        for offset, song in enumerate(album["song"]):
+            song["id"] = f"{album_id}-{offset}"
+    state["albums"] = albums
+    state["artists"] = artists
 
     async def handle(request):
         state["requests"].append(request)
@@ -88,16 +95,19 @@ def library(monkeypatch):
     real_client = httpx.AsyncClient
 
     def client_factory(**kwargs):
-        assert isinstance(kwargs["timeout"], httpx.Timeout)
-        return real_client(transport=httpx.MockTransport(handle), **kwargs)
+        if "transport" not in kwargs:
+            assert isinstance(kwargs["timeout"], httpx.Timeout)
+            kwargs["transport"] = httpx.MockTransport(handle)
+        return real_client(**kwargs)
 
     monkeypatch.setattr(module.httpx, "AsyncClient", client_factory)
     return state
 
 
 @pytest.fixture
-def index():
-    return SearchIndexer("http://navidrome/music/", "listener", "secret")
+def index(tmp_path):
+    return SearchIndexer("http://navidrome/music/", "listener", "secret",
+                         db_path=tmp_path / "index.db", max_query_variants=20)
 
 
 @pytest.mark.asyncio
@@ -167,22 +177,20 @@ async def test_failed_refresh_retains_snapshot(library, index, failure):
 @pytest.mark.asyncio
 async def test_atomic_snapshot_and_successful_empty_refresh(library, index):
     await index.refresh()
-    previous = index._snapshot
+    previous = index.status()["last_sync"]
     library["gate"] = asyncio.Event()
     library["entered"] = asyncio.Event()
     task = asyncio.create_task(index.refresh())
     try:
         await asyncio.wait_for(library["entered"].wait(), timeout=2)
-        assert index._snapshot is previous
+        assert index.status()["last_sync"] == previous
         assert "Lemon" in index.resolve_query("柠檬")
         library["gate"].set()
         await asyncio.wait_for(task, timeout=2)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    assert index._snapshot is not previous
-    with pytest.raises(TypeError):
-        index._snapshot.postings["mutate"] = ("bad",)
+    assert index.status()["last_sync"] != previous
     library["empty"] = True
     await index.refresh()
     assert index.resolve_query("柠檬") == ["柠檬"]
@@ -191,7 +199,7 @@ async def test_atomic_snapshot_and_successful_empty_refresh(library, index):
 @pytest.mark.asyncio
 async def test_cancelled_refresh_retains_snapshot(library, index):
     await index.refresh()
-    before = index._snapshot
+    before = index.status()["last_sync"]
     library["gate"] = asyncio.Event()
     library["entered"] = asyncio.Event()
     task = asyncio.create_task(index.refresh())
@@ -199,13 +207,13 @@ async def test_cancelled_refresh_retains_snapshot(library, index):
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert index._snapshot is before
+    assert index.status()["last_sync"] == before
 
 
 def test_bounds_and_exact_match_priority(index):
     songs = [(f"Song {i}", "Artist", "Album") for i in range(40)]
     songs.append(("Song", "Another artist", "Another album"))
-    index._snapshot = index._build_snapshot(songs, [])
+    seed_index(index,songs, [])
     result = index.resolve_query("song")
     assert len(result) == 20
     assert result[:2] == ["song", "Song"]
@@ -215,34 +223,34 @@ def test_bounds_and_exact_match_priority(index):
 @pytest.mark.parametrize("query", ["zjl", "Jay Chou", "葉惠美", "yehuimei"])
 def test_titles_fill_result_limit_before_artist_and_album_names(index, query):
     titles = [f"Track {i}" for i in range(40)]
-    index._snapshot = index._build_snapshot(
+    seed_index(index,
         [(title, "周杰倫", "葉惠美") for title in titles], []
     )
     assert index.resolve_query(query) == [query, *titles[:19]]
 
 
 def test_artist_alias_titles_precede_metadata_fallback(index):
-    index._snapshot = index._build_snapshot(
+    seed_index(index,
         [("晴天", "周杰倫", "葉惠美"), ("東風破", "周杰倫", "葉惠美")], []
     )
     assert index.resolve_query("Jay Chou")[:4] == ["Jay Chou", "晴天", "東風破", "周杰倫"]
 
 
 def test_aliases_are_bidirectional_and_scoped(index):
-    index._snapshot = index._build_snapshot([("初戀", "宇多田光", "Test")], [])
+    seed_index(index,[("初戀", "宇多田光", "Test")], [])
     assert "初戀" in index.resolve_query("First Love")
     assert "初戀" in index.resolve_query("Hikaru Utada")
-    index._snapshot = index._build_snapshot([("Lemon", "Somebody", "Taylor Swift")], [])
+    seed_index(index,[("Lemon", "Somebody", "Taylor Swift")], [])
     assert index.resolve_query("霉霉") == ["霉霉"]
 
 
 def test_traditional_alias_tag_maps_back_to_foreign_name(index):
-    index._snapshot = index._build_snapshot([("Track", "邁克爾·傑克遜", "Album")], [])
+    seed_index(index,[("Track", "邁克爾·傑克遜", "Album")], [])
     assert "Track" in index.resolve_query("Michael Jackson")
 
 
 def test_english_query_is_not_automatically_abbreviated(index):
-    index._snapshot = index._build_snapshot([("Lemon", "Artist", "Album")], [])
+    seed_index(index,[("Lemon", "Artist", "Album")], [])
     assert index.resolve_query("Lemonade") == ["Lemonade"]
     assert "Lemon" in index.resolve_query("lem")
 
@@ -250,14 +258,14 @@ def test_english_query_is_not_automatically_abbreviated(index):
 def test_exact_song_title_is_not_displaced_by_shared_album(index):
     songs = [(f"Other {i}", "Artist", "晴天") for i in range(40)]
     songs.append(("晴天", "周杰倫", "葉惠美"))
-    index._snapshot = index._build_snapshot(songs, [])
+    seed_index(index,songs, [])
     assert index.resolve_query("qingtian")[1] == "晴天"
 
 
 def test_default_resolver(index):
     module.set_default_indexer(None)
     assert module.resolve_query("unknown") == ["unknown"]
-    index._snapshot = index._build_snapshot([("晴天", "周杰倫", "葉惠美")], [])
+    seed_index(index,[("晴天", "周杰倫", "葉惠美")], [])
     try:
         module.set_default_indexer(index)
         assert "晴天" in module.resolve_query("zjl")
@@ -288,7 +296,7 @@ async def test_run_retries_and_propagates_cancellation(index, monkeypatch, caplo
             with pytest.raises(asyncio.CancelledError):
                 await task
     assert attempts >= 2
-    assert "retaining previous snapshot" in caplog.text
+    assert "retaining previous index" in caplog.text
 
 
 @pytest.mark.parametrize("interval", [0, -1, float("inf"), float("nan")])
@@ -310,7 +318,8 @@ async def test_custom_aliases_reload_merge_and_remove_without_restart(library, t
         "songs": {"Lemon": ["酸酸"]},
         "albums": {"葉惠美": ["叶专"]},
     }), encoding="utf-8")
-    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path)
+    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path,
+                          db_path=tmp_path / "index.db")
     await index.refresh()
     assert "晴天" in index.resolve_query("杰伦同学")
     assert "Lemon" in index.resolve_query("酸酸", kind="songs")
@@ -341,15 +350,14 @@ async def test_custom_aliases_reload_merge_and_remove_without_restart(library, t
 async def test_invalid_custom_aliases_keep_last_complete_snapshot(library, tmp_path, contents):
     path = tmp_path / "aliases.json"
     path.write_text('{"artists":{"周杰伦":["杰伦同学"]}}', encoding="utf-8")
-    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path)
+    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path,
+                          db_path=tmp_path / "index.db")
     await index.refresh()
-    previous = index._snapshot
-    previous_aliases = index._aliases
+    previous = index.status()["last_sync"]
     path.write_bytes(contents)
     with pytest.raises(IndexerError):
         await index.refresh()
-    assert index._snapshot is previous
-    assert index._aliases is previous_aliases
+    assert index.status()["last_sync"] == previous
     assert "晴天" in index.resolve_query("杰伦同学")
 
 
@@ -359,25 +367,28 @@ async def test_unreadable_alias_path_does_not_prevent_startup_or_replace_index(t
     path = tmp_path / "aliases.json"
     if directory:
         path.mkdir()
-    index = SearchIndexer("http://navidrome", custom_aliases_path=path)
+    index = SearchIndexer("http://navidrome", custom_aliases_path=path,
+                          db_path=tmp_path / "index.db")
     assert index.resolve_query("qt") == ["qt"]
     with pytest.raises(IndexerError, match="Unable to read aliases"):
         await index.refresh()
-    assert index._snapshot is module._EMPTY_SNAPSHOT
+    assert index.status()["ready"] is False
+    assert index.status()["sync_status"] == "failed"
 
 
 @pytest.mark.asyncio
 async def test_alias_reload_is_atomic_with_library_refresh(library, tmp_path):
     path = tmp_path / "aliases.json"
     path.write_text('{"songs":{"Lemon":["别名一"]}}', encoding="utf-8")
-    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path)
+    index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path,
+                          db_path=tmp_path / "index.db")
     await index.refresh()
-    before = index._snapshot
+    before = index.status()["last_sync"]
     path.write_text('{"songs":{"Lemon":["别名二"]}}', encoding="utf-8")
     library["failure"] = "api"
     with pytest.raises(IndexerError):
         await index.refresh()
-    assert index._snapshot is before
+    assert index.status()["last_sync"] == before
     assert "Lemon" in index.resolve_query("别名一")
     assert index.resolve_query("别名二") == ["别名二"]
     library["failure"] = None
@@ -397,14 +408,14 @@ def test_polyphonic_phrases_use_simplified_context(
     index, simplified, traditional, pinyin, initials, misreading, traditional_tags
 ):
     title = traditional if traditional_tags else simplified
-    index._snapshot = index._build_snapshot([(title, "Artist", "Album")], [])
+    seed_index(index,[(title, "Artist", "Album")], [])
     for query in (simplified, traditional, pinyin, initials, pinyin.upper(), f"  {pinyin}  "):
         assert title in index.resolve_query(query, kind="songs")
     assert index.resolve_query(misreading) == [misreading]
 
 
 def test_nfkc_query_normalization(index):
-    index._snapshot = index._build_snapshot([("音樂", "Artist", "Album")], [])
+    seed_index(index,[("音樂", "Artist", "Album")], [])
     assert "音樂" in index.resolve_query("　ＹＩＮＹＵＥ　")
     assert index.resolve_query("　\t\n") == ["　\t\n"]
 
@@ -412,8 +423,8 @@ def test_nfkc_query_normalization(index):
 def test_shared_alias_can_resolve_multiple_canonical_names(tmp_path):
     path = tmp_path / "aliases.json"
     path.write_text('{"artists":{"One":["共同别名"],"Two":["共同别名"]}}', encoding="utf-8")
-    index = SearchIndexer("http://upstream")
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
     aliases = index._load_aliases(path)
-    index._snapshot = index._build_snapshot([], [("artists", "One"), ("artists", "Two")],
+    seed_index(index,[], [("artists", "One"), ("artists", "Two")],
                                             aliases=aliases)
     assert set(index.resolve_query("共同别名", kind="artists")) == {"共同别名", "One", "Two"}

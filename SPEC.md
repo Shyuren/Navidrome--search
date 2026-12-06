@@ -10,21 +10,26 @@ Python 3.11+、FastAPI、httpx 实现轻量透明反向代理，部署于 Navidr
 - 同一程序支持全流量透明反代和 Nginx / Caddy 搜索路径分流；`NAVIDROME_URL` 始终指向真正的 Navidrome。
 - 拦截 `/rest/search`、`/rest/search2`、`/rest/search3` 及 `.view`，支持 GET、POST 表单、XML / JSON；网页端拦截 `/api/song`、`/api/artist`、`/api/album`，按实体选择候选，Nginx / Caddy 模板同步分流。
 - 兼容旧版 `searchResult/match`、`offset/count` 与新版搜索各类结果分页；保留调用者的格式参数与认证参数。
-- `SearchIndexer.resolve_query(raw_query) -> list[str]` 同步返回原查询与候选元数据词。模块级同名函数由 `set_default_indexer` 绑定运行实例。
-- 每次增强查询仍使用调用者凭据访问上游。按 ID 合并、去重并应用原分页，增强失败返回原始结果。
-- 后台以独立索引账号使用 Subsonic API 获取曲库，以 zhconv、pypinyin、JSON 别名构建内存索引。拼音先统一简体再按词组生成；`CUSTOM_ALIASES_PATH` 外部别名在每次刷新时与内置别名合并，完整刷新后一起原子替换，失败保留旧索引。
-- 空查询直接透传；查询词、搜索结果及缓冲大小有限制。`MAX_CONCURRENT_SEARCHES` 限制活跃增强搜索和全局候选请求数，满载时只透传原始搜索；见 README 中搜索边界。索引首次刷新异步进行，不阻塞代理启动。
-- `/healthz` 提供不依赖上游或索引就绪的 GET / HEAD 存活检查，镜像和网关模板同步支持。
+- `SearchIndexer.resolve_query(raw_query, *, kind=None) -> list[str]` 同步返回原查询与有限个真实元数据候选，支持按歌曲、歌手、专辑分类；模块级 `resolve_query(raw_query)` 由 `set_default_indexer` 绑定运行实例。ASGI 在线程中执行同步查询，避免 SQLite 阻塞事件循环。
+- 每次增强查询仍使用调用者凭据访问上游。按 ID 合并、去重并应用原分页，增强失败返回原始结果；本地索引不直接向调用者返回曲目记录。
+- 后台以独立索引账号遍历 Subsonic `getArtists` / `getArtist` / `getAlbum`，用 zhconv、pypinyin、JSON 别名生成检索词，保存在 SQLite FTS5 数据库，不再常驻全库歌曲列表或 Python 倒排索引。支持简繁、常见日文汉字归一化、全拼和首字母；拼音先统一简体再按词组生成。
+- `INDEX_DB_PATH` 默认 `/data/search_index.db`，须为可写的持久化文件路径；Compose 挂载独立的 `search-index-data:/data` 卷，镜像以 UID / GID `10001:10001` 运行。WAL 要求持久化整个目录，包括 `-wal` / `-shm` 文件；每份数据库仅由一个代理进程维护。
+- 每次完整同步使用一个 WAL 事务，最多每 500 首在线程中批量写入；歌曲按上游 ID 去重，歌手 / 专辑按遍历到的有效实体 ID 统计。元数据、检索词、统计和 UTC 同步时间一起提交，失败或取消全部回滚，读请求在刷新期间使用上一版完整索引。`CUSTOM_ALIASES_PATH` 每次刷新重新读取，与内置别名合并后随本次索引原子提交。
+- 启动仅初始化或打开数据库，不遍历已有曲库、不请求上游；同上游 URL、同索引账号的完整数据库可立即复用，来源以 SHA-256 指纹绑定，不保存密码或认证令牌。后台首次刷新异步执行；无索引凭据时不自动同步，仍可读取来源匹配的已有索引。数据库不可用时存活和搜索透传不受影响，后续访问或刷新会重试。
+- 查询先做 B-tree 精确匹配，再做 FTS5 trigram 子串检索并按 BM25 排序；1–2 字符使用编码短词 FTS5 索引，不退回全表 `LIKE` 扫描。默认 `MAX_QUERY_VARIANTS=8`，包含原查询；单个 ASCII 英文字母不增强。
+- 空查询、超过 256 字符的原查询或超过 64 KiB 的 POST 表单直接透传；每个搜索响应最多缓冲 16 MiB，各类合并结果默认最多 5000 条。`MAX_CONCURRENT_SEARCHES` 默认 4，先限制活跃查询解析 / 增强搜索，再限制全局候选请求及响应读取；满载时只透传原始搜索。其余边界见 README。
+- `/healthz` 提供不依赖上游或索引就绪的 GET / HEAD 存活检查，镜像用它执行 `HEALTHCHECK`。`GET /readyz` 及 `/readyz/` 仅查询本地状态，返回 `ready`、实体计数、`last_sync` 和 `sync_status`；有来源匹配的完整索引时为 200，否则为 503。刷新中或刷新失败仍可使用旧索引。Nginx / Caddy 模板同时分流两个探针。
 
 ## 目录分工
 
 - `app/proxy.py`：FastAPI lifespan、透明反代、搜索拦截和结果合并。
 - `app/config.py`：环境变量配置与校验。
-- `app/indexer.py`：Subsonic 元数据同步、简繁 / 拼音 / 别名索引。
+- `app/indexer.py`：Subsonic 元数据同步、简繁 / 拼音 / 别名检索词生成及刷新生命周期。
+- `app/index_db.py`：SQLite FTS5 持久化、WAL 原子刷新、来源隔离与有界候选检索。
 - `app/aliases.json`：常见日欧美歌手及歌名的中文别名。
 - `docker-compose.dev.yml`：Navidrome 测试服务，仅绑定 `127.0.0.1:14533`。
 - `scripts/gen_mock_music.py`：用 lameenc 与 mutagen 生成五首一秒静音 MP3，包含中日英文 ID3。
-- `tests/`：索引、代理和音频生成测试。
+- `tests/`：索引、代理和音频生成测试；`test_persistent_index.py` 覆盖数据库复用、来源隔离、WAL 读取一致性、失败 / 取消回滚、FTS5 和就绪探针。
 - `Dockerfile` / `docker-compose.yml`：非 root 代理镜像和服主部署示例。
 - `deploy/nginx.conf.example` / `deploy/Caddyfile.example`：仅搜索走代理、其他请求直连 Navidrome 的分流配置。
 
@@ -37,9 +42,11 @@ python3 -m venv .venv
 docker compose -f docker-compose.dev.yml up -d
 # 浏览器访问 http://127.0.0.1:14533 创建测试账号
 NAVIDROME_URL=http://127.0.0.1:14533 NAVIDROME_USER=test NAVIDROME_PASSWORD=your-password \
+  INDEX_DB_PATH=./data/search_index.db \
   .venv/bin/uvicorn app.proxy:app --host 127.0.0.1 --port 4534
 .venv/bin/pytest -q
 .venv/bin/ruff check app tests scripts
+docker compose config --quiet
 ```
 
 容器部署：复制 `.env.example` 为 `.env`，执行 `docker compose up -d --build`，在代理 `:4534` 创建账号后设置索引凭据并重建代理容器。完整配置、边界与操作步骤见 README。
