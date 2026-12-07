@@ -26,6 +26,7 @@ from app.ai_aliases import AIAliases
 from app.config import Settings
 from app.indexer import SearchIndexer, set_default_indexer, strip_query_quotes
 from app.query_work import query_deadline, query_worker
+from app.search_ranking import contains_phrase, normalized_text, rank_songs
 
 log = logging.getLogger(__name__)
 HOP_HEADERS = {
@@ -71,7 +72,7 @@ class Search:
     entity: str | None = None
     filter_param: str | None = None
 
-    def params(self, term, limit):
+    def params(self, term, limit, *, oversample=False):
         query, form = list(self.query), list(self.form) if self.form is not None else None
         target = query if self.location == "query" else form
 
@@ -103,6 +104,8 @@ class Search:
             # all duplicate pagination values before inserting replacements.
             for group in SUBSONIC_GROUPS:
                 count = min(limit, self.value(group + "Offset", 0) + self.value(group + "Count", 20))
+                if oversample and group == "song" and self.value("songCount", 20) > 0:
+                    count = min(limit, max(count, min(max(count * 2, 50), 100)))
                 for suffix, value in (("Offset", 0), ("Count", count)):
                     key = group + suffix
                     query[:] = [(k, v) for k, v in query if k != key]
@@ -221,7 +224,35 @@ def parse_payload(body, kind):
     return "json", value
 
 
-def merge_payloads(payloads, spec, limit):
+def filter_work_payload(payload, targets):
+    """Filter before ID deduplication so another valid source can retain a song."""
+    if not targets:
+        return payload
+    fmt, data = copy.deepcopy(payload)
+    if fmt == "native":
+        return fmt, [item for item in data if any(target.matches(item) for target in targets)]
+    if fmt == "json":
+        for key in RESULT_KEYS:
+            result = data["subsonic-response"].get(key)
+            if result is not None:
+                for group in ("song", "match"):
+                    if group in result:
+                        result[group] = [item for item in result[group]
+                                         if any(target.matches(item) for target in targets)]
+                # Directed song rules never contribute album/artist-only matches.
+                for group in ("artist", "album"):
+                    result.pop(group, None)
+    else:
+        for result in data:
+            if result.tag.rsplit("}", 1)[-1] in RESULT_KEYS:
+                for item in list(result):
+                    if (item.tag.rsplit("}", 1)[-1] not in ("song", "match")
+                            or not any(target.matches(item.attrib) for target in targets)):
+                        result.remove(item)
+    return fmt, data
+
+
+def merge_payloads(payloads, spec, limit, *, titles=(), entities=()):
     fmt, first = payloads[0]
     if any(format_ != fmt for format_, _ in payloads):
         raise ValueError("Inconsistent upstream formats")
@@ -242,6 +273,10 @@ def merge_payloads(payloads, spec, limit):
             return (1, str(value or "").casefold())
 
         items.sort(key=sort_key, reverse=reverse)
+        if spec.entity == "songs":
+            items = rank_songs(items, spec.term, titles, entities)
+        if spec.entity == "songs" and "_sort" in params:
+            items.sort(key=sort_key, reverse=reverse)
         items = items[:limit]
         start = spec.value("_start", 0)
         end = spec.value("_end", start + 100)
@@ -266,7 +301,10 @@ def merge_payloads(payloads, spec, limit):
                 for item in (data["subsonic-response"].get(result_key) or {}).get(group, []):
                     unique.setdefault(item["id"], item)
             start, count = page(group)
-            result[group] = list(unique.values())[:limit][start:start + count]
+            items = list(unique.values())
+            if group in ("song", "match"):
+                items = rank_songs(items, spec.term, titles, entities)
+            result[group] = items[:limit][start:start + count]
             if spec.kind == "legacy":
                 result.update(offset=start, totalHits=min(len(unique), limit))
         return json.dumps(output, ensure_ascii=False).encode(), None
@@ -287,7 +325,10 @@ def merge_payloads(payloads, spec, limit):
         if spec.kind == "legacy":
             result.set("offset", str(start))
             result.set("totalHits", str(min(len(unique), limit)))
-        for item in list(unique.values())[:limit][start:start + count]:
+        items = list(unique.values())
+        if group in ("song", "match"):
+            items = rank_songs(items, spec.term, titles, entities)
+        for item in items[:limit][start:start + count]:
             result.append(copy.deepcopy(item))
     return ET.tostring(output, encoding="utf-8", xml_declaration=True), None
 
@@ -507,8 +548,12 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                         timeout=settings.local_query_timeout_seconds,
                         **({"kind": spec.entity} if spec.entity else {}))
                     terms = list(dict.fromkeys([spec.term] + resolved))[:settings.max_query_variants]
+                    # The initial caller request also consumes the upstream budget.
+                    query_budget = settings.max_query_variants - int(
+                        not spec.can_reuse_original(spec.term, settings.max_search_results))
+                    terms = terms[:query_budget]
                     ai_terms = set()
-                    if app.state.ai_aliases is not None and len(terms) < settings.max_query_variants:
+                    if app.state.ai_aliases is not None and len(terms) < query_budget:
                         suggestions = await app.state.ai_aliases.expand(spec.term)
                         for candidate in suggestions:
                             additions = (await query_worker(
@@ -516,23 +561,28 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                 timeout=settings.local_query_timeout_seconds)
                                 if spec.entity else [candidate])
                             for term in additions:
-                                if term not in terms and len(terms) < settings.max_query_variants:
+                                if term not in terms and len(terms) < query_budget:
                                     terms.append(term)
                                     ai_terms.add(term)
                     if len(terms) <= 1:
                         return fallback()
 
                     async def fetch(term):
+                        targets = [target for target in getattr(resolved, "targets", ())
+                                   if term != spec.term and contains_phrase(
+                                       normalized_text(term), normalized_text(target))]
                         if spec.can_reuse_original(term, settings.max_search_results):
-                            return parsed
-                        query, expanded_form = spec.params(term, settings.max_search_results)
+                            return filter_work_payload(parsed, targets)
+                        query, expanded_form = spec.params(
+                            term, settings.max_search_results, oversample=term != spec.term)
                         try:
                             async with search_slots:
                                 upstream = await send(request, query, expanded_form, body, search=True)
                                 if upstream.status_code != 200:
                                     await upstream.aclose()
                                     raise ValueError("Expanded search failed")
-                                return parse_payload(await buffered(upstream), spec.kind)
+                                payload = parse_payload(await buffered(upstream), spec.kind)
+                                return filter_work_payload(payload, targets)
                         except Exception:
                             if term in ai_terms:
                                 return None
@@ -541,7 +591,9 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                     fetches = [asyncio.create_task(fetch(term)) for term in terms]
                     results = await asyncio.gather(*fetches)
                     merged, total = merge_payloads([r for r in results if r is not None], spec,
-                                                   settings.max_search_results)
+                                                   settings.max_search_results,
+                                                   titles=getattr(resolved, "titles", ()) or terms[1:],
+                                                   entities=getattr(resolved, "entities", ()))
                     response = Response(merged, status_code=200)
                     response.raw_headers = clean_headers(original.headers.raw, changed=True)
                     if total is not None:

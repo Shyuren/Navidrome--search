@@ -4,7 +4,20 @@ import json
 import threading
 from pathlib import Path
 
+from app.search_ranking import WorkTarget
 from app.search_text import _normalize, _variants
+
+
+def unique_targets(values):
+    result = []
+    seen = set()
+    for value in values:
+        key = (str(value), getattr(value, "artist", None), isinstance(value, WorkTarget))
+        if key not in seen:
+            seen.add(key)
+            result.append(value)
+    return result
+
 
 KINDS = ("artists", "albums", "songs")
 
@@ -21,19 +34,29 @@ def load_groups(paths):
                 raise ValueError("Invalid alias group")  # noqa: TRY004 -- malformed JSON document
             for canonical, alternatives in entries.items():
                 if (not isinstance(canonical, str) or not canonical.strip()
-                        or not isinstance(alternatives, list)
-                        or any(not isinstance(name, str) or not name.strip()
-                               for name in alternatives)):
+                        or not isinstance(alternatives, list)):
                     raise ValueError("Invalid alias entry")
                 if kind == "song_queries":
-                    if (len(canonical) > 256 or not 1 <= len(alternatives) <= 3
-                            or any(len(name) > 256 for name in alternatives)):
-                        raise ValueError("Song queries require 1-3 bounded core titles")
-                    # A custom rule replaces the same trigger, keeping its fan-out
-                    # bounded. Existing bidirectional groups still append aliases.
-                    groups[kind][canonical.strip()] = list(dict.fromkeys(
-                        name.strip() for name in alternatives))
+                    if len(canonical) > 256 or not 1 <= len(alternatives) <= 8:
+                        raise ValueError("Song queries require 1-8 bounded core titles")
+                    targets = []
+                    for value in alternatives:
+                        artist = None
+                        if isinstance(value, dict):
+                            if value.keys() - {"title", "artist"}:
+                                raise ValueError("Invalid song query fields")
+                            artist = value.get("artist")
+                            if "artist" in value and (not isinstance(artist, str)
+                                    or not artist.strip() or len(artist) > 256):
+                                raise ValueError("Invalid song query artist")
+                            value = value.get("title")
+                        if not isinstance(value, str) or not value.strip() or len(value) > 256:
+                            raise ValueError("Invalid song query title")
+                        targets.append(WorkTarget(value.strip(), artist))
+                    groups[kind][canonical.strip()] = targets
                 else:
+                    if any(not isinstance(name, str) or not name.strip() for name in alternatives):
+                        raise ValueError("Invalid alias entry")
                     groups[kind].setdefault(canonical.strip(), []).extend(
                         name.strip() for name in alternatives)
     return groups
@@ -45,7 +68,7 @@ def _lookup(groups):
     def add(group, trigger, candidates):
         for form in _variants(trigger):
             values = lookup[group].setdefault(form, [])
-            values.extend(candidate for candidate in candidates if candidate not in values)
+            values[:] = unique_targets([*values, *candidates])
 
     for group in KINDS:
         for canonical, alternatives in groups[group].items():
@@ -104,8 +127,8 @@ class QueryAliases:
             # Native songs can also search songs by translated artist/album.
             kinds = KINDS if kind in (None, "songs") else (kind,)
             return {
-                group: list(dict.fromkeys(name for key in keys
-                                         for name in self._lookup.get(group, {}).get(key, ())))[:limit]
+                group: unique_targets(name for key in keys
+                                      for name in self._lookup.get(group, {}).get(key, ()))[:limit]
                 for group in kinds
             }
 

@@ -128,7 +128,7 @@ def test_custom_directed_override_invalidates_local_query_cache(work_index, tmp_
 
 
 @pytest.mark.parametrize("rules", [
-    [], {"Work": []}, {"Work": ["a", "b", "c", "d"]}, {"Work": [""]},
+    [], {"Work": []}, {"Work": ["a"] * 9}, {"Work": [""]},
     {"": ["Original"]}, {"Work": [None]}, {"Work": "Original"},
     {"Work": ["x" * 257]}, {"x" * 257: ["Original"]},
 ])
@@ -180,7 +180,7 @@ def test_concurrent_directed_reload_never_mixes_snapshots(tmp_path):
 def test_catalog_stays_bounded_and_contains_public_work_examples():
     path = Path(__file__).parents[1] / "app" / "work_aliases.json"
     rules = json.loads(path.read_text(encoding="utf-8"))["song_queries"]
-    assert all(1 <= len(targets) <= 3 for targets in rules.values())
+    assert all(1 <= len(targets) <= 8 for targets in rules.values())
     aliases = QueryAliases()
     for source, target in [("泰坦尼克号", "My Heart Will Go On"),
                            ("核爆神曲", "aLIEz"), ("植物大战僵尸", "Zombies on Your Lawn"),

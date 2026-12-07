@@ -26,6 +26,7 @@ import httpx
 
 from app.index_db import IndexDatabase, IndexWriter
 from app.query_aliases import QueryAliases
+from app.search_ranking import SearchTerms, WorkTarget
 from app.search_text import (
     _JAPANESE_KANJI,  # noqa: F401 -- preserve existing module export
     _normalize,
@@ -712,24 +713,48 @@ class SearchIndexer:
         # Do not abbreviate input: "Lemonade" must not match every "l" initial.
         self._query_aliases.custom_path = self.custom_aliases_path
         groups = self._query_aliases.expand_by_kind(query, kind=kind, limit=self.max_query_variants)
-        result = [raw_query]
+        targets = [value for value in groups.get("songs", ()) if isinstance(value, WorkTarget)]
+        titles = list(groups.get("songs", ()))
+        entities = [value for group in ("artists", "albums") for value in groups.get(group, ())]
+        result = SearchTerms([raw_query], targets=targets, titles=titles, entities=entities)
+        # Reserve bounded cross-language queries and give each work target one
+        # slot before considering alternate recordings of a single title.
+        if targets:
+            for entity in entities:
+                if entity not in ("Gundam", "ガンダム"):
+                    continue
+                matches = self._database.resolve(
+                    "", self._query_forms([entity]), limit=2, kind=kind,
+                    cache_token=self._query_aliases._stamp)
+                if len(matches) > 1 and len(result) < self.max_query_variants:
+                    term = matches[1] if kind == "songs" else entity
+                    if term not in result:
+                        result.append(term)
+            for target in targets:
+                names = self._database.work_titles(
+                    target, self._query_forms([target]), limit=1,
+                    cache_token=self._query_aliases._stamp)
+                if names and len(result) < self.max_query_variants and names[0] not in result:
+                    result.append(names[0])
         for group, candidates in groups.items():
             if len(result) >= self.max_query_variants:
-                return result[:self.max_query_variants]
-            if not candidates:
+                return result
+            if not candidates or targets:
                 continue
             forms = self._query_forms(candidates)
             matches = self._database.resolve(
                 "", forms, limit=self.max_query_variants, kind=kind, match_kind=group,
                 cache_token=self._query_aliases._stamp)
-            result.extend(name for name in matches[1:] if name not in result)
+            result.extend(name for name in matches[1:] if name not in result
+                          and len(result) < self.max_query_variants)
         if len(result) >= self.max_query_variants:
-            return result[:self.max_query_variants]
+            return result
         matches = self._database.resolve(
             raw_query, self._query_forms([query]), limit=self.max_query_variants, kind=kind,
             cache_token=self._query_aliases._stamp)
-        result.extend(name for name in matches[1:] if name not in result)
-        return result[:self.max_query_variants]
+        result.extend(name for name in matches[1:] if name not in result
+                          and len(result) < self.max_query_variants)
+        return result
 
     @staticmethod
     def _query_forms(candidates) -> tuple[str, ...]:

@@ -115,7 +115,7 @@ async def test_subsonic_json_merge_dedupe_and_pagination():
         })
     assert response.status_code == 200
     result = response.json()["subsonic-response"]["searchResult3"]
-    assert result["song"] == [{"id": "2", "title": "晴天"}]
+    assert result["song"] == [{"id": "3", "title": "紅豆"}]
     assert "etag" not in response.headers
     assert len(seen) == 4
     assert all(item["songOffset"] == "0" for item in seen[1:])

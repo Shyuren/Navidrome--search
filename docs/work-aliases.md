@@ -2,16 +2,16 @@
 
 这是面向大众音乐搜索的初始清单，不是完整原声目录或实时热榜。每条规则只沿作品/俗称到核心歌名方向展开，不把歌名反向连到作品或其他规则。简繁、全拼、首字母由查询层生成，不持久化进主索引。
 
-有四首以上常见歌曲的系列按续作或衍生作品拆分，例如仙剑一/三、英雄联盟/双城之战。表中的“条目数”包含显式俗称，不重复计入自动生成的简繁/拼音形式。核心标题可命中现场、翻唱和标点不同的版本；现有排序不承诺原版演唱者一定排在第一位。
+子系列通常选择 1–3 首，系列总称最多配置 8 首，单次查询仍受 `MAX_QUERY_VARIANTS` 限制。表中的“条目数”包含显式俗称，不重复计入自动生成的简繁/拼音形式。核心标题可命中不同版本；短标题附带歌手约束。歌曲先按标题相关性排序，带 Live、Remix、Piano 等版本标记的同曲结果降权。
 
 运行时数据源：[app/work_aliases.json](../app/work_aliases.json)。自定义格式与热重载说明：[README](../README.md#外部别名与热加载)。
 
 | 分类 | 触发词条目 | 目标关联数 |
 |---|---:|---:|
-| 动漫 / ACG | 41 | 79 |
+| 动漫 / ACG | 86 | 236 |
 | 影视 / 剧集 | 25 | 41 |
 | 游戏 / 热梗 | 21 | 31 |
-| 合计 | 87 | 151 |
+| 合计 | 132 | 308 |
 
 补充条目参考官方音乐目录：[紫罗兰永恒花园](https://tv.violet-evergarden.jp/music/)、[葬送的芙莉莲](https://frieren-anime.jp/music/1st_1/)、[孤独摇滚](https://bocchi.rocks/kessokuband/discography/?article_id=kessoku_live_kousei)、[轻音少女](https://www.tbs.co.jp/anime/k-on/k-on_tv/disc/cd_1.html)、[凉宫春日](https://www.haruhi.tv/fanclub/goods_cd.html)、[高达 SEED](https://gundam-official.com/seed/news/item.php?category_id=&id=21244&offset=76)、[植物大战僵尸作曲家原声目录](https://laurashigihara.bandcamp.com/album/plants-vs-zombies-soundtrack)。保留常用核心标题，避免依赖完整版本后缀。
 
@@ -53,8 +53,15 @@
 | 轻音少女 | ふわふわ時間 / 天使にふれたよ / U&I |
 | 凉宫春日 | God knows / ハレ晴レユカイ |
 | 凉宫春日的忧郁 | God knows / ハレ晴レユカイ |
-| 机动战士高达 | INVOKE / あんなに一緒だったのに / ETERNAL WIND |
-| 高达SEED | INVOKE / あんなに一緒だったのに |
+| 机动战士高达 | DAYBREAK'S BELL（L'Arc～en～Ciel） / RE:I AM（Aimer） / INVOKE（T.M.Revolution） / JUST COMMUNICATION（TWO-MIX） / 閃光（Alexandros） / 祝福（YOASOBI） / RAISE YOUR FLAG（MAN WITH A MISSION） / BEYOND THE TIME（TM NETWORK） |
+| 高达00 | DAYBREAK'S BELL（L'Arc～en～Ciel） / 儚くも永久のカナシ（UVERworld） / 泪のムコウ（ステレオポニー） |
+| 高达独角兽 | RE:I AM（Aimer） / StarRingChild（Aimer） |
+| 高达SEED | INVOKE（T.M.Revolution） / あんなに一緒だったのに（See-Saw） / Realize（玉置成実） |
+| 高达W | JUST COMMUNICATION（TWO-MIX） / RHYTHM EMOTION（TWO-MIX） / LAST IMPRESSION（TWO-MIX） |
+| 闪光的哈萨维 | 閃光（Alexandros） / Möbius（mpi） |
+| 水星的魔女 | 祝福（YOASOBI） / slash（yama） / 君よ 気高くあれ（シユイ） |
+| 铁血的奥尔芬斯 | RAISE YOUR FLAG（MAN WITH A MISSION） / Survivor（BLUE ENCOUNT） / フリージア（Uru） |
+| 逆袭的夏亚 | BEYOND THE TIME（TM NETWORK） |
 | 钢之炼金术师 | again / ホログラム / 嘘 |
 | 夏目友人帐 | 一斉の声 / 夏夕空 |
 | 犬夜叉 | Dearest / Every Heart / 時代を越える想い |
