@@ -62,3 +62,25 @@ async def test_many_work_targets_use_authenticated_ids(tmp_path, fmt, method):
         assert all(p.get("query") == "作品" for path, p in calls if "getSong" not in path)
     finally:
         index.close()
+
+
+async def test_unconstrained_target_keeps_alternate_recordings(tmp_path):
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
+    songs = [
+        {"id": "0", "title": "Secret Base", "artist": "Game composer"},
+        {"id": "1", "title": "secret base ～君がくれたもの～", "artist": "ZONE"},
+    ]
+    seed_index(index, [(s["title"], s["artist"], "Album") for s in songs], aliases={})
+
+    def handler(request):
+        if "getSong" in request.url.path:
+            return reply({"subsonic-response": {"status": "ok", "song": songs[0]}})
+        return reply(subsonic([] if request.url.params["query"] == "未闻花名" else songs))
+
+    try:
+        async with client_for(handler, indexer=index) as client:
+            response = await client.get("/rest/search3", params={"query": "未闻花名", "f": "json"})
+        result = response.json()["subsonic-response"]["searchResult3"]["song"]
+        assert {song["id"] for song in result} == {"0", "1"}
+    finally:
+        index.close()

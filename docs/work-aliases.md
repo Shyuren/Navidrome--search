@@ -55,8 +55,8 @@
 | 凉宫春日的忧郁 | God knows / ハレ晴レユカイ |
 | 机动战士高达 | DAYBREAK'S BELL（L'Arc～en～Ciel） / RE:I AM（Aimer） / INVOKE（T.M.Revolution） / JUST COMMUNICATION（TWO-MIX） / 閃光（Alexandros） / 祝福（YOASOBI） / RAISE YOUR FLAG（MAN WITH A MISSION） / BEYOND THE TIME（TM NETWORK） |
 | 高达00 | DAYBREAK'S BELL（L'Arc～en～Ciel） / 罠（THE BACK HORN） / Ash Like Snow（the brilliant green） / フレンズ（Stephanie） / LOVE TODAY（Taja） / 儚くも永久のカナシ（UVERworld） / Prototype（石川智晶） / 泪のムコウ（ステレオポニー） / trust you（伊藤由奈） / Unlimited Sky（川濑智子） / TOMORROW（恒松步） / 閉ざされた世界（THE BACK HORN） / クオリア（UVERworld） / もう何も怖くない、怖くはない（石川智晶） / CHANGE（UVERworld） |
-| 高达独角兽 | RE:I AM（Aimer） / StarRingChild（Aimer） / 流星のナミダ（栗山千明） / B-Bird（earthmind） / BROKEN MIRROR（BOOM BOOM SATELLITES） |
-| 高达SEED | INVOKE（T.M.Revolution） / あんなに一緒だったのに（See-Saw） / Realize（玉置成実） / Believe（玉置成実） / moment（Vivian or Kazuma） / FIND THE WAY（中岛美嘉） |
+| 高达独角兽 | RE:I AM（Aimer） / StarRingChild（Aimer） / 流星のナミダ（栗山千明） / B-Bird（earthmind） / BROKEN MIRROR（BOOM BOOM SATELLITES） / Everlasting（Kylee） / Merry-Go-Round（化学超男子） |
+| 高达SEED | INVOKE（T.M.Revolution） / あんなに一緒だったのに（See-Saw） / Realize（玉置成実） / Believe（玉置成実） / moment（Vivian or Kazuma） / FIND THE WAY（中岛美嘉） / RIVER（石井竜也） |
 | 高达W | JUST COMMUNICATION（TWO-MIX） / RHYTHM EMOTION（TWO-MIX） / LAST IMPRESSION（TWO-MIX） |
 | 闪光的哈萨维 | 閃光（Alexandros） / Möbius（mpi） |
 | 水星的魔女 | 祝福（YOASOBI） / slash（yama） / 君よ 気高くあれ（シユイ） |

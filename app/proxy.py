@@ -617,7 +617,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                    for id_, target in work.song_ids]
                         details = [value for value in await asyncio.gather(*fetches)
                                    if value is not None]
-                    if details:
+                    if details and all(target.artist for target in work.targets):
                         resolved = work
                     else:
                         resolved = await query_worker(
