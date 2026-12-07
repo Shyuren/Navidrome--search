@@ -340,17 +340,17 @@ async def test_custom_aliases_reload_merge_and_remove_without_restart(library, t
     assert "周杰倫" in index.resolve_query("Jay Chou")  # built-in canonical aliases survive
     assert "Taylor Swift" in index.resolve_query("霉霉")  # unrelated built-ins survive
 
+    before = index.status()["last_sync"]
     path.write_text('{"artists":{"周杰伦":["周同学"]}}', encoding="utf-8")
-    await index.refresh()
     assert "周杰倫" in index.resolve_query("周同学", kind="artists")
     assert index.resolve_query("杰伦同学") == ["杰伦同学"]
     assert index.resolve_query("酸酸") == ["酸酸"]
     assert index.resolve_query("叶专") == ["叶专"]
 
     path.write_text("{}", encoding="utf-8")
-    await index.refresh()
     assert index.resolve_query("周同学") == ["周同学"]
     assert "周杰倫" in index.resolve_query("Jay Chou")
+    assert index.status()["last_sync"] == before
 
 
 @pytest.mark.asyncio
@@ -366,11 +366,10 @@ async def test_invalid_custom_aliases_keep_last_complete_snapshot(library, tmp_p
                           db_path=tmp_path / "index.db")
     await index.refresh()
     previous = index.status()["last_sync"]
-    path.write_bytes(contents)
-    with pytest.raises(IndexerError):
-        await index.refresh()
-    assert index.status()["last_sync"] == previous
     assert "周杰倫" in index.resolve_query("杰伦同学")
+    path.write_bytes(contents)
+    assert "周杰倫" in index.resolve_query("杰伦同学")
+    assert index.status()["last_sync"] == previous
 
 
 @pytest.mark.asyncio
@@ -381,15 +380,16 @@ async def test_unreadable_alias_path_does_not_prevent_startup_or_replace_index(t
         path.mkdir()
     index = SearchIndexer("http://navidrome", custom_aliases_path=path,
                           db_path=tmp_path / "index.db")
+    await index.initialize()
     assert index.resolve_query("qt") == ["qt"]
-    with pytest.raises(IndexerError, match="Unable to read aliases"):
-        await index.refresh()
-    assert index.status()["ready"] is False
-    assert index.status()["sync_status"] == "failed"
+    seed_index(index, [("Lemon", "Artist", "Album")], aliases={})
+    assert "Lemon" in index.resolve_query("柠檬")  # built-ins survive an unreadable custom file
+    assert index.status()["ready"] is True
+    assert index.status()["sync_status"] == "idle"
 
 
 @pytest.mark.asyncio
-async def test_alias_reload_is_atomic_with_library_refresh(library, tmp_path):
+async def test_alias_reload_is_independent_of_library_refresh_failure(library, tmp_path):
     path = tmp_path / "aliases.json"
     path.write_text('{"songs":{"Lemon":["别名一"]}}', encoding="utf-8")
     index = SearchIndexer("http://navidrome/music", "listener", "secret", custom_aliases_path=path,
@@ -401,8 +401,8 @@ async def test_alias_reload_is_atomic_with_library_refresh(library, tmp_path):
     with pytest.raises(IndexerError):
         await index.refresh()
     assert index.status()["last_sync"] == before
-    assert "Lemon" in index.resolve_query("别名一")
-    assert index.resolve_query("别名二") == ["别名二"]
+    assert index.resolve_query("别名一") == ["别名一"]
+    assert "Lemon" in index.resolve_query("别名二")
     library["failure"] = None
     await index.refresh()
     assert "Lemon" in index.resolve_query("别名二")

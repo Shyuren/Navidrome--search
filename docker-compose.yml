@@ -31,6 +31,12 @@ services:
       MAX_SEARCH_RESULTS: ${MAX_SEARCH_RESULTS:-5000}
       MAX_CONCURRENT_SEARCHES: ${MAX_CONCURRENT_SEARCHES:-4}
       CUSTOM_ALIASES_PATH: ${CUSTOM_ALIASES_PATH:-}
+      AI_ALIAS_BASE_URL: ${AI_ALIAS_BASE_URL:-https://api.deepseek.com/v1}
+      AI_ALIAS_API_KEY: ${AI_ALIAS_API_KEY:-}
+      AI_ALIAS_MODEL: ${AI_ALIAS_MODEL:-deepseek-chat}
+      AI_ALIAS_TIMEOUT_SECONDS: ${AI_ALIAS_TIMEOUT_SECONDS:-2.5}
+      AI_ALIAS_MIN_LOCAL_HITS: ${AI_ALIAS_MIN_LOCAL_HITS:-3}
+      AI_ALIAS_CACHE_PATH: ${AI_ALIAS_CACHE_PATH:-/data/ai_alias_cache.db}
     volumes:
       # Optional persistence: remove this mount for a disposable container index.
       # Docker initializes this named volume from the UID 10001-owned /data.

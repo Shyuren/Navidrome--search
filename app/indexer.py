@@ -14,89 +14,34 @@ import logging
 import math
 import re
 import secrets
-import unicodedata
 from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
 import httpx
-from pypinyin import Style, lazy_pinyin
-from zhconv import convert
 
 from app.index_db import IndexDatabase, IndexWriter
+from app.query_aliases import QueryAliases
+from app.search_text import (
+    _JAPANESE_KANJI,  # noqa: F401 -- preserve existing module export
+    _normalize,
+    _spellings,
+    _variants,
+    strip_query_quotes,
+)
 
 __all__ = ["IndexerError", "SearchIndexer", "resolve_query", "set_default_indexer"]
 
 _LOGGER = logging.getLogger(__name__)
 _WRITE_BATCH_SIZE = 500
 _PROGRESS_INTERVAL = 5000
-# Common Japanese shinjitai and music-library characters not all covered by
-# zhconv. This deliberately stays small; it is not Japanese transliteration.
-_JAPANESE_KANJI = str.maketrans({
-    "師": "师", "澤": "泽", "沢": "泽", "櫻": "樱", "桜": "樱", "駅": "站",
-    "楽": "乐", "黒": "黑", "広": "广", "國": "国", "圀": "国", "円": "圆",
-    "図": "图", "関": "关", "気": "气", "聲": "声", "戀": "恋",
-    "変": "变", "帰": "归", "売": "卖", "読": "读", "竜": "龙", "龍": "龙",
-    "斉": "齐", "斎": "斋", "辺": "边", "邊": "边", "浜": "滨", "濱": "滨",
-    "実": "实", "學": "学", "栄": "荣", "榮": "荣", "夢": "梦",
-    "鉄": "铁", "鐵": "铁", "続": "续", "續": "续", "緑": "绿", "綠": "绿",
-    "歩": "步", "歳": "岁", "嵗": "岁", "恵": "惠", "徳": "德",
-    "靑": "青", "靜": "静", "駆": "驱", "壊": "坏", "涙": "泪",
-    "眞": "真", "髙": "高", "﨑": "崎",
-})
 
 
 class IndexerError(RuntimeError):
     """A Subsonic API error or an invalid metadata response."""
-
-
-def strip_query_quotes(value: str) -> str:
-    """Unwrap the paired double quotes used by some clients for search terms."""
-    value = value.strip()
-    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
-        return value[1:-1].strip()
-    return value
-
-
-def _normalize(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
-
-
-def _latin_initials(value: str) -> str:
-    # Preserve Japanese and punctuation, abbreviating only Latin words.
-    return re.sub(r"[A-Za-z]+", lambda match: match[0][0], value)
-
-
-def _simplified(value: str) -> str:
-    return convert(_normalize(value).translate(_JAPANESE_KANJI), "zh-cn")
-
-
-def _spellings(value: str) -> tuple[str, ...]:
-    normalized = _normalize(value)
-    return tuple(dict.fromkeys((normalized, convert(normalized, "zh-cn"),
-                                convert(normalized, "zh-tw"), _simplified(value))))
-
-
-@lru_cache(maxsize=16384)
-def _variants(value: str) -> tuple[str, ...]:
-    variants: dict[str, None] = {}
-    # Phrase dictionaries use simplified Chinese. Transliteration of traditional
-    # spellings alone misreads e.g. 重慶 / 長安 / 音樂 / 銀行.
-    text = _simplified(value)
-    for candidate in (
-        *_spellings(value),
-        "".join(lazy_pinyin(text, errors=lambda part: part)),
-        "".join(lazy_pinyin(text, style=Style.FIRST_LETTER, errors=_latin_initials)),
-    ):
-        normalized = _normalize(candidate)
-        if normalized:
-            variants[normalized] = None
-            variants[normalized.replace(" ", "")] = None
-    return tuple(variants)
 
 
 async def _worker(function, *args):
@@ -433,6 +378,7 @@ class SearchIndexer:
         self._next_progress = _PROGRESS_INTERVAL
         self.max_query_variants = max_query_variants
         self.custom_aliases_path = Path(custom_aliases_path) if custom_aliases_path else None
+        self._query_aliases = QueryAliases(self.custom_aliases_path)
         # Do not persist usernames, passwords, tokens or upstream response bodies.
         source_key = hashlib.sha256(f"{self.base_url}\n{username}".encode()).hexdigest()
         self._database = IndexDatabase(db_path, source_key)
@@ -597,10 +543,8 @@ class SearchIndexer:
             self._warnings.clear()
             self._next_progress = _PROGRESS_INTERVAL
             try:
-                aliases = await _worker(self._load_aliases, self.custom_aliases_path)
-                aliases_hash = hashlib.sha256(
-                    json.dumps(aliases, ensure_ascii=False, sort_keys=True).encode(),
-                ).hexdigest()
+                # Query dictionaries are independent of the metadata checkpoint.
+                # Keep the legacy column for compatibility with version-3 indexes.
                 state = await _worker(self._database.sync_state)
                 async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0),
                                              trust_env=False) as client:
@@ -608,19 +552,18 @@ class SearchIndexer:
                     last_full = state["last_full_sync"]
                     due = (not last_full or datetime.now(UTC) - datetime.fromisoformat(last_full)
                            >= timedelta(hours=self.full_reconcile_hours))
-                    aliases_changed = aliases_hash != state["aliases_hash"]
                     if (scan is not None and scan == state["scan"] and state["ready"]
-                            and not due and not aliases_changed and not state["progress"]):
+                            and not due and not state["progress"]):
                         self._sync_status = "idle"
                         _LOGGER.info("Search index unchanged; skipping synchronization")
                         return
                     source = self._source or self._local_source() or await self._http_source(client)
-                    full = (not state["ready"] or due or aliases_changed or scan is None
+                    full = (not state["ready"] or due or scan is None
                             or source.name != "navidrome")
-                    writer = IndexWriter(self._database,
-                                         lambda kind, value: self._entity_forms(kind, value, aliases))
+                    writer = IndexWriter(self._database, lambda kind, value: _variants(value))
                     options = {
-                        "backend": source.name, "scan": scan, "aliases_hash": aliases_hash,
+                        "backend": source.name, "scan": scan,
+                        "aliases_hash": state["aliases_hash"],
                         "page_size": self.page_size, "full": full,
                         "watermarks": state["watermarks"],
                     }
@@ -633,8 +576,7 @@ class SearchIndexer:
                             raise
                         _LOGGER.info("Native metadata API unavailable; falling back to Subsonic API")
                         await _worker(writer.close)
-                        writer = IndexWriter(self._database,
-                                             lambda kind, value: self._entity_forms(kind, value, aliases))
+                        writer = IndexWriter(self._database, lambda kind, value: _variants(value))
                         options.update(backend="subsonic", full=True)
                         await _worker(writer.begin, options)
                         await SubsonicApiSource(self, client).synchronize(writer)
@@ -767,9 +709,55 @@ class SearchIndexer:
                 or kind not in (None, "songs", "artists", "albums")):
             return [raw_query]
         # Do not abbreviate input: "Lemonade" must not match every "l" initial.
-        forms = tuple(dict.fromkeys(form for spelling in _spellings(query)
-                                    for form in (spelling, spelling.replace(" ", "")) if form))
-        return self._database.resolve(raw_query, forms, limit=self.max_query_variants, kind=kind)
+        self._query_aliases.custom_path = self.custom_aliases_path
+        groups = self._query_aliases.expand_by_kind(query, kind=kind, limit=self.max_query_variants)
+        result = [raw_query]
+        for group, candidates in groups.items():
+            if not candidates:
+                continue
+            forms = self._query_forms(candidates)
+            matches = self._database.resolve(
+                "", forms, limit=self.max_query_variants, kind=kind, match_kind=group)
+            result.extend(name for name in matches[1:] if name not in result)
+        matches = self._database.resolve(
+            raw_query, self._query_forms([query]), limit=self.max_query_variants, kind=kind)
+        result.extend(name for name in matches[1:] if name not in result)
+        return result[:self.max_query_variants]
+
+    @staticmethod
+    def _query_forms(candidates) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(
+            form for candidate in candidates for spelling in _spellings(candidate)
+            for form in (spelling, spelling.replace(" ", "")) if form
+        ))
+
+    def local_hit_count(self, query: str, *, limit: int) -> int:
+        """Count bounded song/artist matches, including exact-name matches."""
+        query = strip_query_quotes(query)
+        self._query_aliases.custom_path = self.custom_aliases_path
+        groups = self._query_aliases.expand_by_kind(query, limit=self.max_query_variants)
+        hits = self._database.match_ids(self._query_forms([query]), limit=limit)
+        for kind in ("artists", "songs"):
+            if len(hits) >= limit:
+                break
+            if groups.get(kind):
+                hits.update(self._database.match_ids(
+                    self._query_forms(groups[kind]), limit=limit, kinds=(kind,)))
+        return min(len(hits), limit)
+
+    def candidate_terms(self, candidate: str, *, kind: str) -> list[str]:
+        forms = self._query_forms([candidate])
+        return self._database.resolve("", forms, limit=self.max_query_variants, kind=kind)[1:]
+
+    def verify_candidates(self, candidates: list[str]) -> list[str]:
+        """AI strings are usable only when literal spellings match real metadata."""
+        verified = []
+        for candidate in candidates[:5]:
+            forms = tuple(dict.fromkeys(form for spelling in _spellings(candidate)
+                                        for form in (spelling, spelling.replace(" ", "")) if form))
+            if self._database.hit_count(forms, limit=1, include_albums=True):
+                verified.append(candidate)
+        return verified
 
 
 _default_indexer: SearchIndexer | None = None

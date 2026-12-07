@@ -800,7 +800,7 @@ async def test_native_page_delay_applies_between_pages(native_library, monkeypat
     assert delays == [0.007] * 5  # six native pages, five intervals
 
 
-async def test_alias_change_forces_full_sync_and_safely_updates_both_fts(native_library, tmp_path):
+async def test_alias_change_skips_sync_and_preserves_both_fts(native_library, tmp_path):
     state = native_library
     path = tmp_path / "aliases.json"
     path.write_text('{"artists":{"周杰倫":["别名一"]}}', encoding="utf-8")
@@ -810,7 +810,8 @@ async def test_alias_change_forces_full_sync_and_safely_updates_both_fts(native_
     path.write_text('{"artists":{"周杰倫":["别名二"]}}', encoding="utf-8")
     state["requests"].clear()
     await state["index"].refresh()
-    assert offsets(state, "songs") == [0, 2, 4, 6]
+    assert offsets(state, "songs") == []
+    assert state["index"].status()["sync_status"] == "idle"
     assert state["index"].resolve_query("别名一") == ["别名一"]
     assert "周杰倫" in state["index"].resolve_query("别名二")
     assert_integrity(state["index"])

@@ -317,7 +317,8 @@ class IndexDatabase:
                 return matches[:limit]
         return matches[:limit] if kind == "songs" else matches
 
-    def resolve(self, raw_query: str, forms: Sequence[str], *, limit: int, kind: str | None) -> list[str]:
+    def resolve(self, raw_query: str, forms: Sequence[str], *, limit: int, kind: str | None,
+                match_kind: str | None = None) -> list[str]:
         result = [raw_query]
         seen = {raw_query}
         candidate_limit = min(max(limit * 4, 32), 256)
@@ -325,10 +326,13 @@ class IndexDatabase:
         with self._reader() as connection:
             if not self._state(connection)["ready"]:
                 return result
-            scope = " AND e.kind=?" if kind in {"artists", "albums"} else ""
+            lookup_kind = match_kind or kind
+            scope = " AND e.kind=?" if match_kind or kind in {"artists", "albums"} else ""
             # Bound each kind separately before sharing the output slots. A
             # global song-first LIMIT can hide even exact artist/album matches.
-            exact = self._exact_matches(connection, forms, limit=candidate_limit, kind=kind)
+            exact = self._exact_matches(connection, forms, limit=candidate_limit, kind=lookup_kind)
+            if match_kind:
+                exact = [row for row in exact if row[1] == match_kind]
 
             def append(name: str) -> None:
                 if name not in seen and len(result) < limit:
@@ -382,17 +386,53 @@ class IndexDatabase:
                 column = "terms" if table == "entity_fts" else "short_terms"
                 expression = f"{column}:({expression})"
                 if scope:
-                    expression += f' AND kind:"{kind}"'
+                    expression += f' AND kind:"{lookup_kind}"'
                 # rank is FTS5's BM25 score, ascending. LIMIT bounds all Python
                 # materialization even for broad matches in a large library.
                 partials.extend(connection.execute(
                     f"SELECT e.id, e.kind, e.name FROM {table} "
                     f"JOIN entities e ON e.id={table}.rowid "
                     f"WHERE {table} MATCH ?{scope} ORDER BY rank LIMIT ?",
-                    (expression, *((kind,) if scope else ()), candidate_limit),
+                    (expression, *((lookup_kind,) if scope else ()), candidate_limit),
                 ).fetchall())
             collect([match for match in partials if match[0] not in exact_ids])
         return result
+
+    def hit_count(self, forms: Sequence[str], *, limit: int, include_albums=False) -> int:
+        kinds = ("songs", "artists", "albums") if include_albums else ("songs", "artists")
+        return len(self.match_ids(forms, limit=limit, kinds=kinds))
+
+    def match_ids(self, forms: Sequence[str], *, limit: int,
+                  kinds=("songs", "artists")) -> set[int]:
+        """Bounded entity matches for AI admission and literal candidate validation."""
+        seen = set()
+        if limit <= 0:
+            return seen
+        with self._reader() as connection:
+            if not self._state(connection)["ready"]:
+                return seen
+            for kind in kinds:
+                for row in self._exact_matches(connection, forms, limit=limit, kind=kind):
+                    if row[1] == kind:
+                        seen.add(row[0])
+                if len(seen) >= limit:
+                    return set(sorted(seen)[:limit])
+                for table, values in (
+                    ("entity_fts", [form for form in forms if len(form) >= 3]),
+                    ("entity_short_fts", [_short_token(form) for form in forms if len(form) < 3]),
+                ):
+                    if not values:
+                        continue
+                    column = "terms" if table == "entity_fts" else "short_terms"
+                    expression = " OR ".join('"' + value.replace('"', '""') + '"' for value in values)
+                    expression = f'{column}:({expression}) AND kind:"{kind}"'
+                    seen.update(row[0] for row in connection.execute(
+                        f"SELECT rowid FROM {table} WHERE {table} MATCH ? ORDER BY rank LIMIT ?",
+                        (expression, limit),
+                    ))
+                    if len(seen) >= limit:
+                        return set(sorted(seen)[:limit])
+        return seen
 
 
 class IndexWriter:
@@ -431,7 +471,7 @@ class IndexWriter:
             (self.database.source_key,),
         ).fetchone()
         previous = json.loads(saved[0]) if saved else None
-        identity = ("backend", "aliases_hash", "page_size", "full", "watermarks")
+        identity = ("backend", "page_size", "full", "watermarks")
         # Empty scans advance lastScan without invalidating committed offsets.
         if (options.get("scan") is not None and previous and previous.get("scan") is not None
                 and previous["scan"]["count"] == options["scan"]["count"]

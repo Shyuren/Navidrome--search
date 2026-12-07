@@ -21,6 +21,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 
 from app.access_log import install_access_log_redaction
+from app.ai_aliases import AIAliases
 from app.config import Settings
 from app.indexer import SearchIndexer, set_default_indexer, strip_query_quotes
 
@@ -260,7 +261,7 @@ def merge_payloads(payloads, spec, limit):
     return ET.tostring(output, encoding="utf-8", xml_declaration=True), None
 
 
-def create_app(settings=None, *, indexer=None, transport=None):
+def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None):
     install_access_log_redaction()
     settings = settings or Settings.from_env()
     indexer = indexer or SearchIndexer(settings.navidrome_url, settings.navidrome_user,
@@ -287,6 +288,10 @@ def create_app(settings=None, *, indexer=None, transport=None):
             timeout=httpx.Timeout(settings.request_timeout_seconds, read=None),
         ) as client:
             app.state.client = client
+            app.state.ai_aliases = (
+                AIAliases(settings, indexer, transport=ai_transport)
+                if settings.ai_alias_api_key and isinstance(indexer, SearchIndexer) else None
+            )
             task = None
             if settings.navidrome_user and settings.navidrome_password:
                 task = asyncio.create_task(indexer.run())
@@ -299,6 +304,8 @@ def create_app(settings=None, *, indexer=None, transport=None):
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
+                if app.state.ai_aliases is not None:
+                    await app.state.ai_aliases.close()
                 if isinstance(indexer, SearchIndexer):
                     await asyncio.to_thread(indexer.close)
                 set_default_indexer(None)
@@ -431,6 +438,7 @@ def create_app(settings=None, *, indexer=None, transport=None):
         spec = detect_search(request.url.path, request.method,
                              list(request.query_params.multi_items()), form) if search_path else None
         terms = []
+        ai_terms = set()
         admitted = False
         try:
             term = spec.term.strip() if spec else ""
@@ -447,6 +455,19 @@ def create_app(settings=None, *, indexer=None, transport=None):
                         **({"kind": spec.entity} if spec.entity else {}),
                     )
                     terms = list(dict.fromkeys([spec.term] + resolved))[:settings.max_query_variants]
+                    if app.state.ai_aliases is not None and len(terms) < settings.max_query_variants:
+                        suggestions = await app.state.ai_aliases.expand(spec.term)
+                        for candidate in suggestions:
+                            if spec.entity:
+                                # Preserve endpoint-specific title/artist/album selection.
+                                additions = await asyncio.to_thread(
+                                    indexer.candidate_terms, candidate, kind=spec.entity)
+                            else:
+                                additions = [candidate]
+                            for term in additions:
+                                if term not in terms and len(terms) < settings.max_query_variants:
+                                    terms.append(term)
+                                    ai_terms.add(term)
                 except Exception as exc:  # noqa: BLE001 -- any resolver failure must pass through
                     log.warning("Query resolver unavailable; forwarding original search (%s)",
                                 type(exc).__name__)
@@ -478,8 +499,10 @@ def create_app(settings=None, *, indexer=None, transport=None):
                         return parse_payload(await buffered(upstream), spec.kind)
 
                 results = await asyncio.gather(*(fetch(term) for term in terms), return_exceptions=True)
-                if any(isinstance(result, BaseException) for result in results):
+                if any(isinstance(result, BaseException) and term not in ai_terms
+                       for term, result in zip(terms, results, strict=True)):
                     raise ValueError("Expanded search failed")
+                results = [result for result in results if not isinstance(result, BaseException)]
                 merged, total = merge_payloads(results, spec, settings.max_search_results)
                 response = Response(merged, status_code=200)
                 response.raw_headers = clean_headers(original.headers.raw, changed=True)

@@ -2,7 +2,7 @@
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 
@@ -22,6 +22,12 @@ class Settings:
     sync_page_delay_ms: int = 0
     full_reconcile_hours: float = 24
     navidrome_db_path: str = ""
+    ai_alias_base_url: str = "https://api.deepseek.com/v1"
+    ai_alias_api_key: str = field(default="", repr=False)
+    ai_alias_model: str = "deepseek-chat"
+    ai_alias_timeout_seconds: float = 2.5
+    ai_alias_min_local_hits: int = 3
+    ai_alias_cache_path: str = "/data/ai_alias_cache.db"
 
     def __post_init__(self):
         url = urlsplit(self.navidrome_url)
@@ -42,6 +48,23 @@ class Settings:
             raise ValueError("FULL_RECONCILE_HOURS must be positive and finite")
         if not self.index_db_path.strip() or self.index_db_path == ":memory:":
             raise ValueError("INDEX_DB_PATH must be a persistent SQLite file")
+        ai_url = urlsplit(self.ai_alias_base_url)
+        if (ai_url.scheme not in {"http", "https"} or not ai_url.hostname
+                or ai_url.username or ai_url.password or ai_url.query or ai_url.fragment):
+            raise ValueError("AI_ALIAS_BASE_URL must be an absolute HTTP(S) URL without credentials")
+        if (not math.isfinite(self.ai_alias_timeout_seconds)
+                or self.ai_alias_timeout_seconds <= 0):
+            raise ValueError("AI_ALIAS_TIMEOUT_SECONDS must be positive and finite")
+        if type(self.ai_alias_min_local_hits) is not int or self.ai_alias_min_local_hits < 0:
+            raise ValueError("AI_ALIAS_MIN_LOCAL_HITS must be a nonnegative integer")
+        if not self.ai_alias_model.strip():
+            raise ValueError("AI_ALIAS_MODEL must not be blank")
+        if not self.ai_alias_cache_path.strip() or self.ai_alias_cache_path == ":memory:":
+            raise ValueError("AI_ALIAS_CACHE_PATH must be a persistent SQLite file")
+        from pathlib import Path
+
+        if Path(self.ai_alias_cache_path).resolve() == Path(self.index_db_path).resolve():
+            raise ValueError("AI_ALIAS_CACHE_PATH must differ from INDEX_DB_PATH")
 
     @classmethod
     def from_env(cls):
@@ -66,4 +89,11 @@ class Settings:
             sync_page_delay_ms=int(value("SYNC_PAGE_DELAY_MS", cls.sync_page_delay_ms)),
             full_reconcile_hours=float(value("FULL_RECONCILE_HOURS", cls.full_reconcile_hours)),
             navidrome_db_path=value("NAVIDROME_DB_PATH", cls.navidrome_db_path),
+            ai_alias_base_url=value("AI_ALIAS_BASE_URL", cls.ai_alias_base_url),
+            ai_alias_api_key=value("AI_ALIAS_API_KEY", ""),
+            ai_alias_model=value("AI_ALIAS_MODEL", cls.ai_alias_model),
+            ai_alias_timeout_seconds=float(value(
+                "AI_ALIAS_TIMEOUT_SECONDS", cls.ai_alias_timeout_seconds)),
+            ai_alias_min_local_hits=int(value("AI_ALIAS_MIN_LOCAL_HITS", cls.ai_alias_min_local_hits)),
+            ai_alias_cache_path=value("AI_ALIAS_CACHE_PATH", cls.ai_alias_cache_path),
         )
