@@ -598,7 +598,7 @@ async def test_stream_failure_records_only_safe_type_and_closes(caplog):
 
 
 @pytest.mark.parametrize('phase', ['headers', 'body'])
-async def test_original_request_is_inside_search_total_deadline(phase):
+async def test_original_request_is_inside_upstream_deadline(phase):
     closed = asyncio.Event()
 
     class Slow(httpx.AsyncByteStream):
@@ -615,7 +615,7 @@ async def test_original_request_is_inside_search_total_deadline(phase):
             await asyncio.Event().wait()
         return httpx.Response(200, stream=Slow())
 
-    async with client_for(upstream, search_enhancement_timeout_seconds=.05) as client:
+    async with client_for(upstream, request_timeout_seconds=.05) as client:
         start = time.monotonic()
         response = await client.get('/rest/search3?query=qt')
         assert response.status_code == 502  # no complete original exists to fall back to

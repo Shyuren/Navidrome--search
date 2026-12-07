@@ -794,30 +794,33 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             single_letter = len(term) == 1 and term.isascii() and term.isalpha()
             eligible = (spec and not single_letter and settings.max_query_variants > 1
                         and not expansion_slots.locked())
-            if eligible:
-                await expansion_slots.acquire()
-                admitted = True
-                deadline = time.monotonic() + settings.search_enhancement_timeout_seconds
+            if not eligible:
+                return stream_response(await send(request, body=body))
+            await expansion_slots.acquire()
+            admitted = True
             # Authentication always precedes optional work, including local and AI
-            # queries. A successful HTTP status alone is insufficient for Subsonic.
-            async with asyncio.timeout(max(0, deadline - time.monotonic()) if eligible else None):
-                original = await send(request, body=body, search=bool(eligible))
-            if not eligible or original.status_code != 200:
-                return stream_response(original)
-            try:
-                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+            # queries. Give the original search its own bounded upstream budget.
+            async with asyncio.timeout(settings.request_timeout_seconds):
+                try:
+                    original = await send(request, body=body, search=True)
+                except (httpx.NetworkError, httpx.RemoteProtocolError):
+                    # The recognized GET or buffered search form is read-only.
+                    # Retry a broken connection once, before consuming a response.
+                    original = await send(request, body=body, search=True)
+                if original.status_code != 200:
+                    return stream_response(original)
+                try:
                     original_body = await original_payload(original)
-            except BaseException:
-                await original.aclose()
-                raise
+                except BaseException:
+                    await original.aclose()
+                    raise
             if isinstance(original_body, Response):
                 return original_body
             try:
                 parsed = parse_payload(original_body, spec.kind)
             except (ValueError, TypeError, ET.ParseError, DefusedXmlException):
                 return fallback()
-            if time.monotonic() >= deadline:
-                return fallback()
+            deadline = time.monotonic() + settings.search_enhancement_timeout_seconds
             task = asyncio.create_task(enhance(parsed))
             enhancements.add(task)
 
@@ -833,13 +836,13 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                 return await asyncio.wait_for(asyncio.shield(task),
                                               max(0, deadline - time.monotonic()))
             except TimeoutError:
-                task.cancel()
+                # The enhancement owns the same deadline and its own cleanup.
                 return fallback()
             except asyncio.CancelledError:
                 task.cancel()
                 raise
-        except (httpx.HTTPError, ValueError, TimeoutError):
-            log.warning("Upstream request failed")
+        except (httpx.HTTPError, ValueError, TimeoutError) as exc:
+            log.warning("Upstream request failed (%s)", type(exc).__name__)
             return Response("Upstream unavailable", status_code=502)
         finally:
             if admitted:

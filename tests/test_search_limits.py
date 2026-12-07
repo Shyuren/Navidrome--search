@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections import Counter
+from urllib.parse import parse_qsl
 
 import httpx
 import pytest
@@ -210,6 +211,57 @@ async def test_upstream_failure_releases_search_capacity(phase):
         response = await client.get("/rest/search3?query=qt")
         assert len(response.json()["subsonic-response"]["searchResult3"]["song"]) == 3
         assert expanded - before == 2
+
+
+@pytest.mark.parametrize("phase", ["headers", "body"])
+async def test_slow_original_can_still_use_enhancement_budget(phase):
+    class SlowOriginal(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.sleep(.6)
+            yield json.dumps(subsonic([])).encode()
+
+    async def handler(request):
+        term = request.url.params["query"]
+        if term != "qt":
+            return reply(subsonic([{"id": term}]))
+        if phase == "body":
+            return httpx.Response(200, stream=SlowOriginal())
+        await asyncio.sleep(.6)
+        return reply(subsonic([]))
+
+    async with client_for(handler, request_timeout_seconds=2,
+                          search_enhancement_timeout_seconds=.5) as client:
+        response = await client.get("/rest/search3", params={"query": "qt"})
+
+    assert response.status_code == 200
+    songs = response.json()["subsonic-response"]["searchResult3"]["song"]
+    assert {song["id"] for song in songs} == {"晴天", "紅豆"}
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_search_retries_broken_original_connection_with_caller_credentials(method):
+    calls = []
+
+    def handler(request):
+        params = dict(request.url.params)
+        if method == "POST":
+            params.update(parse_qsl(request.content.decode()))
+        assert params["u"] == "caller"
+        assert params["t"] == "test-token"
+        assert params["s"] == "test-salt"
+        calls.append(params["query"])
+        if len(calls) == 1:
+            raise httpx.RemoteProtocolError("Disconnected before response")
+        return reply(subsonic([{"id": params["query"]}]))
+
+    params = {"query": "qt", "u": "caller", "t": "test-token", "s": "test-salt"}
+    async with client_for(handler) as client:
+        response = await client.request(method, "/rest/search3",
+                                        **{"params" if method == "GET" else "data": params})
+    assert response.status_code == 200
+    assert calls[:2] == ["qt", "qt"]
+    songs = response.json()["subsonic-response"]["searchResult3"]["song"]
+    assert {song["id"] for song in songs} == {"qt", "晴天", "紅豆"}
 
 
 @pytest.mark.parametrize("value", [0, -1])
