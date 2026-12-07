@@ -127,3 +127,18 @@ def test_body_environment_repr_and_nested_log_redaction(ai_index, tmp_path, monk
         handler.close()
     assert "synthetic-body" not in stream.getvalue()
     assert "[REDACTED]" in stream.getvalue()
+
+
+def test_formatter_preserves_each_redacted_query_parameter(ai_index, tmp_path):
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    logger = logging.getLogger("test.query.redaction")
+    logger.addHandler(handler)
+    try:
+        create_app(options(tmp_path), indexer=ai_index)
+        logger.warning("POST /rest/search3?u=synthetic-user&t=synthetic-token&s=synthetic-salt&f=json")
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    assert stream.getvalue().strip() == (
+        "POST /rest/search3?u=[REDACTED]&t=[REDACTED]&s=[REDACTED]&f=json")

@@ -47,7 +47,7 @@ def install_access_log_redaction() -> None:
 _HEADER = re.compile(
     r"(?i)(\b(?:authorization|proxy-authorization|x-nd-authorization|cookie|set-cookie|"
     r"x-api-key|api[_-]?key|password|access_token|refresh_token|token|secret|u|t|s|p)\b"
-    r"['\"]?\s*[:=,]\s*(?:b)?)(?:'[^']*'|\"[^\"]*\"|[^\r\n,;}]+)"
+    r"['\"]?\s*[:=,]\s*(?:b)?)(?:'[^']*'|\"[^\"]*\"|\[REDACTED\]|[^\r\n,;}]+)"
 )
 _USERINFO = re.compile(r"(https?://)[^\s/@]+@", re.IGNORECASE)
 _KNOWN_SECRETS = set()
