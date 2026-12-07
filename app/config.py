@@ -122,6 +122,8 @@ class Settings:
     ai_alias_budget_window_seconds: float = 60.0
     ai_alias_failure_backoff_seconds: float = 15.0
     ai_alias_min_local_hits: int = 3
+    ai_work_min_targets: int = 8
+    work_first_page_songs: int = 0
     ai_alias_cache_path: str = "/data/ai_alias_cache.db"
 
     def __post_init__(self):
@@ -141,6 +143,10 @@ class Settings:
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name.upper()} must be a positive integer")
+        for name, maximum in (("ai_work_min_targets", 32), ("work_first_page_songs", 150)):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise ValueError(f"{name.upper()} must be between 0 and {maximum}")
         url = urlsplit(self.navidrome_url)
         if url.scheme not in {"http", "https"} or not url.hostname:
             raise ValueError("NAVIDROME_URL must be an absolute HTTP(S) URL")
@@ -219,5 +225,7 @@ class Settings:
             ai_alias_timeout_seconds=float(value(
                 "AI_ALIAS_TIMEOUT_SECONDS", cls.ai_alias_timeout_seconds)),
             ai_alias_min_local_hits=int(value("AI_ALIAS_MIN_LOCAL_HITS", cls.ai_alias_min_local_hits)),
+            ai_work_min_targets=int(value("AI_WORK_MIN_TARGETS", cls.ai_work_min_targets)),
+            work_first_page_songs=int(value("WORK_FIRST_PAGE_SONGS", cls.work_first_page_songs)),
             ai_alias_cache_path=value("AI_ALIAS_CACHE_PATH", cls.ai_alias_cache_path),
         )

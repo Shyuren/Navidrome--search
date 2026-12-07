@@ -45,6 +45,8 @@ services:
       AI_ALIAS_BUDGET_WINDOW_SECONDS: ${AI_ALIAS_BUDGET_WINDOW_SECONDS:-60}
       AI_ALIAS_FAILURE_BACKOFF_SECONDS: ${AI_ALIAS_FAILURE_BACKOFF_SECONDS:-15}
       AI_ALIAS_MIN_LOCAL_HITS: ${AI_ALIAS_MIN_LOCAL_HITS:-3}
+      AI_WORK_MIN_TARGETS: ${AI_WORK_MIN_TARGETS:-8}
+      WORK_FIRST_PAGE_SONGS: ${WORK_FIRST_PAGE_SONGS:-0}
       AI_ALIAS_CACHE_PATH: ${AI_ALIAS_CACHE_PATH:-/data/ai_alias_cache.db}
     volumes:
       # Optional persistence: remove this mount for a disposable container index.

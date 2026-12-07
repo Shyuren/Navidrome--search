@@ -26,7 +26,7 @@ Python 3.11+、FastAPI、httpx 实现轻量透明反向代理，部署于 Navidr
 - 搜索识别与查询解析统一剥离首尾成对双引号及外围空白；空查询、剥离后为空白（如客户端全库同步的 `query=""`）、超过 256 字符的原查询或超过 64 KiB 的 POST 表单原样透传，不占增强并发名额、不查 FTS5；每个搜索响应最多缓冲 16 MiB，各类合并结果默认最多 5000 条。`MAX_CONCURRENT_SEARCHES` 默认 4，先限制活跃查询解析 / 增强搜索，再限制全局候选请求及响应读取；满载时只透传原始搜索。其余边界见 README。
 - `/healthz` 提供不依赖上游或索引就绪的 GET / HEAD 存活检查，镜像用它执行 `HEALTHCHECK`。`GET /readyz` 及 `/readyz/` 仅查询本地状态，返回 `ready`、实体计数、`last_sync` 和 `sync_status`；有来源匹配的完整索引时为 200，否则为 503。刷新中或刷新失败仍可使用旧索引。Nginx / Caddy 默认公网规则仅分流 `/healthz`；`/readyz` 仅供本机或内网探针直接调用代理，避免暴露曲库规模。
 
-- `AI_ALIAS_API_KEY` 未配置时完全关闭 AI，无额外计数、客户端、缓存或请求。启用后仅中文查询且本地歌曲 / 歌手实体数低于 `AI_ALIAS_MIN_LOCAL_HITS=3` 时请求 OpenAI 兼容 `/chat/completions`，默认基础地址 `https://api.deepseek.com/v1`、模型 `deepseek-chat`、总时限 2.5 秒；同查询 single-flight。最多 5 个候选先以真实 SQLite 元数据验证，再携调用者凭据回源；错误静默降级，不记录 Key 或模型响应。独立 `AI_ALIAS_CACHE_PATH=/data/ai_alias_cache.db` 按来源隔离，有命中永久缓存并逐次重新验证，无命中负缓存 7 天，HTTP / 解析故障不负缓存；不得与元数据索引使用同一文件。
+- `AI_ALIAS_API_KEY` 为空时禁用 AI。启用后对较浅的作品规则和符合准入条件的未知查询调用配置的 OpenAI 兼容接口。模型可返回最多 25 个作品曲目及 16 个实体别名，普通译名仍支持旧式候选数组。查询期通过只读索引验证作品曲目及原声，按调用者权限回源，最多补齐 48 首。独立 AI 缓存使用 v2 命名空间，结构化作品结果永久保存并按当前索引重新取交集。空结果负缓存 7 天，服务或解析故障不缓存。
 - 应用环境变量未设置、为空字符串或纯空白时回退到默认值，非空无效配置仍校验报错，有效凭据中的空格保留。索引 HTTP 客户端使用 `trust_env=False`；失败日志保留安全的 `IndexerError` 原因或 HTTP 状态码，其他异常仅记录类型，严禁记录密码、Token 或含凭据的 URL，不记录上游自由文本错误。
 - Docker 先安装依赖再复制应用源码以复用缓存，镜像不保留重复应用副本；`HEALTHCHECK` 使用禁用代理的 urllib opener。Uvicorn 设置 `--timeout-graceful-shutdown 10`，Compose 为代理设置 `stop_grace_period: 15s`。
 

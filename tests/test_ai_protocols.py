@@ -54,8 +54,8 @@ async def test_protocol_and_private_headers_preserve_verified_multisong_cache(
         assert data["stream"] is False
         messages = data["input" if wire_api == "responses" else "messages"]
         assert messages[1] == {"role": "user", "content": "长尾动画作品"}
-        for word in ("anime", "film", "television", "game", "variety show", "memes",
-                     "misheard", "original", "artist", "1-3"):
+        for word in ("anime", "film", "TV", "game", "entity_aliases", "song_queries",
+                     "original", "artist", "25"):
             assert word in messages[0]["content"]
         values = ["Theme One", "Theme Two", "Invented Nonexistent Song"]
         if wire_api == "responses":

@@ -2,10 +2,12 @@
 
 import re
 import unicodedata
+from functools import lru_cache
 
 from app.search_text import _simplified
 
 
+@lru_cache(maxsize=8192)
 def normalized_text(value):
     text = _simplified(str(value or ""))
     return " ".join("".join(
@@ -36,6 +38,16 @@ class WorkTarget(str):
         return (contains_phrase(normalized_text(item.get("title")), normalized_text(self))
                 and (self.artist is None or contains_phrase(
                     normalized_text(item.get("artist")), normalized_text(self.artist))))
+
+
+class WorkEntity:
+    def __init__(self, name):
+        self.name = name
+        self.phrase = normalized_text(name)
+
+    def matches(self, item):
+        return any(contains_phrase(normalized_text(item.get(field)), self.phrase)
+                   for field in ("title", "album"))
 
 
 class SearchTerms(list):

@@ -45,6 +45,7 @@ SEARCH_PATHS = {
 MAX_SEARCH_BYTES = 16 * 1024 * 1024
 MAX_QUERY_LENGTH = 256
 MAX_FORM_BYTES = 64 * 1024
+MAX_WORK_DETAILS = 48
 
 
 def clean_headers(headers, *, changed=False, request=False):
@@ -291,7 +292,7 @@ def song_payload(body, original, spec, song_id, target):
     return fmt, data
 
 
-def merge_payloads(payloads, spec, limit, *, titles=(), entities=()):
+def merge_payloads(payloads, spec, limit, *, titles=(), entities=(), work_first_page=0):
     fmt, first = payloads[0]
     if any(format_ != fmt for format_, _ in payloads):
         raise ValueError("Inconsistent upstream formats")
@@ -327,7 +328,10 @@ def merge_payloads(payloads, spec, limit, *, titles=(), entities=()):
     def page(group):
         if spec.kind == "legacy":
             return spec.value("offset", 0), spec.value("count", 20)
-        return spec.value(group + "Offset", 0), spec.value(group + "Count", 20)
+        start, count = spec.value(group + "Offset", 0), spec.value(group + "Count", 20)
+        if group == "song" and start == 0 and count > 0:
+            count = max(count, work_first_page)
+        return start, count
 
     if fmt == "json":
         root = output["subsonic-response"]
@@ -583,10 +587,36 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             try:
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
                     work = None
-                    if hasattr(indexer, "resolve_work"):
-                        work = await query_worker(
-                            indexer.resolve_work, spec.term, kind=spec.entity,
-                            timeout=settings.local_query_timeout_seconds)
+                    suggestions = []
+                    ai = app.state.ai_aliases
+                    rules = None
+                    if hasattr(indexer, "work_rules"):
+                        rules = await query_worker(indexer.work_rules, spec.term, kind=spec.entity,
+                                                   timeout=settings.local_query_timeout_seconds)
+                    if rules is not None:
+                        targets, _, complete = rules
+                        if ai is not None and not complete and (
+                                not targets or len(targets) < settings.ai_work_min_targets):
+                            if targets:
+                                # Leave time for a useful local response while an in-flight
+                                # model request can still populate the cache for the next search.
+                                with suppress(TimeoutError):
+                                    async with asyncio.timeout(max(
+                                            0.05, deadline - time.monotonic() - 1.5)):
+                                        suggestions = await ai.expand(spec.term, known_work=True)
+                            else:
+                                suggestions = await ai.expand(spec.term)
+                        wants_songs = (spec.kind == "native"
+                                       or spec.value("count" if spec.kind == "legacy"
+                                                     else "songCount", 20) > 0)
+                        if wants_songs and (targets or isinstance(suggestions, dict)):
+                            work = await query_worker(
+                                indexer.resolve_work, spec.term, rules,
+                                suggestions if isinstance(suggestions, dict) else None,
+                                limit=min(settings.max_search_results, MAX_WORK_DETAILS),
+                                timeout=settings.local_query_timeout_seconds)
+                    elif ai is not None:
+                        suggestions = await ai.expand(spec.term)
                     details = []
                     if work is not None and work.song_ids:
                         async def hydrate(song_id, target):
@@ -615,9 +645,15 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
 
                         fetches = [asyncio.create_task(hydrate(id_, target))
                                    for id_, target in work.song_ids]
-                        details = [value for value in await asyncio.gather(*fetches)
-                                   if value is not None]
-                    if details and all(target.artist for target in work.targets):
+                        # Retain authorized details that arrived inside the total budget.
+                        _, pending = await asyncio.wait(
+                            fetches, timeout=max(0, deadline - time.monotonic() - 0.12))
+                        for task in pending:
+                            task.cancel()
+                        details = [task.result() for task in fetches
+                                   if task not in pending and task.result() is not None]
+                    if details and (isinstance(suggestions, dict)
+                                    or all(target.artist for target in work.targets)):
                         resolved = work
                     else:
                         resolved = await query_worker(
@@ -630,8 +666,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                         not spec.can_reuse_original(spec.term, settings.max_search_results))
                     terms = terms[:query_budget]
                     ai_terms = set()
-                    if not details and app.state.ai_aliases is not None and len(terms) < query_budget:
-                        suggestions = await app.state.ai_aliases.expand(spec.term)
+                    if not details and isinstance(suggestions, list):
                         for candidate in suggestions:
                             additions = (await query_worker(
                                 indexer.candidate_terms, candidate, kind=spec.entity,
@@ -648,7 +683,8 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                         targets = [target for target in getattr(resolved, "targets", ())
                                    if term != spec.term and contains_phrase(
                                        normalized_text(term), normalized_text(target))]
-                        if spec.can_reuse_original(term, settings.max_search_results):
+                        if (spec.can_reuse_original(term, settings.max_search_results)
+                                or (details and resolved is work and term == spec.term)):
                             return filter_work_payload(parsed, targets)
                         query, expanded_form = spec.params(
                             term, settings.max_search_results, oversample=term != spec.term)
@@ -665,8 +701,9 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                 return None
                             raise
 
-                    fetches = [asyncio.create_task(fetch(term)) for term in terms]
-                    results = await asyncio.gather(*fetches)
+                    broad = [asyncio.create_task(fetch(term)) for term in terms]
+                    fetches.extend(broad)
+                    results = await asyncio.gather(*broad)
                     if details:
                         results = [filter_work_payload(value, work.targets,
                                                        (*work.entities, spec.term))
@@ -674,8 +711,12 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                     results.extend(details)
                     merged, total = merge_payloads([r for r in results if r is not None], spec,
                                                    settings.max_search_results,
-                                                   titles=getattr(resolved, "titles", ()) or terms[1:],
-                                                   entities=getattr(resolved, "entities", ()))
+                                                   titles=work.titles if details else
+                                                   (getattr(resolved, "titles", ()) or terms[1:]),
+                                                   entities=work.entities if details else
+                                                   getattr(resolved, "entities", ()),
+                                                   work_first_page=settings.work_first_page_songs
+                                                   if details else 0)
                     response = Response(merged, status_code=200)
                     response.raw_headers = clean_headers(original.headers.raw, changed=True)
                     if total is not None:

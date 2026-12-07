@@ -111,6 +111,8 @@ services:
       AI_ALIAS_EXTRA_BODY_JSON: ${AI_ALIAS_EXTRA_BODY_JSON:-}
       AI_ALIAS_TIMEOUT_SECONDS: ${AI_ALIAS_TIMEOUT_SECONDS:-2.5}
       AI_ALIAS_MIN_LOCAL_HITS: ${AI_ALIAS_MIN_LOCAL_HITS:-3}
+      AI_WORK_MIN_TARGETS: ${AI_WORK_MIN_TARGETS:-8}
+      WORK_FIRST_PAGE_SONGS: ${WORK_FIRST_PAGE_SONGS:-0}
       AI_ALIAS_CACHE_PATH: ${AI_ALIAS_CACHE_PATH:-/data/ai_alias_cache.db}
     volumes:
       - search-index-data:/data
@@ -186,7 +188,7 @@ Uvicorn 访问日志会在格式化前将查询串中的 `t`、`s`、`p`、`pass
 
 所有分组均可省略。`artists`、`albums`、`songs` 保持原有格式：键为曲库名称，值为非空字符串组成的数组；自定义条目追加到同名内置别名，双向生效，并保持实体类型隔离。
 
-`song_queries` 是**单向、一对多**规则：键为作品名、俗称或热梗，值为 1–32 个代表曲目标，兼容字符串和 `{"title":"閃光","artist":"Alexandros"}` 对象。对象的 `artist` 可省略，标题与歌手各最多 256 字符。作品目标必须命中歌曲标题；配置歌手时同时校验歌曲歌手，大小写、简繁、标点与括号归一化后匹配。例如 `未闻花名`、`未聞花名`、`weiwenhuaming`、`wwhm` 都扩到 `secret base` 和 `青い栞`；搜原歌名不会反向引入作品名。每个目标先通过本地只读索引筛选标题与歌手，选出一个优先版本 ID，再使用调用者凭据读取曲目详情。详情请求最多 32 次，共用全局并发及整次搜索超时限制，独立于 8 次宽泛搜索预算；未收录目标跳过。首屏优先展示各代表曲，再显示其他版本和作品原声。规则不递归扩展，也不改变歌手、专辑接口的含义。自定义文件中完全相同的触发词覆盖内置单向规则，双向词表仍采用追加语义。优先选不依赖全半角标点或版本后缀的核心标题；只有曲库实际存在的元数据才会成为回源候选，最终曲目仍由调用者权限决定。
+`song_queries` 是**单向、一对多**规则：键为作品名、俗称或热梗，值为 1–32 个代表曲目标，兼容字符串和 `{"title":"閃光","artist":"Alexandros"}` 对象。对象的 `artist` 可省略，标题与歌手各最多 256 字符。作品目标必须命中歌曲标题；配置歌手时同时校验歌曲歌手，大小写、简繁、标点与括号归一化后匹配。例如 `未闻花名`、`未聞花名`、`weiwenhuaming`、`wwhm` 都扩到 `secret base` 和 `青い栞`；搜原歌名不会反向引入作品名。每个目标先通过本地只读索引筛选标题与歌手，选出一个优先版本 ID，再使用调用者凭据读取曲目详情。每次作品搜索最多补齐 48 首，共用全局并发及整次搜索超时限制，独立于 8 次宽泛搜索预算；未收录目标跳过。首屏优先展示各代表曲，再显示其他版本和作品原声。规则不递归扩展，也不改变歌手、专辑接口的含义。自定义文件中完全相同的触发词覆盖内置单向规则，双向词表仍采用追加语义。优先选不依赖全半角标点或版本后缀的核心标题；只有曲库实际存在的元数据才会成为回源候选，最终曲目仍由调用者权限决定。
 
 内置作品规则位于 [app/work_aliases.json](app/work_aliases.json)，覆盖经典动漫、影视、游戏及常见热梗；分类清单与选择依据见 [docs/work-aliases.md](docs/work-aliases.md)。每个规则最多八首，子系列通常选取 1–3 首。高达总称覆盖八个子系列，每次从本地可用目标中按词表顺序选取，跨语言实体和代表曲共同受查询预算限制。歌曲按完整标题、完整目标短语、实体关联、字面命中排序；同曲的 Live、Remix、Piano、Off Vocal、Backing Tracks、Instrumental 版本降权。版本判断依赖标题标记。
 
@@ -210,6 +212,8 @@ AI_ALIAS_EXTRA_HEADERS_JSON=
 AI_ALIAS_EXTRA_BODY_JSON=
 AI_ALIAS_TIMEOUT_SECONDS=2.5
 AI_ALIAS_MIN_LOCAL_HITS=3
+AI_WORK_MIN_TARGETS=8
+WORK_FIRST_PAGE_SONGS=0
 AI_ALIAS_CACHE_PATH=/data/ai_alias_cache.db
 ```
 
@@ -217,15 +221,17 @@ AI_ALIAS_CACHE_PATH=/data/ai_alias_cache.db
 
 `AI_ALIAS_EXTRA_BODY_JSON` 可选配置额外请求体，例如单引号包裹的 `'{"response_format":{"type":"json_object"},"reasoning_effort":"minimal"}'`。默认空值不添加字段；须为 JSON 对象，最多 8192 字符、32 个顶层字段、16 层嵌套，拒绝重复键和非有限数。禁止覆盖 model、messages、input、stream、store、instructions、tools、tool_choice、functions、function_call、previous_response_id、conversation、background、stream_options（含大小写及外围空白变体）。原始配置和字符串值在 repr／日志中隐藏；只发送给 AI 提供商。参数是否支持需按模型实测，不自动重试或降档。
 
-响应允许完整包裹 JSON 的一对三反引号围栏（可带 json 标记）；围栏之外的解释、非法 JSON 和非目标结构均拒绝，不写负缓存。仅接受包含 candidates 数组的对象，继续验证候选是否存在于本地曲库；存在性校验不保证作品关联准确。
+响应允许完整包裹 JSON 的一对三反引号围栏（可带 json 标记）；围栏之外的解释、非法 JSON 和非目标结构均拒绝，不写负缓存。接受结构化作品对象或旧式 candidates 数组。
 
 `AI_ALIAS_EXTRA_HEADERS_JSON` 可配置提供商要求的私有请求头，空值等同 `{}`。在 Compose 的 `.env` 中用单引号包住 JSON 对象，以免引号、美元符号被插值；名称和值必须符合 HTTP 头格式。最多 16 个头，不允许覆盖 Authorization、Host、Content-Type、传输分帧或 Cookie 等保留头；所有值均视为敏感信息，Settings repr 与日志隐藏。头仅发往 AI 提供商，不附加到 Navidrome 回源请求。不要把真实端点、私有头或密钥写入受 Git 跟踪的文件。
 
-HTTP 客户端忽略代理环境变量，不跟随重定向。启用后，**仅包含中文字符、且首轮本地命中的歌曲与歌手实体合计少于阈值**的查询才可能发送给模型；因此查询文本会发送到所配置的模型服务。相同标题的多个曲目版本按唯一元数据名称计数，不计专辑。单次搜索仍受 `MAX_QUERY_VARIANTS` 与增强并发上限约束。少量翻唱若已达到阈值，会跳过 AI；高频作品优先补 `song_queries`，它在 AI 判断前生效，无需提高普通中文查询的付费触发率。
+已知作品的词表少于 `AI_WORK_MIN_TARGETS`（默认 8）时，自动向模型请求补全。完整词表可在自定义 JSON 中声明 `"complete_works":{"作品名":[]}`。未知作品由模型判断，候选查询包括中文、日文假名和多词拉丁拼写。精确命中本地歌名或歌手名时跳过模型。较短查询仍受 `AI_ALIAS_MIN_LOCAL_HITS` 保护。启用后，符合条件的查询文本会发给配置的 AI 服务。
 
-提示词要求模型只返回 `{"candidates":["原版名称"]}`，优先提供 1–3 个原版核心歌名：动漫、电影、电视剧、游戏、综艺、俗称、热梗及空耳可联想到最知名的主题曲或代表曲，普通歌名与歌手译名仍保留原名联想。解析器继续兼容旧缓存最多 5 项。所有候选先以原文及简繁归一化形式查询真实 SQLite 索引，确实命中曲库的候选才能用于上游搜索；歌曲、歌手及影视原声专辑名均可验证。返回的曲目仍必须由调用者自身凭据从 Navidrome 获取，不直接返回本地索引记录。相同归一化查询采用 single-flight 合并并发请求。超时（包含整个 HTTP 响应读取）、网络错误、非 200 状态或格式异常均静默降级，保留原有搜索结果，不记录 Key、异常原文或模型响应。曲库验证能过滤不存在的名称，但不能证明作品与歌曲的语义关系；高频映射优先使用人工维护词表。
+作品响应包含 `entity_aliases` 和 `song_queries`。模型最多提供 16 个正式名称或子系列名，以及 25 个核心 OP/ED、主题曲或插曲。曲目可写成 `{"title":"歌名","artist":"原唱"}` 或字符串。代理合并静态词表和模型目标，按当前 SQLite 索引校验标题、可选歌手及作品标签。曲目详情用调用者凭据回源，已校验的原声轨道排在核心曲之后。普通译名继续兼容 `{"candidates":["原名"]}`。
 
-映射存入独立的 `AI_ALIAS_CACHE_PATH`，与元数据索引按上游及索引账号指纹隔离：有真实命中的候选永久保存，无命中则负缓存 7 天；网络和格式错误不写负缓存。命中永久缓存后仍重新校验当前曲库，已删除的内容不会因缓存而被返回。缓存文件可单独删除以重新联想，目录须可由 UID 10001 写入；默认与索引一起挂载在 `/data`。缓存路径必须不同于 `INDEX_DB_PATH`，不向现有元数据数据库添加任何表。缓存写入失败不影响已验证候选的搜索。
+每次作品查询最多按 ID 补齐 48 首，共用全局并发和整次搜索超时。宽泛扩词仍受 `MAX_QUERY_VARIANTS` 控制。`WORK_FIRST_PAGE_SONGS` 默认 0，遵循客户端分页。设为 80 等正值时，仅在作品补捞成功、`songOffset=0` 且客户端请求歌曲时提高首批返回条数。该设置最高为 150，仍受实际候选数及合并结果上限约束。后续请求继续按客户端给出的偏移和条数返回。
+
+结构化结果保存在独立的 `AI_ALIAS_CACHE_PATH`，按上游和索引账号隔离。v2 命名空间使旧格式缓存自动失效，无需迁移主索引。作品响应永久保存，每次搜索都与当前曲库重新取交集。普通候选验证成功后永久保存，空结果负缓存 7 天。网络、HTTP、超时和解析失败保留本地搜索并按现有机制退避。按归一化查询合并同一时间的请求。模型的作品归属与选曲可能有遗漏，本地校验仅确认曲库确有对应记录。缓存目录须可由 UID 10001 写入，且缓存路径必须不同于 `INDEX_DB_PATH`。
 
 ## 健康检查
 
@@ -315,7 +321,9 @@ docker compose config --quiet
 | `AI_ALIAS_EXTRA_HEADERS_JSON` | 空 | 可选私有头 JSON 对象，空白等同 `{}`；凭据不出现在 repr 或日志 |
 | `AI_ALIAS_EXTRA_BODY_JSON` | 空 | 可选请求体 JSON 对象；保留字段不可覆盖，配置及字符串值隐藏 |
 | `AI_ALIAS_TIMEOUT_SECONDS` | `2.5` | AI HTTP 请求总时限，须为正有限数 |
-| `AI_ALIAS_MIN_LOCAL_HITS` | `3` | 歌曲与歌手实体命中数低于此值才触发；非负整数，0 表示不触发 |
+| `AI_ALIAS_MIN_LOCAL_HITS` | `3` | 短查询的歌曲和歌手实体命中门槛，0 表示阻止短查询触发 |
+| `AI_WORK_MIN_TARGETS` | `8` | 已知作品低于此数量时向 AI 请求补全 |
+| `WORK_FIRST_PAGE_SONGS` | `0` | 首批作品歌曲数量下限，0 遵循客户端，最高 150 |
 | `AI_ALIAS_CACHE_PATH` | `/data/ai_alias_cache.db` | 独立持久化缓存，不能与元数据索引路径相同 |
 | `PROXY_BIND` | `0.0.0.0` | Compose 的代理宿主机绑定地址；本机网关用 `127.0.0.1` |
 | `NAVIDROME_HTTP_PORT` | `4533` | Compose 中 Navidrome 回环地址端口 |

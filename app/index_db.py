@@ -442,7 +442,43 @@ class IndexDatabase:
             collect([match for match in partials if match[0] not in exact_ids])
             return self._cache_put(key, result)
 
-    def work_songs(self, target, forms):
+    def has_exact_music_name(self, forms):
+        with self._reader() as connection:
+            return self._state(connection)["ready"] and any(
+                self._exact_matches(connection, forms, limit=1, kind=kind, strict_kind=True)
+                for kind in ("artists", "songs")
+            )
+
+    def work_entity_songs(self, entity, forms, *, limit):
+        """Find work-tagged tracks through existing title and album references."""
+        candidates = {}
+        for kind, column in (("albums", "album_id"), ("songs", "title_id")):
+            ids = self.match_ids(forms, limit=64, kinds=(kind,))
+            if not ids:
+                continue
+            placeholders = ",".join("?" for _ in ids)
+            with self._reader() as connection:
+                # Read each matched metadata name once, and verify the literal
+                # spelling before expanding album references to song IDs.
+                names = connection.execute(
+                    f"SELECT id, name FROM entities WHERE id IN ({placeholders}) ORDER BY name, id",
+                    tuple(sorted(ids)),
+                ).fetchall()
+                for id_, name in names:
+                    if not entity.matches({"title": name}):
+                        continue
+                    rows = connection.execute(
+                        f"SELECT s.id FROM songs s JOIN entities t ON t.id=s.title_id "
+                        f"WHERE s.{column}=? ORDER BY t.name, s.id LIMIT ?",
+                        (id_, limit),
+                    )
+                    for (song_id,) in rows:
+                        candidates.setdefault(song_id, None)
+                        if len(candidates) >= limit:
+                            return list(candidates)
+        return list(candidates)
+
+    def work_songs(self, target, forms, title_forms):
         """Read bounded ID candidates through existing artist/title indexes."""
         kind = "artists" if target.artist else "songs"
         ids = self.match_ids(forms, limit=64 if target.artist else 256, kinds=(kind,))
@@ -450,6 +486,12 @@ class IndexDatabase:
             return []
         column = "artist_id" if target.artist else "title_id"
         placeholders = ",".join("?" for _ in ids)
+        title_ids = (self.match_ids(title_forms, limit=256, kinds=("songs",))
+                     if target.artist else set())
+        if title_ids:
+            title_clause = " AND s.title_id IN (" + ",".join("?" for _ in title_ids) + ")"
+        else:
+            title_clause = ""
         with self._reader() as connection:
             if not self._state(connection)["ready"]:
                 return []
@@ -457,8 +499,8 @@ class IndexDatabase:
                 f"SELECT s.id,t.name,a.name FROM songs s "
                 "JOIN entities t ON t.id=s.title_id "
                 "LEFT JOIN entities a ON a.id=s.artist_id "
-                f"WHERE s.{column} IN ({placeholders}) ORDER BY s.id LIMIT 4096",
-                tuple(sorted(ids)),
+                f"WHERE s.{column} IN ({placeholders}){title_clause} ORDER BY s.id LIMIT 4096",
+                (*sorted(ids), *sorted(title_ids)),
             ).fetchall()
         return [{"id": id_, "title": title, "artist": artist} for id_, title, artist in rows
                 if target.matches({"title": title, "artist": artist})]

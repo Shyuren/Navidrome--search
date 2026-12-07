@@ -19,11 +19,31 @@ def unique_targets(values):
     return result
 
 
+def parse_targets(values, limit):
+    if not isinstance(values, list) or len(values) > limit:
+        raise ValueError("Invalid song query list")
+    targets = []
+    for value in values:
+        artist = None
+        if isinstance(value, dict):
+            if value.keys() - {"title", "artist"}:
+                raise ValueError("Invalid song query fields")
+            artist = value.get("artist")
+            if "artist" in value and (not isinstance(artist, str)
+                    or not artist.strip() or len(artist) > 256):
+                raise ValueError("Invalid song query artist")
+            value = value.get("title")
+        if not isinstance(value, str) or not value.strip() or len(value) > 256:
+            raise ValueError("Invalid song query title")
+        targets.append(WorkTarget(value.strip(), artist))
+    return unique_targets(targets)
+
+
 KINDS = ("artists", "albums", "songs")
 
 
 def load_groups(paths):
-    groups = {kind: {} for kind in (*KINDS, "song_queries")}
+    groups = {kind: {} for kind in (*KINDS, "song_queries", "complete_works")}
     for path in paths:
         with path.open(encoding="utf-8") as source:
             data = json.load(source)
@@ -36,23 +56,14 @@ def load_groups(paths):
                 if (not isinstance(canonical, str) or not canonical.strip()
                         or not isinstance(alternatives, list)):
                     raise ValueError("Invalid alias entry")
-                if kind == "song_queries":
+                if kind == "complete_works":
+                    if alternatives:
+                        raise ValueError("Complete work markers must be empty lists")
+                    groups[kind][canonical.strip()] = []
+                elif kind == "song_queries":
                     if len(canonical) > 256 or not 1 <= len(alternatives) <= 32:
                         raise ValueError("Song queries require 1-32 bounded core titles")
-                    targets = []
-                    for value in alternatives:
-                        artist = None
-                        if isinstance(value, dict):
-                            if value.keys() - {"title", "artist"}:
-                                raise ValueError("Invalid song query fields")
-                            artist = value.get("artist")
-                            if "artist" in value and (not isinstance(artist, str)
-                                    or not artist.strip() or len(artist) > 256):
-                                raise ValueError("Invalid song query artist")
-                            value = value.get("title")
-                        if not isinstance(value, str) or not value.strip() or len(value) > 256:
-                            raise ValueError("Invalid song query title")
-                        targets.append(WorkTarget(value.strip(), artist))
+                    targets = parse_targets(alternatives, 32)
                     groups[kind][canonical.strip()] = targets
                 else:
                     if any(not isinstance(name, str) or not name.strip() for name in alternatives):
@@ -63,7 +74,7 @@ def load_groups(paths):
 
 
 def _lookup(groups):
-    lookup = {group: {} for group in KINDS}
+    lookup = {group: {} for group in (*KINDS, "complete_works")}
 
     def add(group, trigger, candidates):
         for form in _variants(trigger):
@@ -79,6 +90,8 @@ def _lookup(groups):
         # Register only the work/meme spelling. Targets never point back to a
         # work, and are not recursively expanded into unrelated rules.
         add("songs", trigger, targets)
+    for trigger in groups["complete_works"]:
+        add("complete_works", trigger, [trigger])
     return lookup
 
 
@@ -92,7 +105,7 @@ class QueryAliases:
         self._stamp = None
         self._lookup = {kind: {} for kind in KINDS}
 
-    def expand_by_kind(self, query, *, kind=None, limit=8):
+    def expand_by_kind(self, query, *, kind=None, limit=8, include_complete=False):
         # Stat only the small dictionaries per query. Include inode/size so atomic
         # replacements and coarse timestamp filesystems are handled as well.
         with self._lock:
@@ -126,6 +139,8 @@ class QueryAliases:
             keys = (normalized, normalized.replace(" ", ""))
             # Native songs can also search songs by translated artist/album.
             kinds = KINDS if kind in (None, "songs") else (kind,)
+            if include_complete:
+                kinds = (*kinds, "complete_works")
             return {
                 group: unique_targets(name for key in keys
                                       for name in self._lookup.get(group, {}).get(key, ()))[:limit]

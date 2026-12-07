@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
@@ -25,8 +26,8 @@ from uuid import uuid4
 import httpx
 
 from app.index_db import IndexDatabase, IndexWriter
-from app.query_aliases import QueryAliases
-from app.search_ranking import SearchTerms, WorkTarget, rank_songs
+from app.query_aliases import QueryAliases, parse_targets
+from app.search_ranking import SearchTerms, WorkEntity, WorkTarget, normalized_text, rank_songs
 from app.search_text import (
     _JAPANESE_KANJI,  # noqa: F401 -- preserve existing module export
     _normalize,
@@ -702,36 +703,65 @@ class SearchIndexer:
                                 detail)
             await asyncio.sleep(self.refresh_interval)
 
-    def resolve_work(self, raw_query, *, kind=None):
-        """Resolve all directed targets independently of the broad search budget."""
+    def work_rules(self, raw_query, *, kind=None):
         if kind not in (None, "songs") or self.max_query_variants <= 1:
             return None
         self._query_aliases.custom_path = self.custom_aliases_path
         groups = self._query_aliases.expand_by_kind(
-            strip_query_quotes(raw_query), kind=kind, limit=32)
-        targets = [value for value in groups.get("songs", ()) if isinstance(value, WorkTarget)]
-        if not targets:
-            return None
-        entities = list(dict.fromkeys(value for group in ("artists", "albums")
-                                      for value in groups.get(group, ())))
+            strip_query_quotes(raw_query), kind=kind, limit=32, include_complete=True)
+        targets = tuple(value for value in groups.get("songs", ()) if isinstance(value, WorkTarget))
+        entities = tuple(dict.fromkeys(value for group in ("albums", "artists")
+                                       for value in groups.get(group, ())))
+        return targets, entities, bool(groups.get("complete_works"))
+
+    def resolve_work(self, raw_query, rules, suggestions, *, limit):
+        """Intersect static and model work targets with the current library."""
+        targets, entities, _ = rules
+        if suggestions:
+            targets = (*targets, *parse_targets(suggestions["song_queries"], 25))
+            entities = (*entities, *suggestions["entity_aliases"])
+        unique = {}
+        for target in targets:
+            key = normalized_text(target), normalized_text(target.artist)
+            unique.setdefault(key, target)
+        targets = tuple(unique.values())
+        entities = tuple(dict.fromkeys(entities))
         result = SearchTerms([raw_query], targets=targets, titles=targets, entities=entities)
-        result.song_ids = []
+        songs = {}
         for target in targets:
             name = target.artist or str(target)
             spellings = (name, name.replace("～", "〜"), name.replace("〜", "～"))
-            candidates = self._database.work_songs(target, self._query_forms(spellings))
+            candidates = self._database.work_songs(
+                target, self._query_forms(spellings), self._query_forms([target]))
             ranked = rank_songs(candidates, str(target), [target])
-            # One representative per target keeps the first page diverse and the
-            # authenticated hydration bounded to at most 32 requests.
             if ranked:
-                result.song_ids.append((ranked[0]["id"], target))
-        for entity in entities:
-            if len(result) >= min(self.max_query_variants, 5):
-                break
-            if self._database.match_ids(self._query_forms([entity]), limit=1,
-                                        kinds=("albums", "artists")):
-                result.append(entity)
+                songs.setdefault(ranked[0]["id"], target)
+                if len(songs) >= limit:
+                    break
+        if len(songs) < limit:
+            album_matches = []
+            for name in {normalized_text(value): value for value in entities}.values():
+                if len(normalized_text(name)) < 3:
+                    continue
+                entity = WorkEntity(name)
+                ids = self._database.work_entity_songs(entity, self._query_forms([name]),
+                                                       limit=limit)
+                if ids:
+                    album_matches.append([(id_, entity) for id_ in ids])
+            for batch in zip_longest(*album_matches):
+                for match in batch:
+                    if match is not None:
+                        id_, entity = match
+                        songs.setdefault(id_, entity)
+                        if len(songs) >= limit:
+                            break
+                if len(songs) >= limit:
+                    break
+        result.song_ids = list(songs.items())
         return result
+
+    def has_exact_music_name(self, query):
+        return self._database.has_exact_music_name(self._query_forms([query]))
 
     def resolve_query(self, raw_query: str, *, kind: str | None = None) -> list[str]:
         """Return the original query and bounded FTS-ranked real metadata values."""
