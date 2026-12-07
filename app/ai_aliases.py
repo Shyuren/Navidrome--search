@@ -109,7 +109,17 @@ def _response_candidates(payload, wire_api):
         content = "".join(parts)
     else:
         content = payload["choices"][0]["message"]["content"]
-    return _candidates(json.loads(content)["candidates"])
+    if not isinstance(content, str):
+        raise TypeError("Non-text AI output")
+    content = content.strip()
+    fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", content,
+                         flags=re.DOTALL | re.IGNORECASE)
+    if fence:
+        content = fence[1]
+    decoded = json.loads(content)
+    if not isinstance(decoded, dict) or set(decoded) != {"candidates"}:
+        raise ValueError("Invalid AI output structure")
+    return _candidates(decoded["candidates"])
 
 
 class AIAliases:
@@ -205,7 +215,8 @@ class AIAliases:
         try:
             messages = [{"role": "system", "content": _PROMPT},
                         {"role": "user", "content": query}]
-            body = {"model": self.settings.ai_alias_model, "stream": False}
+            body = {**self.settings.ai_alias_extra_body,
+                    "model": self.settings.ai_alias_model, "stream": False}
             if self.settings.ai_alias_wire_api == "responses":
                 endpoint = "/responses"
                 body.update(input=messages, store=False)

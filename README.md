@@ -108,6 +108,7 @@ services:
       AI_ALIAS_MODEL: ${AI_ALIAS_MODEL:-deepseek-chat}
       AI_ALIAS_WIRE_API: ${AI_ALIAS_WIRE_API:-chat_completions}
       AI_ALIAS_EXTRA_HEADERS_JSON: ${AI_ALIAS_EXTRA_HEADERS_JSON:-}
+      AI_ALIAS_EXTRA_BODY_JSON: ${AI_ALIAS_EXTRA_BODY_JSON:-}
       AI_ALIAS_TIMEOUT_SECONDS: ${AI_ALIAS_TIMEOUT_SECONDS:-2.5}
       AI_ALIAS_MIN_LOCAL_HITS: ${AI_ALIAS_MIN_LOCAL_HITS:-3}
       AI_ALIAS_CACHE_PATH: ${AI_ALIAS_CACHE_PATH:-/data/ai_alias_cache.db}
@@ -206,12 +207,17 @@ AI_ALIAS_BASE_URL=https://api.deepseek.com/v1
 AI_ALIAS_MODEL=deepseek-chat
 AI_ALIAS_WIRE_API=chat_completions
 AI_ALIAS_EXTRA_HEADERS_JSON=
+AI_ALIAS_EXTRA_BODY_JSON=
 AI_ALIAS_TIMEOUT_SECONDS=2.5
 AI_ALIAS_MIN_LOCAL_HITS=3
 AI_ALIAS_CACHE_PATH=/data/ai_alias_cache.db
 ```
 
 另行配置 `AI_ALIAS_API_KEY` 后，部署配置需在下次重新创建代理容器时生效。其他服务通过 `AI_ALIAS_BASE_URL` 和 `AI_ALIAS_MODEL` 配置，基础地址须包含所需版本前缀。默认 `AI_ALIAS_WIRE_API=chat_completions`，追加 `/chat/completions` 并发送 `messages`；设为 `responses` 时追加 `/responses`，发送 `input`、`store=false`，仅接收 `status=completed` 的 assistant 文本输出。拒答、不完整响应、工具调用及格式异常都视作失败，不写入七天负缓存。不自动切换协议或模型，避免额外付费调用。
+
+`AI_ALIAS_EXTRA_BODY_JSON` 可选配置额外请求体，例如单引号包裹的 `'{"response_format":{"type":"json_object"},"reasoning_effort":"minimal"}'`。默认空值不添加字段；须为 JSON 对象，最多 8192 字符、32 个顶层字段、16 层嵌套，拒绝重复键和非有限数。禁止覆盖 model、messages、input、stream、store、instructions、tools、tool_choice、functions、function_call、previous_response_id、conversation、background、stream_options（含大小写及外围空白变体）。原始配置和字符串值在 repr／日志中隐藏；只发送给 AI 提供商。参数是否支持需按模型实测，不自动重试或降档。
+
+响应允许完整包裹 JSON 的一对三反引号围栏（可带 json 标记）；围栏之外的解释、非法 JSON 和非目标结构均拒绝，不写负缓存。仅接受包含 candidates 数组的对象，继续验证候选是否存在于本地曲库；存在性校验不保证作品关联准确。
 
 `AI_ALIAS_EXTRA_HEADERS_JSON` 可配置提供商要求的私有请求头，空值等同 `{}`。在 Compose 的 `.env` 中用单引号包住 JSON 对象，以免引号、美元符号被插值；名称和值必须符合 HTTP 头格式。最多 16 个头，不允许覆盖 Authorization、Host、Content-Type、传输分帧或 Cookie 等保留头；所有值均视为敏感信息，Settings repr 与日志隐藏。头仅发往 AI 提供商，不附加到 Navidrome 回源请求。不要把真实端点、私有头或密钥写入受 Git 跟踪的文件。
 
@@ -307,6 +313,7 @@ docker compose config --quiet
 | `AI_ALIAS_MODEL` | `deepseek-chat` | 模型名称，可替换为端点支持的模型 |
 | `AI_ALIAS_WIRE_API` | `chat_completions` | `chat_completions` 或 `responses`；空白回退默认值 |
 | `AI_ALIAS_EXTRA_HEADERS_JSON` | 空 | 可选私有头 JSON 对象，空白等同 `{}`；凭据不出现在 repr 或日志 |
+| `AI_ALIAS_EXTRA_BODY_JSON` | 空 | 可选请求体 JSON 对象；保留字段不可覆盖，配置及字符串值隐藏 |
 | `AI_ALIAS_TIMEOUT_SECONDS` | `2.5` | AI HTTP 请求总时限，须为正有限数 |
 | `AI_ALIAS_MIN_LOCAL_HITS` | `3` | 歌曲与歌手实体命中数低于此值才触发；非负整数，0 表示不触发 |
 | `AI_ALIAS_CACHE_PATH` | `/data/ai_alias_cache.db` | 独立持久化缓存，不能与元数据索引路径相同 |

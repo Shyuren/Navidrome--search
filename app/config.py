@@ -10,6 +10,58 @@ from types import MappingProxyType
 from urllib.parse import urlsplit
 
 
+def _extra_body(raw):
+    error = "AI_ALIAS_EXTRA_BODY_JSON must be a JSON object without reserved fields"
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError(error)
+            result[key] = value
+        return result
+
+    def invalid_constant(_):
+        raise ValueError(error)
+
+    def check(value, depth=0):
+        if depth > 16 or (isinstance(value, float) and not math.isfinite(value)):
+            raise ValueError(error)
+        if isinstance(value, dict):
+            for child in value.values():
+                check(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                check(child, depth + 1)
+
+    try:
+        if not isinstance(raw, str) or len(raw) > 8192:
+            raise ValueError(error)
+        value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant) \
+            if raw.strip() else {}
+        reserved = {"model", "messages", "input", "stream", "store", "instructions",
+                    "tools", "tool_choice", "functions", "function_call", "previous_response_id",
+                    "conversation", "background", "stream_options"}
+        if (not isinstance(value, dict) or len(value) > 32
+                or any(key.strip().casefold() in reserved for key in value)):
+            raise ValueError(error)
+        check(value)
+        return MappingProxyType(value)
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError(error) from None
+
+
+def _body_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for child in value.values():
+            yield from _body_strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _body_strings(child)
+
+
 def _extra_headers(raw):
     """Validate private provider headers without echoing values in failures."""
     error = "AI_ALIAS_EXTRA_HEADERS_JSON must contain safe HTTP header strings"
@@ -61,6 +113,9 @@ class Settings:
     ai_alias_wire_api: str = "chat_completions"
     ai_alias_extra_headers_json: str = field(default="", repr=False)
     ai_alias_extra_headers: Mapping[str, str] = field(init=False, repr=False, compare=False)
+    ai_alias_extra_body_json: str = field(default="", repr=False)
+    ai_alias_extra_body: Mapping = field(init=False, repr=False, compare=False)
+    ai_alias_extra_body_secrets: tuple[str, ...] = field(init=False, repr=False, compare=False)
     ai_alias_timeout_seconds: float = 2.5
     ai_alias_max_concurrent: int = 2
     ai_alias_request_budget: int = 30
@@ -74,6 +129,9 @@ class Settings:
             raise ValueError("AI_ALIAS_WIRE_API must be chat_completions or responses")
         object.__setattr__(self, "ai_alias_extra_headers",
                            _extra_headers(self.ai_alias_extra_headers_json))
+        body = _extra_body(self.ai_alias_extra_body_json)
+        object.__setattr__(self, "ai_alias_extra_body", body)
+        object.__setattr__(self, "ai_alias_extra_body_secrets", tuple(_body_strings(body)))
         for name in ("search_enhancement_timeout_seconds", "local_query_timeout_seconds",
                      "ai_alias_budget_window_seconds", "ai_alias_failure_backoff_seconds"):
             value = getattr(self, name)
@@ -157,6 +215,7 @@ class Settings:
             ai_alias_model=value("AI_ALIAS_MODEL", cls.ai_alias_model),
             ai_alias_wire_api=value("AI_ALIAS_WIRE_API", cls.ai_alias_wire_api),
             ai_alias_extra_headers_json=value("AI_ALIAS_EXTRA_HEADERS_JSON", ""),
+            ai_alias_extra_body_json=value("AI_ALIAS_EXTRA_BODY_JSON", ""),
             ai_alias_timeout_seconds=float(value(
                 "AI_ALIAS_TIMEOUT_SECONDS", cls.ai_alias_timeout_seconds)),
             ai_alias_min_local_hits=int(value("AI_ALIAS_MIN_LOCAL_HITS", cls.ai_alias_min_local_hits)),
