@@ -9,12 +9,15 @@ import asyncio
 import json
 import re
 import sqlite3
+import threading
 import time
+from collections import deque
 from contextlib import closing
 from pathlib import Path
 
 import httpx
 
+from app.query_work import query_deadline, query_worker, remaining_seconds
 from app.search_text import _simplified, strip_query_quotes
 
 _CHINESE = re.compile(r"[㐀-䶿一-鿿\U00020000-\U0002fa1f]")
@@ -31,20 +34,23 @@ class AliasCache:
     def __init__(self, path, namespace):
         self.path = Path(path)
         self.namespace = namespace
+        self._initialization_lock = threading.Lock()
+        self._initialized = False
 
     def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=1)
-        try:
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS ai_aliases ("
-                "source TEXT NOT NULL, query TEXT NOT NULL, candidates TEXT NOT NULL, "
-                "expires_at REAL, PRIMARY KEY(source, query))")
-            connection.commit()
-        except BaseException:
-            connection.close()
-            raise
-        return connection
+        with self._initialization_lock:
+            if not self._initialized:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(self.path, timeout=remaining_seconds(1))) as connection:
+                    if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                        raise sqlite3.DatabaseError("AI cache requires WAL")
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS ai_aliases ("
+                        "source TEXT NOT NULL, query TEXT NOT NULL, candidates TEXT NOT NULL, "
+                        "expires_at REAL, PRIMARY KEY(source, query))")
+                    connection.commit()
+                self._initialized = True
+        return sqlite3.connect(self.path, timeout=remaining_seconds(1))
 
     def get(self, query):
         with closing(self._connect()) as connection:
@@ -86,8 +92,12 @@ class AIAliases:
             follow_redirects=False, transport=transport,
         )
         self._flights = {}
+        self._requests = deque()
+        self._backoff_until = 0.0
+        self._closing = False
 
     async def close(self):
+        self._closing = True
         tasks = list(self._flights.values())
         for task in tasks:
             task.cancel()
@@ -96,56 +106,103 @@ class AIAliases:
 
     async def expand(self, query):
         query = strip_query_quotes(query)
-        if not _CHINESE.search(query) or len(query) > 256:
+        if not _CHINESE.search(query) or len(query) > 256 or self._closing:
             return []
-        try:
-            hits = await asyncio.to_thread(
-                self.indexer.local_hit_count, query, limit=self.settings.ai_alias_min_local_hits)
-            if hits >= self.settings.ai_alias_min_local_hits:
+        key = _simplified(query)
+        # All admission is on this event loop, before the first await. Slots
+        # belong to tasks (including their threads), never to cancelled callers.
+        task = self._flights.get(key)
+        if task is None:
+            if len(self._flights) >= self.settings.ai_alias_max_concurrent:
                 return []
-            key = _simplified(query)
-            # No await between get and insert: the event loop serializes admission.
-            task = self._flights.get(key)
-            if task is None:
-                task = asyncio.create_task(self._lookup(key))
-                self._flights[key] = task
-                task.add_done_callback(lambda done: self._flights.pop(key, None))
-            return await asyncio.shield(task)
-        except Exception:  # noqa: BLE001 -- optional AI failures must never break search or log secrets
+            task = asyncio.create_task(self._run(key))
+            self._flights[key] = task
+            task.add_done_callback(lambda done: self._flights.pop(key, None))
+        try:
+            return await asyncio.wait_for(asyncio.shield(task),
+                                          self.settings.ai_alias_timeout_seconds)
+        except Exception:  # noqa: BLE001 -- optional failure never exposes secrets
             return []
 
-    async def _lookup(self, query):
+    async def _worker(self, function, *args, **kwargs):
+        return await query_worker(function, *args,
+                                  timeout=self.settings.local_query_timeout_seconds, **kwargs)
+
+    async def _ready(self):
+        return (await self._worker(self.indexer.status))["ready"]
+
+    def _admit_request(self):
+        now = time.monotonic()
+        while self._requests and self._requests[0] <= now - self.settings.ai_alias_budget_window_seconds:
+            self._requests.popleft()
+        if (now < self._backoff_until
+                or len(self._requests) >= self.settings.ai_alias_request_budget):
+            return False
+        self._requests.append(now)
+        return True
+
+    async def _run(self, query):
+        deadline = time.monotonic() + self.settings.ai_alias_timeout_seconds
+        token = query_deadline.set(deadline)
         try:
-            cached = await asyncio.to_thread(self.cache.get, query)
-            if cached is not None:
-                return await asyncio.to_thread(self.indexer.verify_candidates, cached)
-            # One wall-clock deadline covers pool admission, headers and body.
             async with asyncio.timeout(self.settings.ai_alias_timeout_seconds):
-                async with self.client.stream(
-                    "POST", self.settings.ai_alias_base_url.rstrip("/") + "/chat/completions",
-                    headers={"Authorization": "Bearer " + self.settings.ai_alias_api_key},
-                    json={"model": self.settings.ai_alias_model, "stream": False,
-                          "messages": [{"role": "system", "content": _PROMPT},
-                                       {"role": "user", "content": query}]},
-                ) as response:
-                    if response.status_code != 200:
-                        return []
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        body.extend(chunk)
-                        if len(body) > 65536:
-                            return []
-                payload = json.loads(body)
-                message = json.loads(payload["choices"][0]["message"]["content"])
-                candidates = _candidates(message["candidates"])
-            verified = await asyncio.to_thread(self.indexer.verify_candidates, candidates)
-            # Transport/JSON errors never become negative cache entries.
-            # A cache write failure must not discard verified search terms.
-            try:
-                await asyncio.to_thread(self.cache.put, query, verified)
-            except (OSError, sqlite3.Error):
-                # Deliberately silent: errors can contain paths or provider text.
-                return verified
-            return verified
-        except Exception:  # noqa: BLE001 -- optional AI failures must never break search or log secrets
+                if not await self._ready():
+                    return []
+                hits = await self._worker(self.indexer.local_hit_count, query,
+                                          limit=self.settings.ai_alias_min_local_hits)
+                if hits >= self.settings.ai_alias_min_local_hits:
+                    return []
+                return await self._lookup(query)
+        except Exception:  # noqa: BLE001 -- no model/exception text in logs
             return []
+        finally:
+            query_deadline.reset(token)
+
+    async def _lookup(self, query):
+        cached = await self._worker(self.cache.get, query)
+        if cached is not None:
+            if not cached:
+                return []
+            verified = await self._worker(self.indexer.verify_candidates, cached)
+            if verified:
+                return verified
+            # A previously valid mapping can go stale. Do not turn an unavailable
+            # index into a negative result; rediscover only with budget available.
+            if not await self._ready():
+                return []
+        if not self._admit_request():
+            return []
+        try:
+            async with self.client.stream(
+                "POST", self.settings.ai_alias_base_url.rstrip("/") + "/chat/completions",
+                headers={"Authorization": "Bearer " + self.settings.ai_alias_api_key},
+                json={"model": self.settings.ai_alias_model, "stream": False,
+                      "messages": [{"role": "system", "content": _PROMPT},
+                                   {"role": "user", "content": query}]},
+            ) as response:
+                if response.status_code != 200:
+                    self._backoff_until = (time.monotonic()
+                                           + self.settings.ai_alias_failure_backoff_seconds)
+                    return []
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 65536:
+                        raise ValueError("AI response too large")
+            payload = json.loads(body)
+            message = json.loads(payload["choices"][0]["message"]["content"])
+            candidates = _candidates(message["candidates"])
+        except BaseException:
+            self._backoff_until = time.monotonic() + self.settings.ai_alias_failure_backoff_seconds
+            raise
+        if not await self._ready():
+            return []
+        verified = await self._worker(self.indexer.verify_candidates, candidates)
+        if not await self._ready():
+            return []
+        # Validation exceptions escape to _run and never become negative cache.
+        try:
+            await self._worker(self.cache.put, query, verified)
+        except (OSError, sqlite3.Error):
+            return verified
+        return verified

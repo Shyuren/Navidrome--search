@@ -9,8 +9,8 @@ from urllib.parse import urlsplit
 @dataclass(frozen=True)
 class Settings:
     navidrome_url: str = "http://127.0.0.1:14533"
-    navidrome_user: str = ""
-    navidrome_password: str = ""
+    navidrome_user: str = field(default="", repr=False)
+    navidrome_password: str = field(default="", repr=False)
     index_refresh_seconds: float = 300
     request_timeout_seconds: float = 60
     max_search_results: int = 5000
@@ -18,6 +18,8 @@ class Settings:
     index_db_path: str = "/data/search_index.db"
     custom_aliases_path: str = ""
     max_concurrent_searches: int = 4
+    search_enhancement_timeout_seconds: float = 5.0
+    local_query_timeout_seconds: float = 1.0
     sync_page_size: int = 500
     sync_page_delay_ms: int = 0
     full_reconcile_hours: float = 24
@@ -26,10 +28,23 @@ class Settings:
     ai_alias_api_key: str = field(default="", repr=False)
     ai_alias_model: str = "deepseek-chat"
     ai_alias_timeout_seconds: float = 2.5
+    ai_alias_max_concurrent: int = 2
+    ai_alias_request_budget: int = 30
+    ai_alias_budget_window_seconds: float = 60.0
+    ai_alias_failure_backoff_seconds: float = 15.0
     ai_alias_min_local_hits: int = 3
     ai_alias_cache_path: str = "/data/ai_alias_cache.db"
 
     def __post_init__(self):
+        for name in ("search_enhancement_timeout_seconds", "local_query_timeout_seconds",
+                     "ai_alias_budget_window_seconds", "ai_alias_failure_backoff_seconds"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name.upper()} must be positive and finite")
+        for name in ("ai_alias_max_concurrent", "ai_alias_request_budget"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name.upper()} must be a positive integer")
         url = urlsplit(self.navidrome_url)
         if url.scheme not in {"http", "https"} or not url.hostname:
             raise ValueError("NAVIDROME_URL must be an absolute HTTP(S) URL")
@@ -85,6 +100,16 @@ class Settings:
             index_db_path=value("INDEX_DB_PATH", cls.index_db_path),
             custom_aliases_path=value("CUSTOM_ALIASES_PATH", cls.custom_aliases_path),
             max_concurrent_searches=int(value("MAX_CONCURRENT_SEARCHES", cls.max_concurrent_searches)),
+            search_enhancement_timeout_seconds=float(value(
+                "SEARCH_ENHANCEMENT_TIMEOUT_SECONDS", cls.search_enhancement_timeout_seconds)),
+            local_query_timeout_seconds=float(value(
+                "LOCAL_QUERY_TIMEOUT_SECONDS", cls.local_query_timeout_seconds)),
+            ai_alias_max_concurrent=int(value("AI_ALIAS_MAX_CONCURRENT", cls.ai_alias_max_concurrent)),
+            ai_alias_request_budget=int(value("AI_ALIAS_REQUEST_BUDGET", cls.ai_alias_request_budget)),
+            ai_alias_budget_window_seconds=float(value(
+                "AI_ALIAS_BUDGET_WINDOW_SECONDS", cls.ai_alias_budget_window_seconds)),
+            ai_alias_failure_backoff_seconds=float(value(
+                "AI_ALIAS_FAILURE_BACKOFF_SECONDS", cls.ai_alias_failure_backoff_seconds)),
             sync_page_size=int(value("SYNC_PAGE_SIZE", cls.sync_page_size)),
             sync_page_delay_ms=int(value("SYNC_PAGE_DELAY_MS", cls.sync_page_delay_ms)),
             full_reconcile_hours=float(value("FULL_RECONCILE_HOURS", cls.full_reconcile_hours)),

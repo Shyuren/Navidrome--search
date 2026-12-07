@@ -133,9 +133,9 @@ async def test_global_concurrency_bounds_body_reads_and_overload_passes_through(
             assert all(len(r.json()["subsonic-response"]["searchResult3"]["song"]) == 3
                        for r in responses)
             assert peak == limit and active == 0
-            assert all(expanded[str(i)] == 3 for i in range(limit))
+            assert all(expanded[str(i)] == 2 for i in range(limit))
             retry = await client.get("/rest/search3?query=qt", headers={"x-request-id": "retry"})
-            assert retry.status_code == 200 and expanded["retry"] == 3
+            assert retry.status_code == 200 and expanded["retry"] == 2
         finally:
             gate.set()
             for task in tasks:
@@ -176,11 +176,14 @@ async def test_cancelled_search_releases_capacity_and_closes_upstream(phase):
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert closed.is_set()
+            # Cancellation propagates before the owned task finishes cleanup.
+            for _ in range(5):
+                await asyncio.sleep(0)
             block = False
             before = expanded
             response = await asyncio.wait_for(client.get("/rest/search3?query=qt"), 2)
             assert len(response.json()["subsonic-response"]["searchResult3"]["song"]) == 3
-            assert expanded - before == 3
+            assert expanded - before == 2
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -206,7 +209,7 @@ async def test_upstream_failure_releases_search_capacity(phase):
         before = expanded
         response = await client.get("/rest/search3?query=qt")
         assert len(response.json()["subsonic-response"]["searchResult3"]["song"]) == 3
-        assert expanded - before == 3
+        assert expanded - before == 2
 
 
 @pytest.mark.parametrize("value", [0, -1])

@@ -8,6 +8,7 @@ import asyncio
 import copy
 import json
 import logging
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode
@@ -20,10 +21,11 @@ from fastapi import FastAPI, Request
 from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 
-from app.access_log import install_access_log_redaction
+from app.access_log import install_log_redaction
 from app.ai_aliases import AIAliases
 from app.config import Settings
 from app.indexer import SearchIndexer, set_default_indexer, strip_query_quotes
+from app.query_work import query_deadline, query_worker
 
 log = logging.getLogger(__name__)
 HOP_HEADERS = {
@@ -108,6 +110,35 @@ class Search:
                         form[:] = [(k, v) for k, v in form if k != key]
                     replace(target, key, value)
         return query, form
+
+    def can_reuse_original(self, term, limit):
+        query, form = self.params(term, limit)
+
+        def canonical(items):
+            values = dict(items or [])
+            if len(values) != len(items or []):
+                return None
+            return values
+
+        before_query, before_form = canonical(self.query), canonical(self.form)
+        after_query, after_form = canonical(query), canonical(form)
+        if before_query is None or before_form is None:
+            return False
+        if self.kind == "subsonic":
+            # Explicit and omitted protocol defaults are equivalent, provided a
+            # parameter occurs in only one location and has a valid decimal value.
+            if before_query.keys() & before_form.keys():
+                return False
+            before = {**before_query, **before_form}
+            after = {**after_query, **after_form}
+            for group in SUBSONIC_GROUPS:
+                for suffix, default in (("Offset", 0), ("Count", 20)):
+                    key = group + suffix
+                    value = before.pop(key, str(default))
+                    if not value.isdecimal() or int(value) != int(after.pop(key)):
+                        return False
+            return before == after
+        return before_query == after_query and before_form == after_form
 
     def value(self, key, default):
         values = dict(self.query)
@@ -262,8 +293,9 @@ def merge_payloads(payloads, spec, limit):
 
 
 def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None):
-    install_access_log_redaction()
     settings = settings or Settings.from_env()
+    install_log_redaction(settings.navidrome_user, settings.navidrome_password,
+                          settings.ai_alias_api_key)
     indexer = indexer or SearchIndexer(settings.navidrome_url, settings.navidrome_user,
                                        settings.navidrome_password,
                                        refresh_interval=settings.index_refresh_seconds,
@@ -277,6 +309,8 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
 
     @asynccontextmanager
     async def lifespan(app):
+        install_log_redaction(settings.navidrome_user, settings.navidrome_password,
+                              settings.ai_alias_api_key)
         set_default_indexer(indexer)
         if isinstance(indexer, SearchIndexer):
             try:
@@ -304,6 +338,9 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
+                for pending in tuple(enhancements):
+                    pending.cancel()
+                await asyncio.gather(*tuple(enhancements), return_exceptions=True)
                 if app.state.ai_aliases is not None:
                     await app.state.ai_aliases.close()
                 if isinstance(indexer, SearchIndexer):
@@ -314,6 +351,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
     app.state.indexer = indexer
     search_slots = asyncio.Semaphore(settings.max_concurrent_searches)
     expansion_slots = asyncio.Semaphore(settings.max_concurrent_searches)
+    enhancements = set()
 
     async def send(request, query=None, form=None, body=None, *, search=False):
         raw_path = request.scope.get("raw_path", request.url.path.encode()).decode("ascii")
@@ -348,6 +386,9 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             try:
                 async for chunk in upstream.aiter_raw():
                     yield chunk
+            except Exception as exc:  # noqa: BLE001 -- safe optional failure boundary
+                log.warning("Upstream stream failed (%s)", type(exc).__name__)
+                raise RuntimeError("Upstream stream failed") from None
             finally:
                 await upstream.aclose()
 
@@ -380,6 +421,9 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                         yield bytes(data)
                         async for part in iterator:
                             yield part
+                    except Exception as exc:  # noqa: BLE001 -- safe optional failure boundary
+                        log.warning("Upstream stream failed (%s)", type(exc).__name__)
+                        raise RuntimeError("Upstream stream failed") from None
                     finally:
                         await upstream.aclose()
 
@@ -437,89 +481,130 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                         search_path = False
         spec = detect_search(request.url.path, request.method,
                              list(request.query_params.multi_items()), form) if search_path else None
-        terms = []
-        ai_terms = set()
         admitted = False
-        try:
-            term = spec.term.strip() if spec else ""
-            single_letter = len(term) == 1 and term.isascii() and term.isalpha()
-            if (spec and len(spec.term) <= MAX_QUERY_LENGTH and not single_letter
-                    and settings.max_query_variants > 1 and not expansion_slots.locked()):
-                # Reserve capacity before dispatching SQLite work as well as
-                # upstream fan-out. Overload must not queue unbounded workers.
-                await expansion_slots.acquire()
-                admitted = True
-                try:
-                    resolved = await asyncio.to_thread(
+        original = None
+        original_body = None
+        deadline = None
+
+        def fallback():
+            response = Response(original_body, status_code=original.status_code)
+            response.raw_headers = clean_headers(original.headers.raw, changed=True)
+            response.raw_headers.append((b"content-length", str(len(original_body)).encode()))
+            return response
+
+        async def enhance(parsed):
+            token = query_deadline.set(deadline)
+            fetches = []
+            try:
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    resolved = await query_worker(
                         indexer.resolve_query, spec.term,
-                        **({"kind": spec.entity} if spec.entity else {}),
-                    )
+                        timeout=settings.local_query_timeout_seconds,
+                        **({"kind": spec.entity} if spec.entity else {}))
                     terms = list(dict.fromkeys([spec.term] + resolved))[:settings.max_query_variants]
+                    ai_terms = set()
                     if app.state.ai_aliases is not None and len(terms) < settings.max_query_variants:
                         suggestions = await app.state.ai_aliases.expand(spec.term)
                         for candidate in suggestions:
-                            if spec.entity:
-                                # Preserve endpoint-specific title/artist/album selection.
-                                additions = await asyncio.to_thread(
-                                    indexer.candidate_terms, candidate, kind=spec.entity)
-                            else:
-                                additions = [candidate]
+                            additions = (await query_worker(
+                                indexer.candidate_terms, candidate, kind=spec.entity,
+                                timeout=settings.local_query_timeout_seconds)
+                                if spec.entity else [candidate])
                             for term in additions:
                                 if term not in terms and len(terms) < settings.max_query_variants:
                                     terms.append(term)
                                     ai_terms.add(term)
-                except Exception as exc:  # noqa: BLE001 -- any resolver failure must pass through
-                    log.warning("Query resolver unavailable; forwarding original search (%s)",
-                                type(exc).__name__)
-                if len(terms) <= 1:
-                    expansion_slots.release()
-                    admitted = False
-            original = await send(request, body=body, search=bool(spec and len(terms) > 1))
-            if not spec or len(terms) <= 1 or original.status_code != 200:
+                    if len(terms) <= 1:
+                        return fallback()
+
+                    async def fetch(term):
+                        if spec.can_reuse_original(term, settings.max_search_results):
+                            return parsed
+                        query, expanded_form = spec.params(term, settings.max_search_results)
+                        try:
+                            async with search_slots:
+                                upstream = await send(request, query, expanded_form, body, search=True)
+                                if upstream.status_code != 200:
+                                    await upstream.aclose()
+                                    raise ValueError("Expanded search failed")
+                                return parse_payload(await buffered(upstream), spec.kind)
+                        except Exception:
+                            if term in ai_terms:
+                                return None
+                            raise
+
+                    fetches = [asyncio.create_task(fetch(term)) for term in terms]
+                    results = await asyncio.gather(*fetches)
+                    merged, total = merge_payloads([r for r in results if r is not None], spec,
+                                                   settings.max_search_results)
+                    response = Response(merged, status_code=200)
+                    response.raw_headers = clean_headers(original.headers.raw, changed=True)
+                    if total is not None:
+                        response.raw_headers = [(k, v) for k, v in response.raw_headers
+                                                if k.lower() not in {b"x-total-count", b"content-range"}]
+                        response.raw_headers.append((b"x-total-count", str(total).encode()))
+                    response.raw_headers.append((b"content-length", str(len(merged)).encode()))
+                    return response
+            except Exception as exc:  # noqa: BLE001 -- safe optional failure boundary
+                log.warning("Search enhancement unavailable (%s)", type(exc).__name__)
+                return fallback()
+            finally:
+                for task in fetches:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*fetches, return_exceptions=True)
+                query_deadline.reset(token)
+
+        try:
+            term = spec.term if spec else ""
+            single_letter = len(term) == 1 and term.isascii() and term.isalpha()
+            eligible = (spec and not single_letter and settings.max_query_variants > 1
+                        and not expansion_slots.locked())
+            if eligible:
+                await expansion_slots.acquire()
+                admitted = True
+                deadline = time.monotonic() + settings.search_enhancement_timeout_seconds
+            # Authentication always precedes optional work, including local and AI
+            # queries. A successful HTTP status alone is insufficient for Subsonic.
+            async with asyncio.timeout(max(0, deadline - time.monotonic()) if eligible else None):
+                original = await send(request, body=body, search=bool(eligible))
+            if not eligible or original.status_code != 200:
                 return stream_response(original)
             try:
-                original_body = await original_payload(original)
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    original_body = await original_payload(original)
             except BaseException:
                 await original.aclose()
                 raise
             if isinstance(original_body, Response):
                 return original_body
             try:
-                # JSONP and errors are forwarded untouched. No search result can
-                # be synthesized without a successful authenticated response.
-                parse_payload(original_body, spec.kind)
+                parsed = parse_payload(original_body, spec.kind)
+            except (ValueError, TypeError, ET.ParseError, DefusedXmlException):
+                return fallback()
+            if time.monotonic() >= deadline:
+                return fallback()
+            task = asyncio.create_task(enhance(parsed))
+            enhancements.add(task)
 
-                async def fetch(term):
-                    query, expanded_form = spec.params(term, settings.max_search_results)
-                    async with search_slots:
-                        upstream = await send(request, query, expanded_form, body, search=True)
-                        if upstream.status_code != 200:
-                            await upstream.aclose()
-                            raise ValueError("Expanded search failed")
-                        return parse_payload(await buffered(upstream), spec.kind)
+            def finished(done):
+                enhancements.discard(done)
+                expansion_slots.release()
+                if not done.cancelled():
+                    done.exception()
 
-                results = await asyncio.gather(*(fetch(term) for term in terms), return_exceptions=True)
-                if any(isinstance(result, BaseException) and term not in ai_terms
-                       for term, result in zip(terms, results, strict=True)):
-                    raise ValueError("Expanded search failed")
-                results = [result for result in results if not isinstance(result, BaseException)]
-                merged, total = merge_payloads(results, spec, settings.max_search_results)
-                response = Response(merged, status_code=200)
-                response.raw_headers = clean_headers(original.headers.raw, changed=True)
-                if total is not None:
-                    response.raw_headers = [(k, v) for k, v in response.raw_headers
-                                            if k.lower() not in {b"x-total-count", b"content-range"}]
-                    response.raw_headers.append((b"x-total-count", str(total).encode()))
-                response.raw_headers.append((b"content-length", str(len(merged)).encode()))
-                return response
-            except (ValueError, KeyError, TypeError, StopIteration, ET.ParseError,
-                    DefusedXmlException, httpx.HTTPError):
-                log.warning("Search expansion unavailable; returning original results")
-                response = Response(original_body, status_code=original.status_code)
-                response.raw_headers = clean_headers(original.headers.raw, changed=True)
-                response.raw_headers.append((b"content-length", str(len(original_body)).encode()))
-                return response
-        except (httpx.HTTPError, ValueError):
+            task.add_done_callback(finished)
+            admitted = False  # the real task now owns the slot
+            try:
+                return await asyncio.wait_for(asyncio.shield(task),
+                                              max(0, deadline - time.monotonic()))
+            except TimeoutError:
+                task.cancel()
+                return fallback()
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+        except (httpx.HTTPError, ValueError, TimeoutError):
             log.warning("Upstream request failed")
             return Response("Upstream unavailable", status_code=502)
         finally:

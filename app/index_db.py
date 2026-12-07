@@ -11,6 +11,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -19,6 +20,8 @@ from datetime import UTC, datetime
 from itertools import groupby, pairwise, zip_longest
 from pathlib import Path
 from uuid import uuid4
+
+from app.query_work import query_deadline, remaining_seconds
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 3
@@ -154,6 +157,10 @@ def _short_terms(forms: Sequence[str]) -> str:
     return " ".join(tokens)
 
 
+class IndexNotReady(RuntimeError):
+    """No source-matching complete metadata snapshot is available for validation."""
+
+
 class IndexDatabase:
     def __init__(self, path: str | Path, source_key: str):
         self.path = Path(path)
@@ -207,16 +214,46 @@ class IndexDatabase:
                 self._readers.append(reader)
             connection, lock = reader
             lock.acquire()
+        deadline = query_deadline.get()
         try:
+            if deadline is not None:
+                connection.execute(f"PRAGMA busy_timeout={max(1, int(remaining_seconds(15) * 1000))}")
+                connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             connection.execute("BEGIN")
+            version = connection.execute("PRAGMA data_version").fetchone()[0]
+            if getattr(self._local, "cache_version", None) != version:
+                self._local.query_cache = OrderedDict()
+                self._local.cache_version = version
             yield connection
         finally:
             try:
                 # In particular, early returns and failed MATCH queries must
                 # release the WAL snapshot before this connection is reused.
+                connection.set_progress_handler(None, 0)
                 connection.rollback()
+                if deadline is not None:
+                    connection.execute("PRAGMA busy_timeout=15000")
             finally:
                 lock.release()
+
+    def _cache_get(self, key):
+        cache = self._local.query_cache
+        entry = cache.get(key)
+        if entry is not None:
+            expires, result = entry
+            if expires > time.monotonic():
+                cache.move_to_end(key)
+                return list(result)
+            del cache[key]
+        return None
+
+    def _cache_put(self, key, result):
+        cache = self._local.query_cache
+        cache[key] = (time.monotonic() + 2.0, tuple(result))
+        cache.move_to_end(key)
+        while len(cache) > 128:
+            cache.popitem(last=False)
+        return result
 
     def initialize(self) -> None:
         # Existing databases need no traversal, count(*) or in-memory rebuild.
@@ -291,12 +328,14 @@ class IndexDatabase:
     @staticmethod
     def _exact_matches(
         connection: sqlite3.Connection, forms: Sequence[str], *, limit: int, kind: str | None,
+        strict_kind: bool = False,
     ) -> list:
         # One form at a time lets the existing (form, entity_id) primary key
         # supply entity_id order without a temporary GROUP BY / ORDER BY tree.
         # CROSS JOIN pins the small term lookup before the entity primary-key
         # probes; an ordinary JOIN can instead walk every entity of this kind.
-        kinds = (("songs", "artists", "albums") if kind == "songs" else
+        kinds = ((kind,) if strict_kind else
+                 ("songs", "artists", "albums") if kind == "songs" else
                  ("artists", "albums", "songs") if kind is None else (kind,))
         matches = []
         for exact_kind in kinds:
@@ -318,7 +357,7 @@ class IndexDatabase:
         return matches[:limit] if kind == "songs" else matches
 
     def resolve(self, raw_query: str, forms: Sequence[str], *, limit: int, kind: str | None,
-                match_kind: str | None = None) -> list[str]:
+                match_kind: str | None = None, cache_token=None) -> list[str]:
         result = [raw_query]
         seen = {raw_query}
         candidate_limit = min(max(limit * 4, 32), 256)
@@ -326,11 +365,16 @@ class IndexDatabase:
         with self._reader() as connection:
             if not self._state(connection)["ready"]:
                 return result
+            key = ("resolve", raw_query, tuple(forms), limit, kind, match_kind, cache_token)
+            cached = self._cache_get(key)
+            if cached is not None:
+                return cached
             lookup_kind = match_kind or kind
             scope = " AND e.kind=?" if match_kind or kind in {"artists", "albums"} else ""
             # Bound each kind separately before sharing the output slots. A
             # global song-first LIMIT can hide even exact artist/album matches.
-            exact = self._exact_matches(connection, forms, limit=candidate_limit, kind=lookup_kind)
+            exact = self._exact_matches(connection, forms, limit=candidate_limit, kind=lookup_kind,
+                                        strict_kind=match_kind is not None)
             if match_kind:
                 exact = [row for row in exact if row[1] == match_kind]
 
@@ -373,7 +417,7 @@ class IndexDatabase:
 
             collect(exact)
             if len(result) >= limit:
-                return result
+                return self._cache_put(key, result)
             exact_ids = {match[0] for match in exact}
             partials = []
             for table, values in (
@@ -396,23 +440,27 @@ class IndexDatabase:
                     (expression, *((lookup_kind,) if scope else ()), candidate_limit),
                 ).fetchall())
             collect([match for match in partials if match[0] not in exact_ids])
-        return result
+            return self._cache_put(key, result)
 
-    def hit_count(self, forms: Sequence[str], *, limit: int, include_albums=False) -> int:
+    def hit_count(self, forms: Sequence[str], *, limit: int, include_albums=False,
+                  require_ready=False) -> int:
         kinds = ("songs", "artists", "albums") if include_albums else ("songs", "artists")
-        return len(self.match_ids(forms, limit=limit, kinds=kinds))
+        return len(self.match_ids(forms, limit=limit, kinds=kinds, require_ready=require_ready))
 
     def match_ids(self, forms: Sequence[str], *, limit: int,
-                  kinds=("songs", "artists")) -> set[int]:
+                  kinds=("songs", "artists"), require_ready=False) -> set[int]:
         """Bounded entity matches for AI admission and literal candidate validation."""
         seen = set()
         if limit <= 0:
             return seen
         with self._reader() as connection:
             if not self._state(connection)["ready"]:
+                if require_ready:
+                    raise IndexNotReady("Metadata index is not ready")
                 return seen
             for kind in kinds:
-                for row in self._exact_matches(connection, forms, limit=limit, kind=kind):
+                for row in self._exact_matches(connection, forms, limit=limit, kind=kind,
+                                               strict_kind=True):
                     if row[1] == kind:
                         seen.add(row[0])
                 if len(seen) >= limit:
@@ -427,7 +475,7 @@ class IndexDatabase:
                     expression = " OR ".join('"' + value.replace('"', '""') + '"' for value in values)
                     expression = f'{column}:({expression}) AND kind:"{kind}"'
                     seen.update(row[0] for row in connection.execute(
-                        f"SELECT rowid FROM {table} WHERE {table} MATCH ? ORDER BY rank LIMIT ?",
+                        f"SELECT rowid FROM {table} WHERE {table} MATCH ? LIMIT ?",
                         (expression, limit),
                     ))
                     if len(seen) >= limit:

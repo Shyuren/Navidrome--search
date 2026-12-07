@@ -144,7 +144,7 @@ async def test_default_xml_and_post_form_expansion():
     root = ET.fromstring(response.content)
     assert [node.get("id") for node in root.iter() if node.tag.endswith("song")] == ["1", "2"]
     assert response.headers["content-type"] == "text/xml"
-    assert len(calls) == 4
+    assert len(calls) == 3
     assert all(form["songOffset"] == ["0"] for form in calls[1:])
 
 

@@ -17,6 +17,7 @@ import secrets
 from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
@@ -687,11 +688,11 @@ class SearchIndexer:
                 # HTTP exception text can contain the token-bearing request URL.
                 if isinstance(exc, IndexerError):
                     detail = str(exc)
-                    detail = re.sub(r"https?://\S+", "[redacted URL]", detail,
+                    detail = re.sub(r"https?://\S+", "[REDACTED]", detail,
                                     flags=re.IGNORECASE)
                     for credential in (self.password, self.username):
                         if credential:
-                            detail = detail.replace(credential, "[redacted]")
+                            detail = detail.replace(credential, "[REDACTED]")
                 elif isinstance(exc, httpx.HTTPStatusError):
                     detail = f"HTTPStatusError: HTTP {exc.response.status_code}"
                 else:
@@ -713,19 +714,30 @@ class SearchIndexer:
         groups = self._query_aliases.expand_by_kind(query, kind=kind, limit=self.max_query_variants)
         result = [raw_query]
         for group, candidates in groups.items():
+            if len(result) >= self.max_query_variants:
+                return result[:self.max_query_variants]
             if not candidates:
                 continue
             forms = self._query_forms(candidates)
             matches = self._database.resolve(
-                "", forms, limit=self.max_query_variants, kind=kind, match_kind=group)
+                "", forms, limit=self.max_query_variants, kind=kind, match_kind=group,
+                cache_token=self._query_aliases._stamp)
             result.extend(name for name in matches[1:] if name not in result)
+        if len(result) >= self.max_query_variants:
+            return result[:self.max_query_variants]
         matches = self._database.resolve(
-            raw_query, self._query_forms([query]), limit=self.max_query_variants, kind=kind)
+            raw_query, self._query_forms([query]), limit=self.max_query_variants, kind=kind,
+            cache_token=self._query_aliases._stamp)
         result.extend(name for name in matches[1:] if name not in result)
         return result[:self.max_query_variants]
 
     @staticmethod
     def _query_forms(candidates) -> tuple[str, ...]:
+        return SearchIndexer._cached_query_forms(tuple(candidates))
+
+    @staticmethod
+    @lru_cache(maxsize=1024)
+    def _cached_query_forms(candidates: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(dict.fromkeys(
             form for candidate in candidates for spelling in _spellings(candidate)
             for form in (spelling, spelling.replace(" ", "")) if form
@@ -755,7 +767,7 @@ class SearchIndexer:
         for candidate in candidates[:5]:
             forms = tuple(dict.fromkeys(form for spelling in _spellings(candidate)
                                         for form in (spelling, spelling.replace(" ", "")) if form))
-            if self._database.hit_count(forms, limit=1, include_albums=True):
+            if self._database.hit_count(forms, limit=1, include_albums=True, require_ready=True):
                 verified.append(candidate)
         return verified
 
