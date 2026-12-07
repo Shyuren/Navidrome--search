@@ -84,3 +84,87 @@ async def test_unconstrained_target_keeps_alternate_recordings(tmp_path):
         assert {song["id"] for song in result} == {"0", "1"}
     finally:
         index.close()
+
+
+@pytest.mark.parametrize("fmt", ["json", "xml"])
+async def test_work_album_expansion_keeps_ost_after_themes_and_filters_noise(tmp_path, fmt):
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps({
+        "albums": {"作品": ["Official Saga"]},
+        "song_queries": {"作品": [
+            {"title": "Justiφ's", "artist": "RIDER CHIPS feat. m.c.A・T"},
+            {"title": "bL∞dy f8", "artist": "SawanoHiroyuki[nZk]:Aimer"},
+            {"title": "Into the Sky", "artist": "Hiroyuki Sawano"},
+            {"title": "閃光", "artist": "Alexandros"},
+            {"title": "PRIDE", "artist": "Performer"},
+        ]},
+    }), encoding="utf-8")
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db", custom_aliases_path=rules)
+    album = "Official Saga Original Soundtrack"
+    soundtrack = [f"Orchestral suite {i:02}" for i in range(50)]
+    music = [
+        ("ＪｕｓｔｉΦ’s", "RIDER CHIPS", "Single"),
+        ("bL∞dy～f8", "澤野弘之 / Aimer (エメ)", "Single"),
+        ("Into the Sky", "澤野弘之", "Single"),
+        ("閃光", "[Alexandros]", "Single"),
+        ("因爱闪光", "Other", "闪光的乐队"),
+        ("閃光", "Other", "闪光的乐队"),
+        ("PRIDE", "Other", "Covers"),
+        ("bL dy f8", "Other", "Covers"),
+        ("Official Saga Medley", "Composer", "Best Of"),
+        *[(name, "Composer", album) for name in soundtrack],
+    ]
+    seed_index(index, music, aliases={})
+    records = [{"id": str(i), "title": t, "artist": a, "album": b} for i, (t, a, b) in enumerate(music)]
+    details = []
+
+    def handler(request):
+        assert request.url.params["u"] == "caller"
+        assert request.url.params["t"] == "test-token"
+        kind = request.url.path.split("/")[-1].split(".")[0]
+        id_ = request.url.params.get("id")
+        if kind == "getAlbum":
+            assert id_ == album
+            details.append(kind)
+            # The last ID came from outside the intersection.
+            found = [*records[9:], {"id": "new", "title": "Unindexed", "artist": "Composer", "album": album}]
+        elif kind == "getSong":
+            details.append(kind)
+            found = [records[int(id_)]]
+        else:
+            found = records[4:8]
+        if fmt == "json":
+            if kind == "getAlbum":
+                result = {"album": {"id": id_, "song": found}}
+            elif kind == "getSong":
+                result = {"song": found[0]}
+            else:
+                return reply(subsonic(found))
+            return reply({"subsonic-response": {"status": "ok", **result}})
+        root = ET.Element("subsonic-response", status="ok")
+        parent = (ET.SubElement(root, "album", id=id_) if kind == "getAlbum"
+                  else root if kind == "getSong" else ET.SubElement(root, "searchResult3"))
+        for song in found:
+            ET.SubElement(parent, "song", song)
+        return reply(ET.tostring(root))
+
+    params = {"query": "Official Saga", "f": fmt, "u": "caller", "t": "test-token", "songCount": 80}
+    try:
+        async with client_for(handler, indexer=index) as client:
+            response = await client.get("/rest/search3.view", params=params)
+            first_page = await client.get("/rest/search3.view", params={**params, "songCount": 2})
+            second_page = await client.get(
+                "/rest/search3.view", params={**params, "songCount": 2, "songOffset": 2})
+        def result(response):
+            if fmt == "json":
+                return response.json()["subsonic-response"]["searchResult3"]["song"]
+            return [node.attrib for node in ET.fromstring(response.content).find("searchResult3")]
+        songs = result(response)
+        assert [song["title"] for song in songs[:4]] == [song["title"] for song in records[:4]]
+        assert {song["title"] for song in songs[4:]} == {*soundtrack, "Official Saga Medley"}
+        assert result(first_page) == songs[:2]
+        assert result(second_page) == songs[2:4]
+        assert details.count("getAlbum") == 3
+        assert details.count("getSong") == 15
+    finally:
+        index.close()

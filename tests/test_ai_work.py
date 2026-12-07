@@ -1,4 +1,5 @@
 """Structured work discovery, durable cache and authenticated index intersection."""
+import asyncio
 import json
 
 import httpx
@@ -78,3 +79,36 @@ async def test_work_discovery_and_cache(tmp_path, known):
         assert old.get(title) == ["Static theme"]
     finally:
         index.close()
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "stop"])
+async def test_incomplete_chat_work_is_retried_without_cache(tmp_path, finish_reason):
+    title = "测试动画系列"
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
+    seed_index(index, [("Opening theme", "Performer", "Official Work")], aliases={})
+    settings = options(tmp_path, ai_alias_failure_backoff_seconds=0.001)
+    previous = AliasCache(settings.ai_alias_cache_path, "v2:" + index._database.source_key)
+    previous.put(title, {"entity_aliases": ["Stale title"], "song_queries": []})
+    content = {"entity_aliases": ["Official Work"], "song_queries": ["Opening theme"]}
+    attempts = []
+
+    def provider(_):
+        attempts.append(None)
+        first = len(attempts) == 1
+        rendered = json.dumps(content)
+        if first and finish_reason == "stop":
+            rendered = rendered[:-1]
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": finish_reason if first else "stop",
+            "message": {"content": rendered},
+        }]})
+
+    app = create_app(settings, indexer=index, ai_transport=httpx.MockTransport(provider))
+    async with app.router.lifespan_context(app):
+        service = app.state.ai_aliases
+        assert await service.expand(title, known_work=True) == []
+        assert service.cache.get(title) is None
+        await asyncio.sleep(0.002)
+        assert (await service.expand(title, known_work=True))["entity_aliases"] == ["Official Work"]
+        assert service.cache.get(title)["song_queries"] == [{"title": "Opening theme"}]
+    assert len(attempts) == 2

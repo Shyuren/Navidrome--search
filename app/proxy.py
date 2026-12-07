@@ -9,6 +9,7 @@ import copy
 import json
 import logging
 import time
+from collections import defaultdict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, quote, urlencode
@@ -26,7 +27,7 @@ from app.ai_aliases import AIAliases
 from app.config import Settings
 from app.indexer import SearchIndexer, set_default_indexer, strip_query_quotes
 from app.query_work import query_deadline, query_worker
-from app.search_ranking import contains_phrase, normalized_text, rank_songs
+from app.search_ranking import WorkEntity, contains_phrase, normalized_text, rank_songs
 
 log = logging.getLogger(__name__)
 HOP_HEADERS = {
@@ -45,7 +46,7 @@ SEARCH_PATHS = {
 MAX_SEARCH_BYTES = 16 * 1024 * 1024
 MAX_QUERY_LENGTH = 256
 MAX_FORM_BYTES = 64 * 1024
-MAX_WORK_DETAILS = 48
+MAX_WORK_DETAILS = 96
 
 
 def clean_headers(headers, *, changed=False, request=False):
@@ -259,40 +260,50 @@ def filter_work_payload(payload, targets, entities=()):
     return fmt, data
 
 
-def song_payload(body, original, spec, song_id, target):
-    """Wrap an authenticated detail response in the caller's search format."""
-    fmt, data = copy.deepcopy(original)
-    if fmt == "native":
-        song = json.loads(body)
-        if str(song.get("id")) != song_id or not target.matches(song):
-            raise ValueError("Invalid song detail")
-        return fmt, [song]
+def detail_payload(body, original, spec, resource_id, targets, *, album=False):
+    """Validate authenticated detail responses before adding their songs."""
+    fmt, data = original
     group = "match" if spec.kind == "legacy" else "song"
-    if fmt == "json":
+    if fmt == "native":
+        records = [json.loads(body)]
+    elif fmt == "json":
         response = json.loads(body)["subsonic-response"]
-        song = response.get("song")
-        if response.get("status") != "ok" or not isinstance(song, dict):
-            raise ValueError("Unavailable song")
-        if str(song.get("id")) != song_id or not target.matches(song):
-            raise ValueError("Changed song")
-        root = data["subsonic-response"]
-        key = next(k for k in RESULT_KEYS if k in root)
-        root[key] = {group: [song]}
+        resource = response.get("album" if album else "song")
+        if (response.get("status") != "ok" or not isinstance(resource, dict)
+                or str(resource.get("id")) != resource_id):
+            raise ValueError("Unavailable detail")
+        records = resource.get("song", []) if album else [resource]
     else:
         response = safe_xml(body)
-        song = next((item for item in response if item.tag.rsplit("}", 1)[-1] == "song"), None)
-        if (response.get("status") != "ok" or song is None
-                or song.get("id") != song_id or not target.matches(song.attrib)):
-            raise ValueError("Unavailable song")
-        result = next(item for item in data if item.tag.rsplit("}", 1)[-1] in RESULT_KEYS)
-        for item in list(result):
-            result.remove(item)
-        song.tag = result.tag.rsplit("}", 1)[0] + "}" + group if "}" in result.tag else group
+        name = "album" if album else "song"
+        resource = next((item for item in response if item.tag.rsplit("}", 1)[-1] == name), None)
+        if response.get("status") != "ok" or resource is None or resource.get("id") != resource_id:
+            raise ValueError("Unavailable detail")
+        records = [song for song in resource if song.tag.rsplit("}", 1)[-1] == "song"] if album else [resource]
+
+    found = {}
+    for song in records:
+        fields = song.attrib if fmt == "xml" else song
+        id_ = str(fields.get("id"))
+        if id_ in targets and targets[id_].matches(fields):
+            found[id_] = song
+    if not found:
+        return None, found
+    if fmt == "native":
+        return (fmt, list(found.values())), found
+    if fmt == "json":
+        key = next(k for k in RESULT_KEYS if k in data["subsonic-response"])
+        return (fmt, {"subsonic-response": {key: {group: list(found.values())}}}), found
+    root = ET.Element(data.tag)
+    key = next(item.tag for item in data if item.tag.rsplit("}", 1)[-1] in RESULT_KEYS)
+    result = ET.SubElement(root, key)
+    for song in found.values():
+        song.tag = key.rsplit("}", 1)[0] + "}" + group if "}" in key else group
         result.append(song)
-    return fmt, data
+    return (fmt, root), found
 
 
-def merge_payloads(payloads, spec, limit, *, titles=(), entities=(), work_first_page=0):
+def merge_payloads(payloads, spec, limit, *, titles=(), entities=(), work_first_page=0, core_ids=()):
     fmt, first = payloads[0]
     if any(format_ != fmt for format_, _ in payloads):
         raise ValueError("Inconsistent upstream formats")
@@ -314,7 +325,7 @@ def merge_payloads(payloads, spec, limit, *, titles=(), entities=(), work_first_
 
         items.sort(key=sort_key, reverse=reverse)
         if spec.entity == "songs":
-            items = rank_songs(items, spec.term, titles, entities)
+            items = rank_songs(items, spec.term, titles, entities, core_ids)
         if spec.entity == "songs" and "_sort" in params:
             items.sort(key=sort_key, reverse=reverse)
         items = items[:limit]
@@ -346,7 +357,7 @@ def merge_payloads(payloads, spec, limit, *, titles=(), entities=(), work_first_
             start, count = page(group)
             items = list(unique.values())
             if group in ("song", "match"):
-                items = rank_songs(items, spec.term, titles, entities)
+                items = rank_songs(items, spec.term, titles, entities, core_ids)
             result[group] = items[:limit][start:start + count]
             if spec.kind == "legacy":
                 result.update(offset=start, totalHits=min(len(unique), limit))
@@ -370,7 +381,7 @@ def merge_payloads(payloads, spec, limit, *, titles=(), entities=(), work_first_
             result.set("totalHits", str(min(len(unique), limit)))
         items = list(unique.values())
         if group in ("song", "match"):
-            items = rank_songs(items, spec.term, titles, entities)
+            items = rank_songs(items, spec.term, titles, entities, core_ids)
         for item in items[:limit][start:start + count]:
             result.append(copy.deepcopy(item))
     return ET.tostring(output, encoding="utf-8", xml_declaration=True), None
@@ -618,40 +629,82 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                     elif ai is not None:
                         suggestions = await ai.expand(spec.term)
                     details = []
+                    core_ids = []
                     if work is not None and work.song_ids:
-                        async def hydrate(song_id, target):
+                        async def hydrate(resource_id, targets, *, album=False):
                             # Preserve caller authentication and format in both parameter locations.
                             excluded = {"id", spec.key, "songCount", "songOffset", "artistCount",
                                         "artistOffset", "albumCount", "albumOffset", "count", "offset"}
                             query = [(k, v) for k, v in spec.query if k not in excluded]
                             form = ([(k, v) for k, v in spec.form if k not in excluded]
                                     if spec.form is not None else None)
-                            path = "/rest/getSong.view"
+                            path = "/rest/getAlbum.view" if album else "/rest/getSong.view"
                             if spec.kind == "native":
-                                path = "/api/song/" + quote(song_id, safe="")
+                                path = "/api/song/" + quote(resource_id, safe="")
                             else:
-                                (form if form is not None else query).append(("id", song_id))
+                                (form if form is not None else query).append(("id", resource_id))
                             try:
                                 async with search_slots:
-                                    response = await send(request, query, form, body,
-                                                          search=True, path=path)
+                                    response = await send(request, query, form, body, search=True, path=path)
                                     if response.status_code != 200:
                                         await response.aclose()
-                                        return None
-                                    return song_payload(await buffered(response), parsed,
-                                                        spec, song_id, target)
+                                        return None, {}
+                                    return detail_payload(await buffered(response), parsed, spec,
+                                                          resource_id, targets, album=album)
                             except Exception:  # noqa: BLE001 -- optional authenticated detail
-                                return None
+                                return None, {}
 
-                        fetches = [asyncio.create_task(hydrate(id_, target))
-                                   for id_, target in work.song_ids]
-                        # Retain authorized details that arrived inside the total budget.
-                        _, pending = await asyncio.wait(
-                            fetches, timeout=max(0, deadline - time.monotonic() - 0.12))
-                        for task in pending:
-                            task.cancel()
-                        details = [task.result() for task in fetches
-                                   if task not in pending and task.result() is not None]
+                        def schedule(resource_id, targets, *, album=False):
+                            task = asyncio.create_task(hydrate(resource_id, targets, album=album))
+                            fetches.append(task)
+                            return task
+
+                        album_groups = defaultdict(dict)
+                        song_tasks = {}
+                        album_tasks = {}
+                        for id_, target in work.song_ids:
+                            if (spec.kind != "native" and isinstance(target, WorkEntity)
+                                    and target.album_id is not None):
+                                album_groups[target.album_id][id_] = target
+                            else:
+                                song_tasks[id_] = schedule(id_, {id_: target})
+                        for id_, group in album_groups.items():
+                            if len(group) >= 3:
+                                album_tasks[schedule(id_, group, album=True)] = group
+                            else:
+                                for song_id, target in group.items():
+                                    song_tasks[song_id] = schedule(song_id, {song_id: target})
+
+                        # Leave room for the merge, retaining details validated before the deadline.
+                        async def collect(tasks):
+                            if tasks:
+                                done, pending = await asyncio.wait(
+                                    tasks, timeout=max(0, deadline - time.monotonic() - 0.15))
+                                for task in pending:
+                                    task.cancel()
+                                return done
+                            return set()
+
+                        completed_albums = await collect(album_tasks)
+                        for task, targets in album_tasks.items():
+                            if task not in completed_albums:
+                                continue
+                            payload, found = task.result()
+                            if payload is not None:
+                                details.append(payload)
+                            for id_, target in targets.items():
+                                if id_ not in found:
+                                    song_tasks[id_] = schedule(id_, {id_: target})
+
+                        done = await collect(song_tasks.values())
+                        for id_, target in work.song_ids:
+                            task = song_tasks.get(id_)
+                            if task in done:
+                                payload, _ = task.result()
+                                if payload is not None:
+                                    details.append(payload)
+                                    if not isinstance(target, WorkEntity):
+                                        core_ids.append(id_)
                     if details and (isinstance(suggestions, dict)
                                     or all(target.artist for target in work.targets)):
                         resolved = work
@@ -715,6 +768,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                                    (getattr(resolved, "titles", ()) or terms[1:]),
                                                    entities=work.entities if details else
                                                    getattr(resolved, "entities", ()),
+                                                   core_ids=core_ids,
                                                    work_first_page=settings.work_first_page_songs
                                                    if details else 0)
                     response = Response(merged, status_code=200)

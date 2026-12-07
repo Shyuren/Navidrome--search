@@ -22,6 +22,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.query_work import query_deadline, remaining_seconds
+from app.search_ranking import WorkEntity
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 3
@@ -449,61 +450,85 @@ class IndexDatabase:
                 for kind in ("artists", "songs")
             )
 
-    def work_entity_songs(self, entity, forms, *, limit):
-        """Find work-tagged tracks through existing title and album references."""
-        candidates = {}
-        for kind, column in (("albums", "album_id"), ("songs", "title_id")):
-            ids = self.match_ids(forms, limit=64, kinds=(kind,))
-            if not ids:
-                continue
-            placeholders = ",".join("?" for _ in ids)
-            with self._reader() as connection:
-                # Read each matched metadata name once, and verify the literal
-                # spelling before expanding album references to song IDs.
-                names = connection.execute(
-                    f"SELECT id, name FROM entities WHERE id IN ({placeholders}) ORDER BY name, id",
-                    tuple(sorted(ids)),
-                ).fetchall()
-                for id_, name in names:
-                    if not entity.matches({"title": name}):
-                        continue
-                    rows = connection.execute(
-                        f"SELECT s.id FROM songs s JOIN entities t ON t.id=s.title_id "
-                        f"WHERE s.{column}=? ORDER BY t.name, s.id LIMIT ?",
-                        (id_, limit),
-                    )
-                    for (song_id,) in rows:
-                        candidates.setdefault(song_id, None)
-                        if len(candidates) >= limit:
-                            return list(candidates)
-        return list(candidates)
+    def work_entity_songs(self, aliases, *, limit):
+        """Expand verified title and album references, sharing slots across albums."""
+        groups = {"albums": {}, "songs": {}}
+        for entity, (literal, anchors) in aliases:
+            for kind, matches in groups.items():
+                ids = self.match_ids(literal, limit=96, kinds=(kind,))
+                if anchors:
+                    ids.update(self.match_ids(anchors, limit=64, kinds=(kind,)))
+                if not ids:
+                    continue
+                placeholders = ",".join("?" for _ in ids)
+                with self._reader() as connection:
+                    for id_, name in connection.execute(
+                        f"SELECT id, name FROM entities WHERE id IN ({placeholders}) ORDER BY name, id",
+                        tuple(sorted(ids)),
+                    ):
+                        if id_ not in matches and entity.matches({"title": name}):
+                            matches[id_] = entity
 
-    def work_songs(self, target, forms, title_forms):
-        """Read bounded ID candidates through existing artist/title indexes."""
-        kind = "artists" if target.artist else "songs"
-        ids = self.match_ids(forms, limit=64 if target.artist else 256, kinds=(kind,))
+        albums, titles = [], {}
+        with self._reader() as connection:
+            for id_, entity in groups["albums"].items():
+                album_ids = connection.execute(
+                    "SELECT id FROM albums WHERE entity_id=? LIMIT 2", (id_,),
+                ).fetchall()
+                if len(album_ids) == 1:
+                    entity = WorkEntity(entity.name, album_id=album_ids[0][0])
+                rows = connection.execute(
+                    "SELECT s.id FROM songs s JOIN entities t ON t.id=s.title_id "
+                    "WHERE s.album_id=? ORDER BY t.name, s.id LIMIT ?", (id_, limit),
+                ).fetchall()
+                albums.append([(song_id, entity) for (song_id,) in rows])
+            for id_, entity in groups["songs"].items():
+                rows = connection.execute(
+                    "SELECT id FROM songs WHERE title_id=? ORDER BY id LIMIT ?", (id_, limit),
+                )
+                for (song_id,) in rows:
+                    titles.setdefault(song_id, entity)
+                    if len(titles) >= limit:
+                        break
+                if len(titles) >= limit:
+                    break
+
+        # A few title-tagged tracks can share the pool with strongly tagged OSTs.
+        # One album or a redundant alias cannot consume the other discs' slots.
+        pool = {}
+        for batch in zip_longest(*albums, list(titles.items())):
+            for match in batch:
+                if match is not None:
+                    pool.setdefault(*match)
+                    if len(pool) >= limit:
+                        return pool
+        return pool
+
+    def work_songs(self, target, forms):
+        """Read title candidates first so artist spellings can't hide a title."""
+        literal, anchors = forms
+        ids = self.match_ids(literal, limit=256, kinds=("songs",))
+        if anchors:
+            ids.update(self.match_ids(anchors, limit=96, kinds=("songs",)))
         if not ids:
             return []
-        column = "artist_id" if target.artist else "title_id"
         placeholders = ",".join("?" for _ in ids)
-        title_ids = (self.match_ids(title_forms, limit=256, kinds=("songs",))
-                     if target.artist else set())
-        if title_ids:
-            title_clause = " AND s.title_id IN (" + ",".join("?" for _ in title_ids) + ")"
-        else:
-            title_clause = ""
         with self._reader() as connection:
-            if not self._state(connection)["ready"]:
+            titles = connection.execute(
+                f"SELECT id,name FROM entities WHERE id IN ({placeholders})", tuple(sorted(ids)),
+            )
+            title_ids = [id_ for id_, name in titles if target.title_matches(name)]
+            if not title_ids:
                 return []
+            placeholders = ",".join("?" for _ in title_ids)
             rows = connection.execute(
-                f"SELECT s.id,t.name,a.name FROM songs s "
+                "SELECT s.id,t.name,a.name FROM songs s "
                 "JOIN entities t ON t.id=s.title_id "
                 "LEFT JOIN entities a ON a.id=s.artist_id "
-                f"WHERE s.{column} IN ({placeholders}){title_clause} ORDER BY s.id LIMIT 4096",
-                (*sorted(ids), *sorted(title_ids)),
+                f"WHERE s.title_id IN ({placeholders}) ORDER BY s.id LIMIT 4096",
+                title_ids,
             ).fetchall()
-        return [{"id": id_, "title": title, "artist": artist} for id_, title, artist in rows
-                if target.matches({"title": title, "artist": artist})]
+        return [{"id": id_, "title": title, "artist": artist} for id_, title, artist in rows]
 
     def work_titles(self, target, forms, *, limit, cache_token=None):
         """Validate bounded directed candidates against existing song/artist joins."""

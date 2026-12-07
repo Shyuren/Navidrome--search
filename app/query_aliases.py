@@ -86,6 +86,9 @@ def _lookup(groups):
             names = tuple(dict.fromkeys((canonical, *alternatives)))
             for name in names:
                 add(group, name, names)
+                if (group == "albums" and canonical in groups["song_queries"]
+                        and name not in groups["song_queries"]):
+                    add("songs", name, groups["song_queries"][canonical])
     for trigger, targets in groups["song_queries"].items():
         # Register only the work/meme spelling. Targets never point back to a
         # work, and are not recursively expanded into unrelated rules.

@@ -18,7 +18,6 @@ from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
-from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
@@ -27,7 +26,15 @@ import httpx
 
 from app.index_db import IndexDatabase, IndexWriter
 from app.query_aliases import QueryAliases, parse_targets
-from app.search_ranking import SearchTerms, WorkEntity, WorkTarget, normalized_text, rank_songs
+from app.search_ranking import (
+    SearchTerms,
+    WorkEntity,
+    WorkTarget,
+    distinctive_title,
+    normalized_text,
+    rank_songs,
+    work_lookup_anchors,
+)
 from app.search_text import (
     _JAPANESE_KANJI,  # noqa: F401 -- preserve existing module export
     _normalize,
@@ -727,38 +734,35 @@ class SearchIndexer:
         targets = tuple(unique.values())
         entities = tuple(dict.fromkeys(entities))
         result = SearchTerms([raw_query], targets=targets, titles=targets, entities=entities)
-        songs = {}
+        core = {}
         for target in targets:
-            name = target.artist or str(target)
-            spellings = (name, name.replace("～", "〜"), name.replace("〜", "～"))
-            candidates = self._database.work_songs(
-                target, self._query_forms(spellings), self._query_forms([target]))
-            ranked = rank_songs(candidates, str(target), [target])
+            candidates = self._database.work_songs(target, self._work_forms(target))
+            matched = [song for song in candidates if target.matches(song)]
+            if not matched and target.artist and candidates and distinctive_title(target):
+                target = WorkTarget(str(target))
+                matched = candidates
+            ranked = rank_songs(matched, str(target))
             if ranked:
-                songs.setdefault(ranked[0]["id"], target)
-                if len(songs) >= limit:
+                core.setdefault(ranked[0]["id"], target)
+                if len(core) == limit:
                     break
-        if len(songs) < limit:
-            album_matches = []
-            for name in {normalized_text(value): value for value in entities}.values():
-                if len(normalized_text(name)) < 3:
-                    continue
-                entity = WorkEntity(name)
-                ids = self._database.work_entity_songs(entity, self._query_forms([name]),
-                                                       limit=limit)
-                if ids:
-                    album_matches.append([(id_, entity) for id_ in ids])
-            for batch in zip_longest(*album_matches):
-                for match in batch:
-                    if match is not None:
-                        id_, entity = match
-                        songs.setdefault(id_, entity)
-                        if len(songs) >= limit:
-                            break
-                if len(songs) >= limit:
-                    break
-        result.song_ids = list(songs.items())
+
+        aliases = [
+            (WorkEntity(name), self._work_forms(name))
+            for phrase, name in {normalized_text(value): value for value in entities}.items()
+            if len(phrase) >= 3
+        ]
+        # Allow enough candidates to offset overlap with the core tracks.
+        tagged = self._database.work_entity_songs(aliases, limit=limit)
+        tagged = [(id_, entity) for id_, entity in tagged.items() if id_ not in core]
+        core_count = min(len(core), max((limit * 2 + 2) // 3, limit - len(tagged)))
+        result.song_ids = list(core.items())[:core_count] + tagged[:limit - core_count]
         return result
+
+    def _work_forms(self, value):
+        literal = self._query_forms((value, str(value).replace("～", "〜"),
+                                     str(value).replace("〜", "～")))
+        return literal, self._query_forms(work_lookup_anchors(value))
 
     def has_exact_music_name(self, query):
         return self._database.has_exact_music_name(self._query_forms([query]))
