@@ -412,8 +412,10 @@ class IndexWriter:
             (self.database.source_key,),
         ).fetchone()
         previous = json.loads(saved[0]) if saved else None
-        identity = ("backend", "scan", "aliases_hash", "page_size", "full", "watermarks")
-        if (options.get("scan") is not None and previous
+        identity = ("backend", "aliases_hash", "page_size", "full", "watermarks")
+        # Empty scans advance lastScan without invalidating committed offsets.
+        if (options.get("scan") is not None and previous and previous.get("scan") is not None
+                and previous["scan"]["count"] == options["scan"]["count"]
                 and all(previous.get(key) == options.get(key) for key in identity)):
             self.progress = previous
         else:
@@ -590,7 +592,8 @@ class IndexWriter:
         if self.progress.get("cleanup_done"):
             return True
         cursor = self.progress.setdefault("cleanup", {})
-        if not self.progress.get("full", True):
+        if (not self.progress.get("full", True)
+                or self.progress.get("skip_generation_cleanup")):
             ids = self.connection.execute(
                 "SELECT entity_id FROM entity_gc ORDER BY entity_id LIMIT ?", (size,),
             ).fetchall()

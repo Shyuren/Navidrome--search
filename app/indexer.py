@@ -174,11 +174,37 @@ class _NativePaginationError(IndexerError):
 
 
 class _NativeSortError(IndexerError):
-    """This kind cannot safely use an updated_at cutoff."""
+    """This kind does not honor the requested timestamp ordering."""
 
 
 class NativeApiSource:
     name = "navidrome"
+
+    async def _request_page(self, kind: str, offset: int, sort: str) -> httpx.Response:
+        params = {"_start": offset, "_end": offset + self.indexer.page_size,
+                  "_order": "DESC" if sort == "updated_at" else "ASC"}
+        if sort != "default":
+            params["_sort"] = sort
+        for attempt in range(4):
+            try:
+                response = await self.client.get(
+                    f"{self.indexer.base_url}/api/{kind[:-1]}",
+                    headers={"X-ND-Authorization": f"Bearer {self.token}"},
+                    params=params,
+                )
+                refreshed = response.headers.get("x-nd-authorization", "")
+                if refreshed:
+                    self.token = refreshed.removeprefix("Bearer ")
+                response.raise_for_status()
+                return response
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in {429, 502, 503, 504} or attempt == 3:
+                    raise
+            except httpx.TransportError:
+                if attempt == 3:
+                    raise
+            await asyncio.sleep(2 ** attempt)
+        raise AssertionError("Native page retry loop exhausted")
 
     def __init__(self, indexer: SearchIndexer, client: httpx.AsyncClient, token: str):
         self.indexer = indexer
@@ -192,16 +218,7 @@ class NativeApiSource:
         if self._page_requested and self.indexer.page_delay_ms:
             await asyncio.sleep(self.indexer.page_delay_ms / 1000)
         self._page_requested = True
-        response = await self.client.get(
-            f"{self.indexer.base_url}/api/{kind[:-1]}",
-            headers={"X-ND-Authorization": f"Bearer {self.token}"},
-            params={"_start": offset, "_end": offset + self.indexer.page_size,
-                    "_sort": sort, "_order": "ASC" if sort == "id" else "DESC"},
-        )
-        refreshed = response.headers.get("x-nd-authorization", "")
-        if refreshed:
-            self.token = refreshed.removeprefix("Bearer ")
-        response.raise_for_status()
+        response = await self._request_page(kind, offset, sort)
         try:
             page = response.json()
         except ValueError as exc:
@@ -212,6 +229,8 @@ class NativeApiSource:
             raise _NativePaginationError("Native metadata endpoint ignored pagination")
         total = expected_total
         total_header = response.headers.get("x-total-count")
+        if sort == "default" and total_header is None:
+            raise _NativePaginationError("Native default ordering requires X-Total-Count")
         if total_header is not None:
             try:
                 total = int(total_header)
@@ -253,24 +272,40 @@ class NativeApiSource:
             if cursor.get(f"{kind}_done"):
                 continue
             sort = cursor.get(f"{kind}_sort")
-            if sort not in {"id", "updated_at"}:
-                sort = ("id" if progress["full"] or not progress["watermarks"].get(kind)
-                        else "updated_at")
-                # Also invalidates checkpoints written by the old sorting policy.
+            if sort not in {"id", "updated_at", "created_at", "default"}:
+                # Qualified primary keys in older checkpoints were ignored by
+                # the upstream whitelist. Discard only this kind's unsafe offset.
+                if isinstance(sort, str) and sort.endswith(".id"):
+                    sort = "created_at"
+                else:
+                    sort = ("id" if progress["full"] or not progress["watermarks"].get(kind)
+                            else "updated_at")
                 await self._reset_kind(writer, kind, sort)
-            try:
+            while True:
                 try:
+                    if sort == "default" and progress.get("scan") is None:
+                        raise IndexerError("Native default ordering requires an upstream scan marker")
                     await self._synchronize_kind(writer, kind, sort)
-                except (httpx.HTTPStatusError, _NativeSortError):
-                    if sort != "updated_at":
+                    break
+                except (httpx.HTTPStatusError, _NativeSortError) as exc:
+                    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                    if sort == "updated_at":
+                        next_sort = "id"
+                    elif sort == "id" and status in {400, 500}:
+                        next_sort = "created_at"
+                    elif sort == "created_at" and (
+                        isinstance(exc, _NativeSortError) or status in {400, 404, 405, 422, 500, 501}
+                    ):
+                        next_sort = "default"
+                    else:
                         raise
-                    _LOGGER.info("Native %s incremental sort unavailable; retrying by id ASC", kind)
-                    sort = "id"
+                    _LOGGER.info("Native %s %s sort unavailable; restarting with %s at offset 0",
+                                 kind, sort, next_sort)
+                    sort = next_sort
                     await self._reset_kind(writer, kind, sort)
-                    await self._synchronize_kind(writer, kind, sort)
-            except _NativePaginationError:
-                await self._reset_kind(writer, kind, sort)
-                raise
+                except _NativePaginationError:
+                    await self._reset_kind(writer, kind, sort)
+                    raise
 
     async def _synchronize_kind(self, writer: IndexWriter, kind: str, sort: str) -> None:
         progress = writer.progress
@@ -278,6 +313,7 @@ class NativeApiSource:
         offset = cursor.get(kind, 0)
         cutoff = progress["watermarks"].get(kind) if sort == "updated_at" else None
         previous = cursor.get(f"{kind}_timestamp")
+        previous_created = cursor.get(f"{kind}_created_at")
         previous_id = cursor.get(f"{kind}_id")
         while True:
             page, total = await self._page(kind, offset, sort, cursor.get(f"{kind}_total"))
@@ -292,7 +328,12 @@ class NativeApiSource:
                     if stamp is None or (previous is not None and stamp > previous):
                         raise _NativeSortError("Native metadata is not ordered by updated_at DESC")
                     previous = stamp
-                else:
+                elif sort == "created_at":
+                    created = _timestamp(record.get("createdAt", record.get("created_at")))
+                    if created is None or (previous_created is not None and created < previous_created):
+                        raise _NativeSortError("Native metadata is not ordered by created_at ASC")
+                    previous_created = created
+                elif sort == "id":
                     source_id = record.get("id")
                     if (isinstance(source_id, (str, int)) and not isinstance(source_id, bool)
                             and str(source_id).strip()):
@@ -321,6 +362,10 @@ class NativeApiSource:
                         high = progress["high_watermarks"].get(kind)
                         progress["high_watermarks"][kind] = max(high or stamp, stamp)
                         cursor[f"{kind}_timestamp"] = stamp
+                    if sort == "created_at":
+                        cursor[f"{kind}_created_at"] = _timestamp(
+                            record.get("createdAt", record.get("created_at")),
+                        )
                     source_id = record.get("id")
                     if (isinstance(source_id, (str, int)) and not isinstance(source_id, bool)
                             and str(source_id).strip()):
@@ -593,9 +638,22 @@ class SearchIndexer:
                         options.update(backend="subsonic", full=True)
                         await _worker(writer.begin, options)
                         await SubsonicApiSource(self, client).synchronize(writer)
-                    if scan is not None and await self._scan_status(client) != scan:
-                        raise IndexerError("Upstream scan changed during synchronization; retrying")
-                    # Enumeration completed: only now can stale generations go.
+                    if scan is not None:
+                        end_scan = await self._scan_status(client)
+                        if end_scan is None:
+                            raise IndexerError("Upstream scan unavailable after synchronization; retrying")
+                        if end_scan["count"] != scan["count"]:
+                            # Publish the traversal, but keep unseen rows until a
+                            # stable full reconciliation. No completed marker means
+                            # the next refresh must fetch changes using our watermarks.
+                            writer.progress["skip_generation_cleanup"] = True
+                            writer.progress["scan"] = None
+                            _LOGGER.warning("Upstream song count changed during synchronization; "
+                                            "publishing index without generation cleanup, "
+                                            "next refresh will synchronize changes")
+                        else:
+                            writer.progress["scan"] = end_scan
+                    # Enumeration completed: only now can safe cleanup begin.
                     writer.progress["enumerated"] = True
                     await _worker(writer.commit_batch)
                     while not await _worker(writer.cleanup_batch):

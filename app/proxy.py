@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 
+from app.access_log import install_access_log_redaction
 from app.config import Settings
 from app.indexer import SearchIndexer, set_default_indexer, strip_query_quotes
 
@@ -260,6 +261,7 @@ def merge_payloads(payloads, spec, limit):
 
 
 def create_app(settings=None, *, indexer=None, transport=None):
+    install_access_log_redaction()
     settings = settings or Settings.from_env()
     indexer = indexer or SearchIndexer(settings.navidrome_url, settings.navidrome_user,
                                        settings.navidrome_password,
