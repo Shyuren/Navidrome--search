@@ -7,5 +7,9 @@
   },
   "songs": {
     "晴天": ["Sunny Day"]
+  },
+  "song_queries": {
+    "未闻花名": ["secret base", "青い栞"],
+    "泰坦尼克号": ["My Heart Will Go On"]
   }
 }

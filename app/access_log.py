@@ -1,5 +1,6 @@
 """Remove URL query credentials before Uvicorn formats access records."""
 
+import json
 import logging
 import re
 from urllib.parse import quote, quote_plus, unquote_plus
@@ -80,7 +81,7 @@ def install_log_redaction(*secrets):
     for value in secrets:
         if value:
             _KNOWN_SECRETS.update((value, quote(value, safe=""), quote_plus(value),
-                                   repr(value)[1:-1]))
+                                   repr(value)[1:-1], json.dumps(value)[1:-1]))
     install_access_log_redaction()
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)

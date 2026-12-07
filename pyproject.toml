@@ -24,7 +24,7 @@ dev = ["pytest>=8,<10", "pytest-asyncio>=0.25,<2", "mutagen>=1.47,<2", "lameenc>
 include = ["app*"]
 
 [tool.setuptools.package-data]
-app = ["aliases.json"]
+app = ["aliases.json", "work_aliases.json"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -10,7 +10,7 @@ KINDS = ("artists", "albums", "songs")
 
 
 def load_groups(paths):
-    groups = {kind: {} for kind in KINDS}
+    groups = {kind: {} for kind in (*KINDS, "song_queries")}
     for path in paths:
         with path.open(encoding="utf-8") as source:
             data = json.load(source)
@@ -25,24 +25,58 @@ def load_groups(paths):
                         or any(not isinstance(name, str) or not name.strip()
                                for name in alternatives)):
                     raise ValueError("Invalid alias entry")
-                groups[kind].setdefault(canonical.strip(), []).extend(
-                    name.strip() for name in alternatives)
+                if kind == "song_queries":
+                    if (len(canonical) > 256 or not 1 <= len(alternatives) <= 3
+                            or any(len(name) > 256 for name in alternatives)):
+                        raise ValueError("Song queries require 1-3 bounded core titles")
+                    # A custom rule replaces the same trigger, keeping its fan-out
+                    # bounded. Existing bidirectional groups still append aliases.
+                    groups[kind][canonical.strip()] = list(dict.fromkeys(
+                        name.strip() for name in alternatives))
+                else:
+                    groups[kind].setdefault(canonical.strip(), []).extend(
+                        name.strip() for name in alternatives)
     return groups
 
 
+def _lookup(groups):
+    lookup = {group: {} for group in KINDS}
+
+    def add(group, trigger, candidates):
+        for form in _variants(trigger):
+            values = lookup[group].setdefault(form, [])
+            values.extend(candidate for candidate in candidates if candidate not in values)
+
+    for group in KINDS:
+        for canonical, alternatives in groups[group].items():
+            names = tuple(dict.fromkeys((canonical, *alternatives)))
+            for name in names:
+                add(group, name, names)
+    for trigger, targets in groups["song_queries"].items():
+        # Register only the work/meme spelling. Targets never point back to a
+        # work, and are not recursively expanded into unrelated rules.
+        add("songs", trigger, targets)
+    return lookup
+
+
 class QueryAliases:
-    def __init__(self, custom_path=None, *, builtin_path=None):
+    def __init__(self, custom_path=None, *, builtin_path=None, builtin_queries_path=None):
         self.builtin_path = builtin_path or Path(__file__).with_name("aliases.json")
+        self.builtin_queries_path = builtin_queries_path or (
+            Path(__file__).with_name("work_aliases.json") if builtin_path is None else None)
         self.custom_path = custom_path
         self._lock = threading.Lock()
         self._stamp = None
         self._lookup = {kind: {} for kind in KINDS}
 
     def expand_by_kind(self, query, *, kind=None, limit=8):
-        # Stat only the two small files per query. Include inode/size so atomic
+        # Stat only the small dictionaries per query. Include inode/size so atomic
         # replacements and coarse timestamp filesystems are handled as well.
         with self._lock:
-            paths = [self.builtin_path]
+            builtin_paths = [self.builtin_path]
+            if self.builtin_queries_path:
+                builtin_paths.append(Path(self.builtin_queries_path))
+            paths = list(builtin_paths)
             if self.custom_path:
                 paths.append(Path(self.custom_path))
             try:
@@ -52,29 +86,14 @@ class QueryAliases:
                 stamp = tuple(str(path) for path in paths)
             if stamp != self._stamp:
                 try:
-                    groups = load_groups(paths)
-                    lookup = {group: {} for group in KINDS}
-                    for group, entries in groups.items():
-                        for canonical, alternatives in entries.items():
-                            names = tuple(dict.fromkeys((canonical, *alternatives)))
-                            for name in names:
-                                for form in _variants(name):
-                                    values = lookup[group].setdefault(form, [])
-                                    for candidate in names:
-                                        if candidate not in values:
-                                            values.append(candidate)
+                    lookup = _lookup(load_groups(paths))
                 except (OSError, ValueError, UnicodeError):
                     # Keep the last complete snapshot, including on partial writes.
                     # Retry only when mtime changes; no user text or paths logged.
                     if self._stamp is None:
                         # A missing custom file must not disable built-in aliases.
                         try:
-                            groups = load_groups([self.builtin_path])
-                            for group, entries in groups.items():
-                                for canonical, alternatives in entries.items():
-                                    for name in (canonical, *alternatives):
-                                        for form in _variants(name):
-                                            self._lookup[group].setdefault(form, []).append(canonical)
+                            self._lookup = _lookup(load_groups(builtin_paths))
                         except (OSError, ValueError, UnicodeError):
                             pass
                 else:

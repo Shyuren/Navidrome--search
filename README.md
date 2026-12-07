@@ -106,6 +106,8 @@ services:
       AI_ALIAS_BASE_URL: ${AI_ALIAS_BASE_URL:-https://api.deepseek.com/v1}
       AI_ALIAS_API_KEY: ${AI_ALIAS_API_KEY:-}
       AI_ALIAS_MODEL: ${AI_ALIAS_MODEL:-deepseek-chat}
+      AI_ALIAS_WIRE_API: ${AI_ALIAS_WIRE_API:-chat_completions}
+      AI_ALIAS_EXTRA_HEADERS_JSON: ${AI_ALIAS_EXTRA_HEADERS_JSON:-}
       AI_ALIAS_TIMEOUT_SECONDS: ${AI_ALIAS_TIMEOUT_SECONDS:-2.5}
       AI_ALIAS_MIN_LOCAL_HITS: ${AI_ALIAS_MIN_LOCAL_HITS:-3}
       AI_ALIAS_CACHE_PATH: ${AI_ALIAS_CACHE_PATH:-/data/ai_alias_cache.db}
@@ -176,13 +178,18 @@ Uvicorn 访问日志会在格式化前将查询串中的 `t`、`s`、`p`、`pass
 {
   "artists": {"周杰伦": ["周董"]},
   "albums": {"葉惠美": ["叶专"]},
-  "songs": {"晴天": ["Sunny Day"]}
+  "songs": {"晴天": ["Sunny Day"]},
+  "song_queries": {"未闻花名": ["secret base", "青い栞"]}
 }
 ```
 
-三个分组均可省略；键为曲库名称，值为非空字符串组成的数组。自定义条目与内置别名合并，同名条目追加，不覆盖内置别名。映射双向生效，并按歌曲、歌手、专辑分类；只有曲库实际存在的元数据才会成为搜索候选。
+所有分组均可省略。`artists`、`albums`、`songs` 保持原有格式：键为曲库名称，值为非空字符串组成的数组；自定义条目追加到同名内置别名，双向生效，并保持实体类型隔离。
 
-每次增强查询以 mtime（同时校验 inode、文件大小）检查内置 `app/aliases.json` 和可选的自定义文件；变化时在轻量锁内构建并整体替换内存反向表，下一次查询即可生效，无需等待后台刷新或重启。别名自动生成归一化文本、简繁、全拼与首字母；例如 `四海一家`、`shyj`、`sihaiyijia` 都可查询到真实元数据 `We Are the World` 及包含同名的 `(Live)` / `(Remastered)` 版本。歌曲、歌手、专辑的别名保持类型隔离，网页歌曲接口按需展开歌手或专辑为歌曲。
+`song_queries` 是**单向、一对多**规则：键为作品名、俗称或热梗，值为 1–3 个代表曲核心标题，每个字符串最多 256 字符。例如 `未闻花名`、`未聞花名`、`weiwenhuaming`、`wwhm` 都扩到 `secret base` 和 `青い栞`；搜原歌名不会反向引入作品名。规则不递归扩展，也不改变歌手、专辑接口的含义。自定义文件中完全相同的触发词覆盖内置单向规则，双向词表仍采用追加语义。优先选不依赖全半角标点或版本后缀的核心标题；只有曲库实际存在的元数据才会成为回源候选，最终曲目仍由调用者权限决定。
+
+内置作品规则位于 [app/work_aliases.json](app/work_aliases.json)，覆盖经典动漫、影视、游戏及常见热梗；分类清单与选择依据见 [docs/work-aliases.md](docs/work-aliases.md)。每个规则最多三首；系列可按续作或衍生作品拆分。它不承诺曲库中一定存在所有目标，也不改变原版、翻唱、Live 版本的既有排序逻辑。
+
+每次增强查询以 mtime（同时校验 inode、文件大小）检查内置 `app/aliases.json`、`app/work_aliases.json` 和可选的自定义文件；变化时在轻量锁内构建并整体替换内存查找表，下一次查询即可生效，无需等待后台刷新或重启。别名自动生成归一化文本、简繁、全拼与首字母；例如 `四海一家`、`shyj`、`sihaiyijia` 都可查询到真实元数据 `We Are the World` 及包含同名的 `(Live)` / `(Remastered)` 版本。歌曲、歌手、专辑的别名保持类型隔离，网页歌曲接口按需展开歌手或专辑为歌曲。
 
 **修改别名不再触发全库重扫，不清空已有索引，不修改版本 3 数据库的表结构，也不使同步检查点失效。** 别名与元数据同步完全独立，元数据刷新失败也不影响词表热重载。JSON 错误或文件不可读时静默保留上一份完整内存快照；初次加载自定义文件失败仍可使用内置词表。将文件改为 `{}` 可在下一次查询移除自定义映射。升级前已写入 SQLite 的历史别名词保留，移除映射不会立即回收这些旧词；它们随正常元数据更新或周期全量对账更新，不为此额外重扫。首次索引未完整建立时仍透传原始搜索。
 
@@ -197,14 +204,20 @@ Compose 使用步骤：创建 `custom-aliases` 目录，将示例复制为 `cust
 ```dotenv
 AI_ALIAS_BASE_URL=https://api.deepseek.com/v1
 AI_ALIAS_MODEL=deepseek-chat
+AI_ALIAS_WIRE_API=chat_completions
+AI_ALIAS_EXTRA_HEADERS_JSON=
 AI_ALIAS_TIMEOUT_SECONDS=2.5
 AI_ALIAS_MIN_LOCAL_HITS=3
 AI_ALIAS_CACHE_PATH=/data/ai_alias_cache.db
 ```
 
-另行配置 `AI_ALIAS_API_KEY` 后重建代理容器。其他 OpenAI 兼容服务只需替换 `AI_ALIAS_BASE_URL` 和 `AI_ALIAS_MODEL`；基础地址须包含服务要求的版本前缀，程序在其后追加 `/chat/completions`。HTTP 客户端忽略代理环境变量，不跟随重定向。启用后，**仅包含中文字符、且首轮本地命中的歌曲与歌手实体合计少于阈值**的查询才可能发送给模型；因此查询文本会发送到所配置的模型服务。相同标题的多个曲目版本按唯一元数据名称计数，不计专辑。单次搜索仍受 `MAX_QUERY_VARIANTS` 与增强并发上限约束。
+另行配置 `AI_ALIAS_API_KEY` 后，部署配置需在下次重新创建代理容器时生效。其他服务通过 `AI_ALIAS_BASE_URL` 和 `AI_ALIAS_MODEL` 配置，基础地址须包含所需版本前缀。默认 `AI_ALIAS_WIRE_API=chat_completions`，追加 `/chat/completions` 并发送 `messages`；设为 `responses` 时追加 `/responses`，发送 `input`、`store=false`，仅接收 `status=completed` 的 assistant 文本输出。拒答、不完整响应、工具调用及格式异常都视作失败，不写入七天负缓存。不自动切换协议或模型，避免额外付费调用。
 
-模型只允许返回 `{"candidates":["原版名称"]}`，最多 5 项。所有候选先以原文及简繁归一化形式查询真实 SQLite 索引，确实命中曲库的候选才能用于上游搜索；歌曲、歌手及影视原声专辑名均可验证。返回的曲目仍必须由调用者自身凭据从 Navidrome 获取，不直接返回本地索引记录。相同归一化查询采用 single-flight 合并并发请求。超时（包含整个 HTTP 响应读取）、网络错误、非 200 状态或格式异常均静默降级，保留原有搜索结果，不记录 Key、异常原文或模型响应。
+`AI_ALIAS_EXTRA_HEADERS_JSON` 可配置提供商要求的私有请求头，空值等同 `{}`。在 Compose 的 `.env` 中用单引号包住 JSON 对象，以免引号、美元符号被插值；名称和值必须符合 HTTP 头格式。最多 16 个头，不允许覆盖 Authorization、Host、Content-Type、传输分帧或 Cookie 等保留头；所有值均视为敏感信息，Settings repr 与日志隐藏。头仅发往 AI 提供商，不附加到 Navidrome 回源请求。不要把真实端点、私有头或密钥写入受 Git 跟踪的文件。
+
+HTTP 客户端忽略代理环境变量，不跟随重定向。启用后，**仅包含中文字符、且首轮本地命中的歌曲与歌手实体合计少于阈值**的查询才可能发送给模型；因此查询文本会发送到所配置的模型服务。相同标题的多个曲目版本按唯一元数据名称计数，不计专辑。单次搜索仍受 `MAX_QUERY_VARIANTS` 与增强并发上限约束。少量翻唱若已达到阈值，会跳过 AI；高频作品优先补 `song_queries`，它在 AI 判断前生效，无需提高普通中文查询的付费触发率。
+
+提示词要求模型只返回 `{"candidates":["原版名称"]}`，优先提供 1–3 个原版核心歌名：动漫、电影、电视剧、游戏、综艺、俗称、热梗及空耳可联想到最知名的主题曲或代表曲，普通歌名与歌手译名仍保留原名联想。解析器继续兼容旧缓存最多 5 项。所有候选先以原文及简繁归一化形式查询真实 SQLite 索引，确实命中曲库的候选才能用于上游搜索；歌曲、歌手及影视原声专辑名均可验证。返回的曲目仍必须由调用者自身凭据从 Navidrome 获取，不直接返回本地索引记录。相同归一化查询采用 single-flight 合并并发请求。超时（包含整个 HTTP 响应读取）、网络错误、非 200 状态或格式异常均静默降级，保留原有搜索结果，不记录 Key、异常原文或模型响应。曲库验证能过滤不存在的名称，但不能证明作品与歌曲的语义关系；高频映射优先使用人工维护词表。
 
 映射存入独立的 `AI_ALIAS_CACHE_PATH`，与元数据索引按上游及索引账号指纹隔离：有真实命中的候选永久保存，无命中则负缓存 7 天；网络和格式错误不写负缓存。命中永久缓存后仍重新校验当前曲库，已删除的内容不会因缓存而被返回。缓存文件可单独删除以重新联想，目录须可由 UID 10001 写入；默认与索引一起挂载在 `/data`。缓存路径必须不同于 `INDEX_DB_PATH`，不向现有元数据数据库添加任何表。缓存写入失败不影响已验证候选的搜索。
 
@@ -289,9 +302,11 @@ docker compose config --quiet
 | `MAX_SEARCH_RESULTS` | `5000` | 各类合并结果上限 |
 | `MAX_CONCURRENT_SEARCHES` | `4` | 活跃增强搜索数及全局候选请求并发上限；满载时仅透传原始搜索 |
 | `CUSTOM_ALIASES_PATH` | 空 | 外部别名 JSON 路径，查询时按 mtime 热重载，不触发重扫；容器内须挂载可读文件 |
-| `AI_ALIAS_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容服务基础地址，自动追加 `/chat/completions` |
+| `AI_ALIAS_BASE_URL` | `https://api.deepseek.com/v1` | AI 服务基础地址，按协议追加路径 |
 | `AI_ALIAS_API_KEY` | 空 | 私有 API Key；未配置时完全关闭 AI，不写入日志或缓存 |
 | `AI_ALIAS_MODEL` | `deepseek-chat` | 模型名称，可替换为端点支持的模型 |
+| `AI_ALIAS_WIRE_API` | `chat_completions` | `chat_completions` 或 `responses`；空白回退默认值 |
+| `AI_ALIAS_EXTRA_HEADERS_JSON` | 空 | 可选私有头 JSON 对象，空白等同 `{}`；凭据不出现在 repr 或日志 |
 | `AI_ALIAS_TIMEOUT_SECONDS` | `2.5` | AI HTTP 请求总时限，须为正有限数 |
 | `AI_ALIAS_MIN_LOCAL_HITS` | `3` | 歌曲与歌手实体命中数低于此值才触发；非负整数，0 表示不触发 |
 | `AI_ALIAS_CACHE_PATH` | `/data/ai_alias_cache.db` | 独立持久化缓存，不能与元数据索引路径相同 |
@@ -310,7 +325,8 @@ app/proxy.py              流式反代、搜索识别与结果合并
 app/indexer.py            扫描检测、原生分页增量 / Subsonic 回退与检索词生成
 app/index_db.py           SQLite FTS5 持久化、分批续传、generation 清理与候选检索
 app/aliases.json          常见外文歌手 / 歌曲中文别名
-app/query_aliases.py      查询期双向别名表与 mtime 热重载
+app/work_aliases.json     作品名 / 热梗到代表曲的单向规则
+app/query_aliases.py      双向别名与单向作品规则的查询期热重载
 app/search_text.py        共享简繁 / 拼音 / 首字母归一化
 app/ai_aliases.py         OpenAI 兼容长尾联想与独立 SQLite 缓存
 deploy/                   Nginx / Caddy 按路径分流模板
@@ -344,6 +360,12 @@ docker-compose.dev.yml    本机 14533 端口的测试 Navidrome
 增强超时或失败时返回已取得的原始响应；若原始回源在总期限内尚未完整返回，
 则返回 502。客户端取消或已收到回退响应时，正在运行的线程仍占用对应并发额度，
 直至实际退出。音频与普通透传请求不使用增强期限。
+
+慢模型的 AI 总期限可以高于搜索总期限：当前请求到达搜索预算后返回原响应，
+已有 AI single-flight 任务仍可在自身预算内完成真实曲库验证并写入独立缓存，
+供后续查询使用；该任务始终占用 AI 并发名额，服务退出时取消。
+这不意味着首次搜索会等到 AI 返回。若提供商常需数十秒，优先选更快的模型或补充静态规则；
+仅提高 `AI_ALIAS_TIMEOUT_SECONDS` 不会扩大搜索总预算，也无法保证首次命中。
 
 AI 缓存只在首次实际访问时初始化一次表结构并开启 WAL，保持独立文件。
 未就绪或验证故障不会写负缓存；确定无命中仍缓存七天；永久正缓存逐次重新校验，

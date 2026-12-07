@@ -295,7 +295,8 @@ def merge_payloads(payloads, spec, limit):
 def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None):
     settings = settings or Settings.from_env()
     install_log_redaction(settings.navidrome_user, settings.navidrome_password,
-                          settings.ai_alias_api_key)
+                          settings.ai_alias_api_key, settings.ai_alias_extra_headers_json,
+                          *settings.ai_alias_extra_headers.values())
     indexer = indexer or SearchIndexer(settings.navidrome_url, settings.navidrome_user,
                                        settings.navidrome_password,
                                        refresh_interval=settings.index_refresh_seconds,
@@ -310,7 +311,8 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
     @asynccontextmanager
     async def lifespan(app):
         install_log_redaction(settings.navidrome_user, settings.navidrome_password,
-                              settings.ai_alias_api_key)
+                              settings.ai_alias_api_key, settings.ai_alias_extra_headers_json,
+                              *settings.ai_alias_extra_headers.values())
         set_default_indexer(indexer)
         if isinstance(indexer, SearchIndexer):
             try:

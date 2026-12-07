@@ -1,9 +1,40 @@
 """Configuration shared by the command line and container entry point."""
 
+import json
 import math
 import os
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from urllib.parse import urlsplit
+
+
+def _extra_headers(raw):
+    """Validate private provider headers without echoing values in failures."""
+    error = "AI_ALIAS_EXTRA_HEADERS_JSON must contain safe HTTP header strings"
+    try:
+        if not isinstance(raw, str) or len(raw) > 8192:
+            raise ValueError(error)
+        headers = json.loads(raw) if raw.strip() else {}
+        if not isinstance(headers, dict) or len(headers) > 16:
+            raise ValueError(error)
+        result = {}
+        reserved = {"authorization", "proxy-authorization", "host", "content-length",
+                    "content-type", "transfer-encoding", "connection", "te", "trailer",
+                    "upgrade", "accept-encoding", "cookie", "set-cookie"}
+        for name, value in headers.items():
+            if (not isinstance(name, str) or len(name) > 128
+                    or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                    or name.lower() in reserved or name.lower() in result
+                    or not isinstance(value, str) or len(value) > 2048
+                    or value != value.strip()
+                    or any(ord(char) < 32 or ord(char) > 126 for char in value)):
+                raise ValueError(error)
+            result[name.lower()] = value
+        return MappingProxyType(result)
+    except (ValueError, TypeError):
+        raise ValueError(error) from None
 
 
 @dataclass(frozen=True)
@@ -27,6 +58,9 @@ class Settings:
     ai_alias_base_url: str = "https://api.deepseek.com/v1"
     ai_alias_api_key: str = field(default="", repr=False)
     ai_alias_model: str = "deepseek-chat"
+    ai_alias_wire_api: str = "chat_completions"
+    ai_alias_extra_headers_json: str = field(default="", repr=False)
+    ai_alias_extra_headers: Mapping[str, str] = field(init=False, repr=False, compare=False)
     ai_alias_timeout_seconds: float = 2.5
     ai_alias_max_concurrent: int = 2
     ai_alias_request_budget: int = 30
@@ -36,6 +70,10 @@ class Settings:
     ai_alias_cache_path: str = "/data/ai_alias_cache.db"
 
     def __post_init__(self):
+        if self.ai_alias_wire_api not in {"chat_completions", "responses"}:
+            raise ValueError("AI_ALIAS_WIRE_API must be chat_completions or responses")
+        object.__setattr__(self, "ai_alias_extra_headers",
+                           _extra_headers(self.ai_alias_extra_headers_json))
         for name in ("search_enhancement_timeout_seconds", "local_query_timeout_seconds",
                      "ai_alias_budget_window_seconds", "ai_alias_failure_backoff_seconds"):
             value = getattr(self, name)
@@ -117,6 +155,8 @@ class Settings:
             ai_alias_base_url=value("AI_ALIAS_BASE_URL", cls.ai_alias_base_url),
             ai_alias_api_key=value("AI_ALIAS_API_KEY", ""),
             ai_alias_model=value("AI_ALIAS_MODEL", cls.ai_alias_model),
+            ai_alias_wire_api=value("AI_ALIAS_WIRE_API", cls.ai_alias_wire_api),
+            ai_alias_extra_headers_json=value("AI_ALIAS_EXTRA_HEADERS_JSON", ""),
             ai_alias_timeout_seconds=float(value(
                 "AI_ALIAS_TIMEOUT_SECONDS", cls.ai_alias_timeout_seconds)),
             ai_alias_min_local_hits=int(value("AI_ALIAS_MIN_LOCAL_HITS", cls.ai_alias_min_local_hits)),
