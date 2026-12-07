@@ -22,12 +22,8 @@ mock_music
 music
 data
 navidrome-data
-*.db
-*.db-*
-*.sqlite
-*.sqlite-*
-*.sqlite3
-*.sqlite3-*
+*.db*
+*.sqlite*
 custom-aliases
 .claude
 .idea
