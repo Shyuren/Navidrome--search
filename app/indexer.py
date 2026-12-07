@@ -562,8 +562,12 @@ class SearchIndexer:
                     last_full = state["last_full_sync"]
                     due = (not last_full or datetime.now(UTC) - datetime.fromisoformat(last_full)
                            >= timedelta(hours=self.full_reconcile_hours))
+                    progress = state["progress"]
+                    # A checkpoint without a scan marker cannot resume. Keep
+                    # it for the next reconciliation if the complete index is current.
+                    marked_progress = progress and progress.get("scan") is not None
                     if (scan is not None and scan == state["scan"] and state["ready"]
-                            and not due and not state["progress"]):
+                            and not due and not marked_progress):
                         self._sync_status = "idle"
                         _LOGGER.info("Search index unchanged; skipping synchronization")
                         return

@@ -520,6 +520,33 @@ async def test_unchanged_scan_skips_login_and_pages(native_library):
     ]
 
 
+async def test_unchanged_scan_preserves_unmarked_checkpoint_without_resuming(native_library):
+    state = native_library
+    index = state["index"]
+    await index.refresh()
+    state.update(scan_available=False, fail=("songs", 2))
+    with pytest.raises(httpx.HTTPStatusError):
+        await index.refresh()
+    before = index._database.sync_state()
+    assert before["progress"]["cursor"]["songs"] == 2
+    assert before["progress"]["scan"] is None
+
+    state.update(scan_available=True, fail=None)
+    state["requests"].clear()
+    await index.refresh()
+    assert index.status()["sync_status"] == "idle"
+    assert index._database.sync_state() == before
+    assert [request.url.path for request in state["requests"]] == [
+        "/music/rest/getScanStatus.view",
+    ]
+
+    force_reconcile(index)
+    state["requests"].clear()
+    await index.refresh()
+    assert offsets(state, "songs") == [0, 2, 4, 6]
+    assert index._database.sync_state()["progress"] is None
+
+
 @pytest.mark.parametrize("field", ["lastScan", "count"])
 async def test_either_scan_marker_change_triggers_incremental(native_library, field):
     state = native_library
