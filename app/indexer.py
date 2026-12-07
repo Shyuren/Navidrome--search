@@ -26,7 +26,7 @@ import httpx
 
 from app.index_db import IndexDatabase, IndexWriter
 from app.query_aliases import QueryAliases
-from app.search_ranking import SearchTerms, WorkTarget
+from app.search_ranking import SearchTerms, WorkTarget, rank_songs
 from app.search_text import (
     _JAPANESE_KANJI,  # noqa: F401 -- preserve existing module export
     _normalize,
@@ -701,6 +701,37 @@ class SearchIndexer:
                 _LOGGER.warning("Search index refresh failed; retaining previous index (%s)",
                                 detail)
             await asyncio.sleep(self.refresh_interval)
+
+    def resolve_work(self, raw_query, *, kind=None):
+        """Resolve all directed targets independently of the broad search budget."""
+        if kind not in (None, "songs") or self.max_query_variants <= 1:
+            return None
+        self._query_aliases.custom_path = self.custom_aliases_path
+        groups = self._query_aliases.expand_by_kind(
+            strip_query_quotes(raw_query), kind=kind, limit=32)
+        targets = [value for value in groups.get("songs", ()) if isinstance(value, WorkTarget)]
+        if not targets:
+            return None
+        entities = list(dict.fromkeys(value for group in ("artists", "albums")
+                                      for value in groups.get(group, ())))
+        result = SearchTerms([raw_query], targets=targets, titles=targets, entities=entities)
+        result.song_ids = []
+        for target in targets:
+            name = target.artist or str(target)
+            spellings = (name, name.replace("～", "〜"), name.replace("〜", "～"))
+            candidates = self._database.work_songs(target, self._query_forms(spellings))
+            ranked = rank_songs(candidates, str(target), [target])
+            # One representative per target keeps the first page diverse and the
+            # authenticated hydration bounded to at most 32 requests.
+            if ranked:
+                result.song_ids.append((ranked[0]["id"], target))
+        for entity in entities:
+            if len(result) >= min(self.max_query_variants, 5):
+                break
+            if self._database.match_ids(self._query_forms([entity]), limit=1,
+                                        kinds=("albums", "artists")):
+                result.append(entity)
+        return result
 
     def resolve_query(self, raw_query: str, *, kind: str | None = None) -> list[str]:
         """Return the original query and bounded FTS-ranked real metadata values."""

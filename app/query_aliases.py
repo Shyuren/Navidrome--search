@@ -37,8 +37,8 @@ def load_groups(paths):
                         or not isinstance(alternatives, list)):
                     raise ValueError("Invalid alias entry")
                 if kind == "song_queries":
-                    if len(canonical) > 256 or not 1 <= len(alternatives) <= 8:
-                        raise ValueError("Song queries require 1-8 bounded core titles")
+                    if len(canonical) > 256 or not 1 <= len(alternatives) <= 32:
+                        raise ValueError("Song queries require 1-32 bounded core titles")
                     targets = []
                     for value in alternatives:
                         artist = None

@@ -11,7 +11,7 @@ import logging
 import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, quote, urlencode
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -224,13 +224,19 @@ def parse_payload(body, kind):
     return "json", value
 
 
-def filter_work_payload(payload, targets):
+def filter_work_payload(payload, targets, entities=()):
     """Filter before ID deduplication so another valid source can retain a song."""
-    if not targets:
+    if not targets and not entities:
         return payload
+
+    def matches(item):
+        return any(target.matches(item) for target in targets) or any(
+            contains_phrase(normalized_text(item.get(field)), normalized_text(entity))
+            for entity in entities for field in ("title", "album", "artist"))
+
     fmt, data = copy.deepcopy(payload)
     if fmt == "native":
-        return fmt, [item for item in data if any(target.matches(item) for target in targets)]
+        return fmt, [item for item in data if matches(item)]
     if fmt == "json":
         for key in RESULT_KEYS:
             result = data["subsonic-response"].get(key)
@@ -238,7 +244,7 @@ def filter_work_payload(payload, targets):
                 for group in ("song", "match"):
                     if group in result:
                         result[group] = [item for item in result[group]
-                                         if any(target.matches(item) for target in targets)]
+                                         if matches(item)]
                 # Directed song rules never contribute album/artist-only matches.
                 for group in ("artist", "album"):
                     result.pop(group, None)
@@ -247,8 +253,41 @@ def filter_work_payload(payload, targets):
             if result.tag.rsplit("}", 1)[-1] in RESULT_KEYS:
                 for item in list(result):
                     if (item.tag.rsplit("}", 1)[-1] not in ("song", "match")
-                            or not any(target.matches(item.attrib) for target in targets)):
+                            or not matches(item.attrib)):
                         result.remove(item)
+    return fmt, data
+
+
+def song_payload(body, original, spec, song_id, target):
+    """Wrap an authenticated detail response in the caller's search format."""
+    fmt, data = copy.deepcopy(original)
+    if fmt == "native":
+        song = json.loads(body)
+        if str(song.get("id")) != song_id or not target.matches(song):
+            raise ValueError("Invalid song detail")
+        return fmt, [song]
+    group = "match" if spec.kind == "legacy" else "song"
+    if fmt == "json":
+        response = json.loads(body)["subsonic-response"]
+        song = response.get("song")
+        if response.get("status") != "ok" or not isinstance(song, dict):
+            raise ValueError("Unavailable song")
+        if str(song.get("id")) != song_id or not target.matches(song):
+            raise ValueError("Changed song")
+        root = data["subsonic-response"]
+        key = next(k for k in RESULT_KEYS if k in root)
+        root[key] = {group: [song]}
+    else:
+        response = safe_xml(body)
+        song = next((item for item in response if item.tag.rsplit("}", 1)[-1] == "song"), None)
+        if (response.get("status") != "ok" or song is None
+                or song.get("id") != song_id or not target.matches(song.attrib)):
+            raise ValueError("Unavailable song")
+        result = next(item for item in data if item.tag.rsplit("}", 1)[-1] in RESULT_KEYS)
+        for item in list(result):
+            result.remove(item)
+        song.tag = result.tag.rsplit("}", 1)[0] + "}" + group if "}" in result.tag else group
+        result.append(song)
     return fmt, data
 
 
@@ -399,10 +438,10 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
     expansion_slots = asyncio.Semaphore(settings.max_concurrent_searches)
     enhancements = set()
 
-    async def send(request, query=None, form=None, body=None, *, search=False):
+    async def send(request, query=None, form=None, body=None, *, search=False, path=None):
         raw_path = request.scope.get("raw_path", request.url.path.encode()).decode("ascii")
         # Concatenation keeps // paths on the configured host (URL joining does not).
-        url = settings.navidrome_url.rstrip("/") + raw_path
+        url = settings.navidrome_url.rstrip("/") + (path or raw_path)
         raw_query = request.url.query if query is None else urlencode(query)
         if raw_query:
             url += "?" + raw_query
@@ -543,17 +582,55 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             fetches = []
             try:
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
-                    resolved = await query_worker(
-                        indexer.resolve_query, spec.term,
-                        timeout=settings.local_query_timeout_seconds,
-                        **({"kind": spec.entity} if spec.entity else {}))
+                    work = None
+                    if hasattr(indexer, "resolve_work"):
+                        work = await query_worker(
+                            indexer.resolve_work, spec.term, kind=spec.entity,
+                            timeout=settings.local_query_timeout_seconds)
+                    details = []
+                    if work is not None and work.song_ids:
+                        async def hydrate(song_id, target):
+                            # Preserve caller authentication and format in both parameter locations.
+                            excluded = {"id", spec.key, "songCount", "songOffset", "artistCount",
+                                        "artistOffset", "albumCount", "albumOffset", "count", "offset"}
+                            query = [(k, v) for k, v in spec.query if k not in excluded]
+                            form = ([(k, v) for k, v in spec.form if k not in excluded]
+                                    if spec.form is not None else None)
+                            path = "/rest/getSong.view"
+                            if spec.kind == "native":
+                                path = "/api/song/" + quote(song_id, safe="")
+                            else:
+                                (form if form is not None else query).append(("id", song_id))
+                            try:
+                                async with search_slots:
+                                    response = await send(request, query, form, body,
+                                                          search=True, path=path)
+                                    if response.status_code != 200:
+                                        await response.aclose()
+                                        return None
+                                    return song_payload(await buffered(response), parsed,
+                                                        spec, song_id, target)
+                            except Exception:  # noqa: BLE001 -- optional authenticated detail
+                                return None
+
+                        fetches = [asyncio.create_task(hydrate(id_, target))
+                                   for id_, target in work.song_ids]
+                        details = [value for value in await asyncio.gather(*fetches)
+                                   if value is not None]
+                    if details:
+                        resolved = work
+                    else:
+                        resolved = await query_worker(
+                            indexer.resolve_query, spec.term,
+                            timeout=settings.local_query_timeout_seconds,
+                            **({"kind": spec.entity} if spec.entity else {}))
                     terms = list(dict.fromkeys([spec.term] + resolved))[:settings.max_query_variants]
                     # The initial caller request also consumes the upstream budget.
                     query_budget = settings.max_query_variants - int(
                         not spec.can_reuse_original(spec.term, settings.max_search_results))
                     terms = terms[:query_budget]
                     ai_terms = set()
-                    if app.state.ai_aliases is not None and len(terms) < query_budget:
+                    if not details and app.state.ai_aliases is not None and len(terms) < query_budget:
                         suggestions = await app.state.ai_aliases.expand(spec.term)
                         for candidate in suggestions:
                             additions = (await query_worker(
@@ -564,7 +641,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                 if term not in terms and len(terms) < query_budget:
                                     terms.append(term)
                                     ai_terms.add(term)
-                    if len(terms) <= 1:
+                    if len(terms) <= 1 and not details:
                         return fallback()
 
                     async def fetch(term):
@@ -590,6 +667,11 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
 
                     fetches = [asyncio.create_task(fetch(term)) for term in terms]
                     results = await asyncio.gather(*fetches)
+                    if details:
+                        results = [filter_work_payload(value, work.targets,
+                                                       (*work.entities, spec.term))
+                                   for value in results if value is not None]
+                    results.extend(details)
                     merged, total = merge_payloads([r for r in results if r is not None], spec,
                                                    settings.max_search_results,
                                                    titles=getattr(resolved, "titles", ()) or terms[1:],

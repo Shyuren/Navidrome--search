@@ -2,7 +2,7 @@
 
 这是面向大众音乐搜索的初始清单，不是完整原声目录或实时热榜。每条规则只沿作品/俗称到核心歌名方向展开，不把歌名反向连到作品或其他规则。简繁、全拼、首字母由查询层生成，不持久化进主索引。
 
-子系列通常选择 1–3 首，系列总称最多配置 8 首，单次查询仍受 `MAX_QUERY_VARIANTS` 限制。表中的“条目数”包含显式俗称，不重复计入自动生成的简繁/拼音形式。核心标题可命中不同版本；短标题附带歌手约束。歌曲先按标题相关性排序，带 Live、Remix、Piano 等版本标记的同曲结果降权。
+每个作品最多配置 32 首；本地索引确认的曲目通过调用者凭据按 ID 回源，每个目标优先一个版本，共用并发及总超时。宽泛搜索仍受 `MAX_QUERY_VARIANTS` 限制。表中的“条目数”包含显式俗称，不重复计入自动生成的简繁/拼音形式。核心标题可命中不同版本；短标题附带歌手约束。歌曲先按标题相关性排序，带 Live、Remix、Piano 等版本标记的同曲结果降权。
 
 运行时数据源：[app/work_aliases.json](../app/work_aliases.json)。自定义格式与热重载说明：[README](../README.md#外部别名与热加载)。
 
@@ -54,9 +54,9 @@
 | 凉宫春日 | God knows / ハレ晴レユカイ |
 | 凉宫春日的忧郁 | God knows / ハレ晴レユカイ |
 | 机动战士高达 | DAYBREAK'S BELL（L'Arc～en～Ciel） / RE:I AM（Aimer） / INVOKE（T.M.Revolution） / JUST COMMUNICATION（TWO-MIX） / 閃光（Alexandros） / 祝福（YOASOBI） / RAISE YOUR FLAG（MAN WITH A MISSION） / BEYOND THE TIME（TM NETWORK） |
-| 高达00 | DAYBREAK'S BELL（L'Arc～en～Ciel） / 儚くも永久のカナシ（UVERworld） / 泪のムコウ（ステレオポニー） |
-| 高达独角兽 | RE:I AM（Aimer） / StarRingChild（Aimer） |
-| 高达SEED | INVOKE（T.M.Revolution） / あんなに一緒だったのに（See-Saw） / Realize（玉置成実） |
+| 高达00 | DAYBREAK'S BELL（L'Arc～en～Ciel） / 罠（THE BACK HORN） / Ash Like Snow（the brilliant green） / フレンズ（Stephanie） / LOVE TODAY（Taja） / 儚くも永久のカナシ（UVERworld） / Prototype（石川智晶） / 泪のムコウ（ステレオポニー） / trust you（伊藤由奈） / Unlimited Sky（川濑智子） / TOMORROW（恒松步） / 閉ざされた世界（THE BACK HORN） / クオリア（UVERworld） / もう何も怖くない、怖くはない（石川智晶） / CHANGE（UVERworld） |
+| 高达独角兽 | RE:I AM（Aimer） / StarRingChild（Aimer） / 流星のナミダ（栗山千明） / B-Bird（earthmind） / BROKEN MIRROR（BOOM BOOM SATELLITES） |
+| 高达SEED | INVOKE（T.M.Revolution） / あんなに一緒だったのに（See-Saw） / Realize（玉置成実） / Believe（玉置成実） / moment（Vivian or Kazuma） / FIND THE WAY（中岛美嘉） |
 | 高达W | JUST COMMUNICATION（TWO-MIX） / RHYTHM EMOTION（TWO-MIX） / LAST IMPRESSION（TWO-MIX） |
 | 闪光的哈萨维 | 閃光（Alexandros） / Möbius（mpi） |
 | 水星的魔女 | 祝福（YOASOBI） / slash（yama） / 君よ 気高くあれ（シユイ） |

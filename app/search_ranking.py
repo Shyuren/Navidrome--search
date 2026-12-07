@@ -19,6 +19,8 @@ def contains_phrase(text, phrase):
     # Word boundaries prevent English targets such as Time from matching Sometimes.
     if phrase.isascii():
         return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
+    if phrase[-1:].isdigit():
+        return re.search(re.escape(phrase) + r"(?!\d)", text) is not None
     return phrase in text
 
 
@@ -47,7 +49,7 @@ class SearchTerms(list):
 
 
 _VERSION = re.compile(
-    r"\b(live|remix|piano|off vocal|backing tracks?|instrumental|karaoke)\b"
+    r"\b(live|remix|piano|off vocal|backing tracks?|instrumental|karaoke|tv[ -]?size)\b"
     r"|纯音乐|纯音楽|伴奏|钢琴|现场", re.IGNORECASE,
 )
 _STOP_WORDS = frozenset(["a", "an", "the", "we", "are", "is", "am", "be", "of", "to", "and", "or", "in", "on", "at", "for", "my", "your", "our", "i", "you"])
@@ -79,4 +81,17 @@ def rank_songs(items, query, titles=(), entities=()):
                 return (5, version)
         return (6, version)
 
-    return sorted(items, key=score)
+    ordered = sorted(items, key=score)
+    directed = [target for target in titles if isinstance(target, WorkTarget)]
+    if not directed:
+        return ordered
+    first, rest, seen = [], [], set()
+    for item in ordered:
+        fields = item.attrib if hasattr(item, "attrib") else item
+        match = next((i for i, target in enumerate(directed) if target.matches(fields)), None)
+        if match is not None and match not in seen:
+            seen.add(match)
+            first.append((match, item))
+        else:
+            rest.append(item)
+    return [item for _, item in sorted(first, key=lambda pair: pair[0])] + rest

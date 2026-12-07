@@ -442,6 +442,27 @@ class IndexDatabase:
             collect([match for match in partials if match[0] not in exact_ids])
             return self._cache_put(key, result)
 
+    def work_songs(self, target, forms):
+        """Read bounded ID candidates through existing artist/title indexes."""
+        kind = "artists" if target.artist else "songs"
+        ids = self.match_ids(forms, limit=64 if target.artist else 256, kinds=(kind,))
+        if not ids:
+            return []
+        column = "artist_id" if target.artist else "title_id"
+        placeholders = ",".join("?" for _ in ids)
+        with self._reader() as connection:
+            if not self._state(connection)["ready"]:
+                return []
+            rows = connection.execute(
+                f"SELECT s.id,t.name,a.name FROM songs s "
+                "JOIN entities t ON t.id=s.title_id "
+                "LEFT JOIN entities a ON a.id=s.artist_id "
+                f"WHERE s.{column} IN ({placeholders}) ORDER BY s.id LIMIT 4096",
+                tuple(sorted(ids)),
+            ).fetchall()
+        return [{"id": id_, "title": title, "artist": artist} for id_, title, artist in rows
+                if target.matches({"title": title, "artist": artist})]
+
     def work_titles(self, target, forms, *, limit, cache_token=None):
         """Validate bounded directed candidates against existing song/artist joins."""
         names = self.resolve("", forms, limit=33, kind="songs", match_kind="songs",
