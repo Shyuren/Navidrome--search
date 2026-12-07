@@ -86,6 +86,100 @@ def test_all_kind_exact_matches_reserve_artist_and_album_slots(tmp_path, song_co
         index.close()
 
 
+@pytest.mark.parametrize("kind", [None, "songs", "artists", "albums"])
+@pytest.mark.parametrize("forms", [("shared",), ("shared", "other", "shared")])
+@pytest.mark.parametrize("limit", [5, 16])
+def test_exact_lookup_matches_previous_order_limits_and_deduplication(tmp_path, kind, forms, limit):
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
+    try:
+        seed_index(index, metadata=[(entity_kind, f"Name {i}")
+                                   for i in range(12)
+                                   for entity_kind in ("artists", "albums", "songs")], aliases={})
+        with closing(index._database.connect()) as connection:
+            entities = connection.execute("SELECT id FROM entities ORDER BY id").fetchall()
+            connection.executemany("INSERT INTO entity_forms(form, entity_id) VALUES (?, ?)",
+                                   [(form, entity_id) for (entity_id,) in entities
+                                    for form in (("shared", "other") if entity_id % 2 else ("other",))])
+            connection.commit()
+            expected = []
+            for exact_kind in (("artists", "albums", "songs") if kind is None else (kind,)):
+                scope = " AND e.kind=?" if kind != "songs" else ""
+                expected.extend(connection.execute(
+                    "SELECT e.id, e.kind, e.name FROM entity_forms f "
+                    "JOIN entities e ON e.id=f.entity_id "
+                    f"WHERE f.form IN ({','.join('?' for _ in forms)}){scope} "
+                    "GROUP BY e.id ORDER BY CASE e.kind WHEN 'songs' THEN 0 "
+                    "WHEN 'artists' THEN 1 ELSE 2 END, e.id LIMIT ?",
+                    (*forms, *((exact_kind,) if scope else ()), limit),
+                ).fetchall())
+            assert index._database._exact_matches(connection, forms, limit=limit, kind=kind) == expected
+            assert index._database._exact_matches(
+                connection, ("absent",), limit=limit, kind=kind,
+            ) == []
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", [None, "songs", "artists", "albums"])
+def test_exact_query_plan_seeks_terms_then_entity_ids_without_temporary_trees(tmp_path, kind):
+    index = SearchIndexer("http://upstream", db_path=tmp_path / "index.db")
+    try:
+        seed_index(index, [("晴天", "周杰倫", "葉惠美")])
+        with index._database._reader() as connection:
+            statements = []
+            connection.set_trace_callback(statements.append)
+            try:
+                index._database._exact_matches(connection, ("zjl", "周杰倫"), limit=32, kind=kind)
+            finally:
+                connection.set_trace_callback(None)
+            assert statements
+            for statement in statements:
+                plan = [row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + statement)]
+                assert plan[0].startswith("SEARCH f USING PRIMARY KEY (form=?)")
+                assert plan[1].startswith("SEARCH e USING INTEGER PRIMARY KEY (rowid=?)")
+                assert not any("TEMP B-TREE" in step or "SCAN" in step for step in plan)
+    finally:
+        index.close()
+
+
+def test_existing_v3_index_reopens_without_migration_or_metadata_changes(tmp_path, monkeypatch):
+    path = tmp_path / "index.db"
+    index = SearchIndexer("http://upstream", db_path=path)
+    seed_index(index, [("晴天", "周杰倫", "葉惠美")])
+    before_status = index.status()
+    before_sync = index._database.sync_state()
+    index.close()
+    inode = path.stat().st_ino
+    with closing(sqlite3.connect(path)) as connection:
+        before = {table: connection.execute(f"SELECT * FROM {table}").fetchall()
+                  for table in ("sqlite_master", "entities", "entity_forms", "songs", "artists",
+                                "albums", "index_state", "sync_progress")}
+    statements = []
+    original = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        connection = original(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    reopened = SearchIndexer("http://upstream", db_path=path)
+    try:
+        assert reopened.status() == before_status
+        assert reopened._database.sync_state() == before_sync
+        assert "周杰倫" in reopened.resolve_query("zjl")
+        assert path.stat().st_ino == inode
+        with closing(sqlite3.connect(path)) as connection:
+            assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+            for table, rows in before.items():
+                assert connection.execute(f"SELECT * FROM {table}").fetchall() == rows
+        assert not any(statement.lstrip().upper().startswith(
+            ("CREATE", "DROP", "DELETE", "INSERT", "UPDATE", "ALTER"),
+        ) for statement in statements)
+    finally:
+        reopened.close()
+
+
 def test_read_connections_reuse_cache_and_are_readonly(tmp_path, monkeypatch):
     database = IndexDatabase(tmp_path / "index #?.db", "source")
     database.initialize()

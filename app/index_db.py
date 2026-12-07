@@ -288,6 +288,35 @@ class IndexDatabase:
                 "progress": json.loads(progress[0]) if progress else None,
             }
 
+    @staticmethod
+    def _exact_matches(
+        connection: sqlite3.Connection, forms: Sequence[str], *, limit: int, kind: str | None,
+    ) -> list:
+        # One form at a time lets the existing (form, entity_id) primary key
+        # supply entity_id order without a temporary GROUP BY / ORDER BY tree.
+        # CROSS JOIN pins the small term lookup before the entity primary-key
+        # probes; an ordinary JOIN can instead walk every entity of this kind.
+        kinds = (("songs", "artists", "albums") if kind == "songs" else
+                 ("artists", "albums", "songs") if kind is None else (kind,))
+        matches = []
+        for exact_kind in kinds:
+            by_id = {}
+            for form in dict.fromkeys(forms):
+                rows = connection.execute(
+                    "SELECT e.id, e.kind, e.name FROM entity_forms f "
+                    "CROSS JOIN entities e ON e.id=f.entity_id "
+                    "WHERE f.form=? AND e.kind=? ORDER BY f.entity_id LIMIT ?",
+                    (form, exact_kind, limit),
+                ).fetchall()
+                by_id.update((row[0], row) for row in rows)
+            # The union's first K IDs are within each form's first K IDs.
+            # Deduplicate only the bounded candidates, preserving the previous
+            # per-kind ID ordering and native song-before-artist preference.
+            matches.extend(by_id[entity_id] for entity_id in sorted(by_id)[:limit])
+            if kind == "songs" and len(matches) >= limit:
+                return matches[:limit]
+        return matches[:limit] if kind == "songs" else matches
+
     def resolve(self, raw_query: str, forms: Sequence[str], *, limit: int, kind: str | None) -> list[str]:
         result = [raw_query]
         seen = {raw_query}
@@ -297,19 +326,9 @@ class IndexDatabase:
             if not self._state(connection)["ready"]:
                 return result
             scope = " AND e.kind=?" if kind in {"artists", "albums"} else ""
-            exact = []
             # Bound each kind separately before sharing the output slots. A
             # global song-first LIMIT can hide even exact artist/album matches.
-            for exact_kind in (("artists", "albums", "songs") if kind is None else (kind,)):
-                exact_scope = " AND e.kind=?" if kind is None or scope else ""
-                parameters = (*forms, *((exact_kind,) if exact_scope else ()), candidate_limit)
-                exact.extend(connection.execute(
-                    "SELECT e.id, e.kind, e.name FROM entity_forms f "
-                    "JOIN entities e ON e.id=f.entity_id "
-                    f"WHERE f.form IN ({','.join('?' for _ in forms)}){exact_scope} "
-                    "GROUP BY e.id ORDER BY CASE e.kind WHEN 'songs' THEN 0 "
-                    "WHEN 'artists' THEN 1 ELSE 2 END, e.id LIMIT ?", parameters,
-                ).fetchall())
+            exact = self._exact_matches(connection, forms, limit=candidate_limit, kind=kind)
 
             def append(name: str) -> None:
                 if name not in seen and len(result) < limit:
