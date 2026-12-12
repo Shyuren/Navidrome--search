@@ -6,26 +6,41 @@ caller's credentials, so the index never supplies records to the caller.
 
 import asyncio
 import copy
+import ipaddress
 import json
 import logging
+import re
 import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlencode
+from dataclasses import replace as dataclass_replace
+from urllib.parse import parse_qsl, unquote_plus, urlencode
 from xml.etree import ElementTree as ET
 
+import anyio
 import httpx
 from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring as safe_xml
 from fastapi import FastAPI, Request
-from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 
 from app.access_log import install_log_redaction
 from app.ai_aliases import AIAliases
+from app.catalog_models import SearchRequest
 from app.config import Settings
 from app.indexer import SearchIndexer, set_default_indexer, strip_query_quotes
-from app.query_work import query_deadline, query_worker
+from app.native_hydrate import (
+    BorrowedTransport,
+    ShieldedCloseStream,
+    close_upstream,
+    hydrate_native_by_ids,
+    native_get,
+    native_url,
+    wait_for_cleanup,
+)
+from app.native_search import ordered_entities, parse_search
+from app.query_work import QueryBudget, query_deadline, query_worker
+from app.search_backend import create_search_backend
 
 log = logging.getLogger(__name__)
 HOP_HEADERS = {
@@ -41,7 +56,8 @@ SEARCH_PATHS = {
     for name in ("search", "search2", "search3")
     for suffix in ("", ".view")
 } | NATIVE_PATHS.keys()
-MAX_SEARCH_BYTES = 16 * 1024 * 1024
+MAX_SEARCH_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_SEARCH_BYTES = MAX_SEARCH_RESPONSE_BYTES
 MAX_QUERY_LENGTH = 256
 MAX_FORM_BYTES = 64 * 1024
 
@@ -57,6 +73,58 @@ def clean_headers(headers, *, changed=False, request=False):
     if request:
         excluded.add(b"host")
     return [(key, value) for key, value in headers if key.lower() not in excluded]
+
+
+def parse_native_filter(value):
+    """Match upstream's additional URL decoding of native envelopes."""
+    try:
+        if re.search(r"%(?![0-9a-fA-F]{2})", value):
+            return None
+        return json.loads(unquote_plus(value))
+    except (ValueError, TypeError):
+        return None
+
+
+class ClosingStream(ShieldedCloseStream):
+    """Protect transport cleanup during reads and HTTPX's EOF close."""
+
+    async def __aiter__(self):
+        iterator = aiter(self.stream)
+
+        async def read_chunk(scope):
+            with scope:
+                return await anext(iterator)
+
+        while True:
+            scope = anyio.CancelScope()
+            reading = asyncio.create_task(read_chunk(scope))
+            try:
+                chunk = await asyncio.shield(reading)
+            except asyncio.CancelledError:
+                # A scope cancellation interrupts the read while respecting
+                # HTTPcore's own shields as it closes the stream and pool entry.
+                scope.cancel()
+                await wait_for_cleanup(asyncio.gather(reading, return_exceptions=True))
+                raise
+            except StopAsyncIteration:
+                return
+            yield chunk
+
+
+class UpstreamStreamingResponse(StreamingResponse):
+    """Close upstream even if response headers fail before iteration starts."""
+
+    def __init__(self, content, *, upstream, deadline=None):
+        super().__init__(content, status_code=upstream.status_code)
+        self.upstream = upstream
+        self.deadline = deadline
+
+    async def __call__(self, scope, receive, send):
+        try:
+            async with asyncio.timeout_at(self.deadline):
+                await super().__call__(scope, receive, send)
+        finally:
+            await close_upstream(self.upstream)
 
 
 @dataclass
@@ -79,15 +147,27 @@ class Search:
             items[:] = [(k, v) for k, v in items if k != key]
             items.append((key, str(value)))
 
-        if self.filter_data is not None:
-            data = dict(self.filter_data)
-            data[self.key] = term
-            replace(target, self.filter_param, json.dumps(data, ensure_ascii=False))
-        else:
-            # Do not leave a stale query in the other parameter location.
-            for items in (query, form):
-                if items is not None:
-                    items[:] = [(k, v) for k, v in items if k != self.key]
+        direct = any(k == self.key for k, _ in target)
+        # Direct fields must stay direct to preserve literal plus signs.
+        for items in (query, form):
+            if items is None:
+                continue
+            rewritten = []
+            for key, value in items:
+                if key == self.key:
+                    continue
+                if self.kind == "native" and key in {"_filters", "filter", "_filter"}:
+                    data = parse_native_filter(value)
+                    if isinstance(data, dict) and self.key in data:
+                        if direct:
+                            data.pop(self.key)
+                        else:
+                            data[self.key] = term
+                        value = json.dumps(data, ensure_ascii=False)
+                        value = value.replace("+", r"\u002b").replace("%", r"\u0025")
+                rewritten.append((key, value))
+            items[:] = rewritten
+        if direct or self.filter_data is None:
             replace(target, self.key, term)
         if self.kind == "native":
             replace(query, "_start", 0)
@@ -160,10 +240,17 @@ def detect_search(path, method, query, form):
         return None
     locations = [("form", form), ("query", query)] if subsonic else [("query", query)]
     for location, items in locations:
-        values = dict(items or [])
+        values = dict(reversed(items or [])) if native else dict(items or [])
         keys = ["query"] if subsonic else [
             "title" if NATIVE_PATHS[path] == "songs" else "name", "q", "query"
         ]
+        filter_data, filter_param = None, None
+        if native:
+            for param in ("_filters", "filter", "_filter"):
+                data = parse_native_filter(values.get(param, "null"))
+                if isinstance(data, dict):
+                    filter_data, filter_param = data, param
+                    break
         for key in keys:
             if key in values:
                 # A blank form term overrides the URL term just like a nonblank
@@ -174,13 +261,11 @@ def detect_search(path, method, query, form):
                 if not term:
                     return None
                 return Search(kind if subsonic else "native", term, key,
-                              location, query, form, entity=NATIVE_PATHS.get(path))
+                              location, query, form, filter_data, NATIVE_PATHS.get(path),
+                              filter_param)
         if native:
-            for filter_param in ("filter", "_filter"):
-                try:
-                    data = json.loads(values.get(filter_param, "null"))
-                except (ValueError, TypeError):
-                    continue
+            for filter_param in ("_filters", "filter", "_filter"):
+                data = parse_native_filter(values.get(filter_param, "null"))
                 if isinstance(data, dict):
                     for key in keys:
                         if key in data:
@@ -308,6 +393,18 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                        page_delay_ms=settings.sync_page_delay_ms,
                                        full_reconcile_hours=settings.full_reconcile_hours,
                                        navidrome_db_path=settings.navidrome_db_path)
+    native_backend = (indexer if hasattr(indexer, "search_ids") else
+                      create_search_backend(settings)) if settings.native_search_mode == "ids" else None
+
+    def native_ready():
+        if hasattr(native_backend, "read_lease"):
+            from app.search_recall import RecallControl
+
+            with native_backend.read_lease(control=RecallControl(QueryBudget())) as lease:
+                manifest = lease.manifest
+                return bool(manifest and manifest.verified and
+                            manifest.source_identity == native_backend.source_identity)
+        return bool(native_backend.status().get("ready"))
 
     @asynccontextmanager
     async def lifespan(app):
@@ -366,6 +463,8 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         if raw_query:
             url += "?" + raw_query
         headers = clean_headers(request.headers.raw, request=True, changed=form is not None)
+        stripped = {name.lower().encode("ascii") for name in settings.strip_auth_headers}
+        headers = [(k, v) for k, v in headers if k.lower() not in stripped]
         if search:
             headers = [(k, v) for k, v in headers if k.lower() != b"accept-encoding"]
             headers.append((b"accept-encoding", b"identity"))
@@ -378,27 +477,59 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         upstream = app.state.client.build_request(request.method, url, headers=headers, content=content)
         # A shared httpx client has a cookie jar: never let one caller's
         # upstream Set-Cookie authenticate a different caller.
-        if "cookie" in request.headers:
-            upstream.headers["cookie"] = request.headers["cookie"]
-        else:
-            upstream.headers.pop("cookie", None)
+        cookies = [v.decode("latin-1") for k, v in headers if k.lower() == b"cookie"]
+        upstream.headers.pop("cookie", None)
+        if cookies:
+            upstream.headers["cookie"] = "; ".join(cookies)
         if search:
             upstream.extensions["timeout"]["read"] = settings.request_timeout_seconds
-        return await app.state.client.send(upstream, stream=True)
+        isolated = httpx.AsyncClient(transport=BorrowedTransport(app.state.client),
+                                     timeout=app.state.client.timeout, trust_env=False)
+        try:
+            response = await isolated.send(upstream, stream=True, auth=None, follow_redirects=False)
+        except BaseException:
+            await wait_for_cleanup(asyncio.create_task(isolated.aclose()))
+            raise
 
-    def stream_response(upstream):
+        class IsolatedStream(ClosingStream):
+            async def aclose(self):
+                try:
+                    await super().aclose()
+                finally:
+                    await wait_for_cleanup(asyncio.create_task(isolated.aclose()))
+
+        response.stream = IsolatedStream(response.stream)
+        if response.is_closed:
+            await wait_for_cleanup(asyncio.create_task(isolated.aclose()))
+        return response
+
+    def stream_response(upstream, deadline=None):
+        if upstream.is_stream_consumed:
+            # In-memory transports may return an already decoded body. HTTPX
+            # cannot iterate its raw stream again (real network streams stay
+            # lazy). Preserve the body and regenerate its representation headers.
+            response = Response(upstream.content, status_code=upstream.status_code)
+            response.raw_headers = [(k, v) for k, v in clean_headers(upstream.headers.raw)
+                                    if k.lower() not in {b"content-encoding", b"content-length"}]
+            response.raw_headers.append((b"content-length", str(len(upstream.content)).encode()))
+            return response
         async def chunks():
             try:
-                async for chunk in upstream.aiter_raw():
+                iterator = upstream.aiter_raw()
+                while True:
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            chunk = await anext(iterator)
+                    except StopAsyncIteration:
+                        break
                     yield chunk
             except Exception as exc:  # noqa: BLE001 -- safe optional failure boundary
                 log.warning("Upstream stream failed (%s)", type(exc).__name__)
                 raise RuntimeError("Upstream stream failed") from None
             finally:
-                await upstream.aclose()
+                await close_upstream(upstream)
 
-        response = StreamingResponse(chunks(), status_code=upstream.status_code,
-                                     background=BackgroundTask(upstream.aclose))
+        response = UpstreamStreamingResponse(chunks(), upstream=upstream, deadline=deadline)
         response.raw_headers = clean_headers(upstream.headers.raw)
         return response
 
@@ -406,12 +537,12 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         try:
             data = bytearray()
             async for chunk in upstream.aiter_bytes():
-                data.extend(chunk)
-                if len(data) > MAX_SEARCH_BYTES:
+                if len(data) + len(chunk) > min(MAX_SEARCH_RESPONSE_BYTES, MAX_SEARCH_BYTES):
                     raise ValueError("Search response exceeds buffer limit")
+                data.extend(chunk)
             return bytes(data)
         finally:
-            await upstream.aclose()
+            await close_upstream(upstream)
 
     async def original_payload(upstream):
         # Stop buffering large originals and stream the already-read prefix plus
@@ -419,26 +550,162 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         iterator = upstream.aiter_bytes()
         data = bytearray()
         async for chunk in iterator:
-            data.extend(chunk)
-            if len(data) > MAX_SEARCH_BYTES:
-                async def remainder():
+            if len(data) + len(chunk) > min(MAX_SEARCH_RESPONSE_BYTES, MAX_SEARCH_BYTES):
+                async def remainder(overflow=chunk):
                     try:
-                        yield bytes(data)
+                        yield memoryview(data)
+                        yield overflow
                         async for part in iterator:
                             yield part
                     except Exception as exc:  # noqa: BLE001 -- safe optional failure boundary
                         log.warning("Upstream stream failed (%s)", type(exc).__name__)
                         raise RuntimeError("Upstream stream failed") from None
                     finally:
-                        await upstream.aclose()
+                        await close_upstream(upstream)
 
-                response = StreamingResponse(remainder(), status_code=upstream.status_code,
-                                             background=BackgroundTask(upstream.aclose))
+                response = UpstreamStreamingResponse(remainder(), upstream=upstream)
                 response.raw_headers = [(k, v) for k, v in clean_headers(upstream.headers.raw)
                                         if k.lower() not in {b"content-encoding", b"content-length"}]
                 return response
-        await upstream.aclose()
+            data.extend(chunk)
+        await close_upstream(upstream)
         return bytes(data)
+
+    async def native_proxy(request, body):
+        if request.method != "GET":
+            return await native_enhancement(request, body)
+
+        async def disconnected():
+            while True:
+                if (await request.receive())["type"] == "http.disconnect":
+                    return
+
+        work = asyncio.create_task(native_enhancement(request, body))
+        watcher = asyncio.create_task(disconnected())
+        try:
+            done, _ = await asyncio.wait({work, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if watcher in done:
+                work.cancel()
+                finished = await asyncio.gather(work, return_exceptions=True)
+                if isinstance(finished[0], UpstreamStreamingResponse):
+                    await close_upstream(finished[0].upstream)
+                return Response(status_code=499)
+            return await work
+        finally:
+            watcher.cancel()
+            if not work.done():
+                work.cancel()
+            await asyncio.gather(work, watcher, return_exceptions=True)
+
+    async def native_enhancement(request, body):
+        query = list(request.query_params.multi_items())
+        spec = None
+        if settings.native_search_mode == "ids":
+            spec = parse_search(request.url.path, request.method, query)
+            if spec is not None and spec.kind not in settings.native_search_entity_allowlist:
+                spec = None
+
+        async def fallback_native():
+            rewritten = None
+            if spec is not None and spec.sort == "relevance":
+                rewritten = [(k, v) for k, v in query if k not in {"_sort", "_order"}]
+            deadline = time.monotonic() + settings.request_timeout_seconds
+            try:
+                async with asyncio.timeout_at(deadline):
+                    upstream = await send(request, query=rewritten, body=body, search=True)
+            except (httpx.HTTPError, TimeoutError):
+                return Response("Upstream unavailable", status_code=502)
+            return stream_response(upstream, deadline)
+
+        if spec is None or expansion_slots.locked():
+            return await fallback_native()
+        await expansion_slots.acquire()
+        # Local origins get the stricter LAN ceiling. Public origins have an
+        # absolute ceiling as well, even if the legacy timeout is much larger.
+        host = httpx.URL(settings.navidrome_url).host
+        try:
+            local = ipaddress.ip_address(host).is_private
+        except ValueError:
+            local = "." not in host or host.endswith(".localhost")
+        timeout = min(settings.search_enhancement_timeout_seconds, .18 if local else .5)
+        token = query_deadline.set(time.monotonic() + timeout)
+        auth_terminal = {}
+        try:
+            async with asyncio.timeout(timeout):
+                if spec.start >= 64 or not await query_worker(native_ready, timeout=timeout):
+                    raise ValueError("Native catalog unavailable or deep page")
+                budget = QueryBudget()
+                candidates = await query_worker(
+                    native_backend.search_ids, SearchRequest(spec.term, kind=spec.kind, limit=65, restrict_ids=spec.restrict_ids),
+                    budget=budget, timeout=timeout)
+                if not candidates.generation_id or candidates.stop_reason == "unavailable":
+                    raise ValueError("Unverified candidates")
+                if spec.restrict_ids is not None:
+                    candidates = dataclass_replace(candidates, hits=tuple(
+                        hit for hit in candidates.hits if hit.entity_id in spec.restrict_ids))
+                complete = not candidates.truncated and candidates.stop_reason == "complete"
+                # Keepalive cannot establish the result of an explicit library query.
+                can_probe_empty = complete and not spec.has_library_filter
+                if not candidates.hits:
+                    if not can_probe_empty:
+                        raise ValueError("Unproven empty candidates")
+                    status, data, headers = await native_get(
+                        app.state.client, url=native_url(settings.navidrome_url, "/api/keepalive/"),
+                        headers=request.headers.raw, strip_auth_headers=settings.strip_auth_headers,
+                        max_response_bytes=min(MAX_SEARCH_BYTES, MAX_SEARCH_RESPONSE_BYTES),
+                        auth_terminal=auth_terminal)
+                    if status not in {200, 401, 403}:
+                        raise ValueError("Keepalive failed")
+                    entities = []
+                else:
+                    result = await hydrate_native_by_ids(
+                        app.state.client, base_url=settings.navidrome_url,
+                        entity=spec.kind + "s", candidate_ids=[hit.entity_id for hit in candidates.hits],
+                        params=spec.params, headers=request.headers.raw, budget=budget,
+                        max_response_bytes=min(MAX_SEARCH_BYTES, MAX_SEARCH_RESPONSE_BYTES),
+                        strip_auth_headers=settings.strip_auth_headers, preserve_order=True,
+                        auth_terminal=auth_terminal, complete=can_probe_empty)
+                    status, data, headers = result.status_code, result.body, result.headers
+                    if status not in {200, 401, 403}:
+                        raise ValueError("Native batch failed")
+                    entities = await query_worker(ordered_entities, candidates, result.entities,
+                                                  spec, budget, timeout=timeout) if status == 200 else []
+                    incomplete = result.truncated or not complete
+                    if status == 200 and incomplete and len(entities) < spec.end:
+                        raise ValueError("Native window cannot fill page")
+                if status in {401, 403}:
+                    response = Response(data, status_code=status)
+                    response.raw_headers = clean_headers(headers.raw, changed=True)
+                    response.raw_headers.append((b"content-length", str(len(data)).encode()))
+                    return response
+                payload = json.dumps(entities[spec.start:spec.end], ensure_ascii=False).encode()
+                response = Response(payload, media_type="application/json")
+                excluded = {b"content-range", b"cache-control", b"x-total-count", b"content-type"}
+                response.raw_headers = [(k, v) for k, v in clean_headers(headers.raw, changed=True)
+                                        if k.lower() not in excluded]
+                response.raw_headers.extend([
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode()),
+                    (b"x-total-count", str(len(entities)).encode()),
+                    (b"cache-control", b"private, no-store"),
+                ])
+                exposed = response.headers.get("access-control-expose-headers", "")
+                if "x-total-count" not in {name.strip().lower() for name in exposed.split(",")}:
+                    response.headers["access-control-expose-headers"] = ", ".join(
+                        filter(None, [exposed, "X-Total-Count"]))
+                return response
+        except Exception as exc:  # noqa: BLE001 -- optional enhancement fails to original once
+            log.debug("Native enhancement unavailable (%s)", type(exc).__name__)
+        finally:
+            query_deadline.reset(token)
+            expansion_slots.release()
+        if auth_terminal:
+            data = auth_terminal["body"]
+            response = Response(data, status_code=auth_terminal["status"])
+            response.raw_headers = clean_headers(auth_terminal["headers"].raw, changed=True)
+            response.raw_headers.append((b"content-length", str(len(data)).encode()))
+            return response
+        return await fallback_native()
 
     @app.api_route("/healthz", methods=["GET", "HEAD"])
     @app.api_route("/healthz/", methods=["GET", "HEAD"])
@@ -449,17 +716,32 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
     @app.get("/readyz")
     @app.get("/readyz/")
     async def readyz():
-        try:
-            status = await asyncio.to_thread(indexer.status)
-        except Exception:  # noqa: BLE001 -- status must not expose internal errors or credentials
-            status = {"ready": False, "counts": {"songs": 0, "artists": 0, "albums": 0},
-                      "last_sync": None, "sync_status": "unavailable"}
-        return Response(json.dumps(status), status_code=200 if status["ready"] else 503,
+        status = {"ready": False, "counts": {"songs": 0, "artists": 0, "albums": 0},
+                  "last_sync": None, "sync_status": "unavailable"}
+        if settings.native_search_mode != "ids" or settings.readyz_expose_details:
+            try:
+                status = await query_worker(indexer.status,
+                                            timeout=settings.local_query_timeout_seconds)
+            except Exception as exc:  # noqa: BLE001 -- hide internal errors and credentials
+                log.debug("Readiness status unavailable (%s)", type(exc).__name__)
+        ready = bool(status.get("ready", False))
+        if settings.native_search_mode == "ids":
+            try:
+                ready = await query_worker(native_ready, timeout=settings.local_query_timeout_seconds)
+            except Exception:  # noqa: BLE001 -- readiness fails closed
+                ready = False
+            status["ready"] = ready
+        if not settings.readyz_expose_details:
+            status = {"status": "ready" if ready else "not_ready"}
+        return Response(json.dumps(status), status_code=200 if ready else 503,
                         media_type="application/json")
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"])
     async def proxy(request: Request, path: str):
         body, form = b"" if request.method in {"GET", "HEAD"} else None, None
+        if (settings.native_search_mode != "legacy"
+                and request.url.path.rstrip("/") in NATIVE_PATHS):
+            return await native_proxy(request, body)
         search_path = request.url.path.rstrip("/") in SEARCH_PATHS
         if search_path and request.method == "POST":
             # Non-form POSTs remain untouched and are never replayed.
@@ -490,6 +772,17 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         original = None
         original_body = None
         deadline = None
+        slot_timer = None
+        task = None
+        fetches = []
+
+        def release_slot():
+            nonlocal admitted
+            if admitted:
+                admitted = False
+                expansion_slots.release()
+            if slot_timer is not None:
+                slot_timer.cancel()
 
         def fallback():
             response = Response(original_body, status_code=original.status_code)
@@ -498,8 +791,8 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             return response
 
         async def enhance(parsed):
+            nonlocal fetches
             token = query_deadline.set(deadline)
-            fetches = []
             try:
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
                     resolved = await query_worker(
@@ -530,7 +823,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                             async with search_slots:
                                 upstream = await send(request, query, expanded_form, body, search=True)
                                 if upstream.status_code != 200:
-                                    await upstream.aclose()
+                                    await close_upstream(upstream)
                                     raise ValueError("Expanded search failed")
                                 return parse_payload(await buffered(upstream), spec.kind)
                         except Exception:
@@ -569,17 +862,17 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                 await expansion_slots.acquire()
                 admitted = True
                 deadline = time.monotonic() + settings.search_enhancement_timeout_seconds
+                slot_timer = asyncio.get_running_loop().call_later(
+                    settings.search_enhancement_timeout_seconds, release_slot)
             # Authentication always precedes optional work, including local and AI
             # queries. A successful HTTP status alone is insufficient for Subsonic.
-            async with asyncio.timeout(max(0, deadline - time.monotonic()) if eligible else None):
-                original = await send(request, body=body, search=bool(eligible))
+            original = await send(request, body=body, search=bool(eligible))
             if not eligible or original.status_code != 200:
                 return stream_response(original)
             try:
-                async with asyncio.timeout(max(0, deadline - time.monotonic())):
-                    original_body = await original_payload(original)
+                original_body = await original_payload(original)
             except BaseException:
-                await original.aclose()
+                await close_upstream(original)
                 raise
             if isinstance(original_body, Response):
                 return original_body
@@ -587,19 +880,20 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                 parsed = parse_payload(original_body, spec.kind)
             except (ValueError, TypeError, ET.ParseError, DefusedXmlException):
                 return fallback()
-            if time.monotonic() >= deadline:
+            # Once work starts, retain admission until its real workers finish.
+            slot_timer.cancel()
+            if not admitted or time.monotonic() >= deadline:
                 return fallback()
             task = asyncio.create_task(enhance(parsed))
             enhancements.add(task)
 
             def finished(done):
                 enhancements.discard(done)
-                expansion_slots.release()
+                release_slot()
                 if not done.cancelled():
                     done.exception()
 
             task.add_done_callback(finished)
-            admitted = False  # the real task now owns the slot
             try:
                 return await asyncio.wait_for(asyncio.shield(task),
                                               max(0, deadline - time.monotonic()))
@@ -608,13 +902,19 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                 return fallback()
             except asyncio.CancelledError:
                 task.cancel()
+                # HTTP responses already being read must finish cancellation
+                # cleanup before the disconnected waiter exits. Local workers
+                # still retain their slot independently via the owning task.
+                for fetch_task in fetches:
+                    fetch_task.cancel()
+                await wait_for_cleanup(asyncio.gather(*fetches, return_exceptions=True))
                 raise
         except (httpx.HTTPError, ValueError, TimeoutError):
             log.warning("Upstream request failed")
             return Response("Upstream unavailable", status_code=502)
         finally:
-            if admitted:
-                expansion_slots.release()
+            if task is None or task.done():
+                release_slot()
 
     return app
 

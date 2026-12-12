@@ -6,8 +6,11 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlsplit
+
+from app.search_backend import _backend_factory
 
 
 def _extra_body(raw):
@@ -89,8 +92,20 @@ def _extra_headers(raw):
         raise ValueError(error) from None
 
 
+DEFAULT_STRIPPED_AUTH_HEADERS = ("remote-user", "x-forwarded-user", "x-auth-request-user")
+
+
+def _boolean(raw):
+    value = raw.strip().lower()
+    if value not in {"true", "false", "1", "0", "yes", "no"}:
+        raise ValueError("READYZ_EXPOSE_DETAILS must be true/false/1/0/yes/no")
+    return value in {"true", "1", "yes"}
+
+
 @dataclass(frozen=True)
 class Settings:
+    strip_auth_headers: tuple[str, ...] = DEFAULT_STRIPPED_AUTH_HEADERS
+    readyz_expose_details: bool = False
     navidrome_url: str = "http://127.0.0.1:14533"
     navidrome_user: str = field(default="", repr=False)
     navidrome_password: str = field(default="", repr=False)
@@ -123,8 +138,17 @@ class Settings:
     ai_alias_failure_backoff_seconds: float = 15.0
     ai_alias_min_local_hits: int = 3
     ai_alias_cache_path: str = "/data/ai_alias_cache.db"
+    search_backend: str = "sqlite"
+    native_search_mode: str = "legacy"
+    native_search_entity_allowlist: tuple[str, ...] = ()
 
     def __post_init__(self):
+        _backend_factory(self.search_backend)
+        if self.native_search_mode not in {"legacy", "ids", "passthrough"}:
+            raise ValueError("NATIVE_SEARCH_MODE must be legacy, ids or passthrough")
+        if any(kind not in {"song", "album", "artist"}
+               for kind in self.native_search_entity_allowlist):
+            raise ValueError("NATIVE_SEARCH_ENTITY_ALLOWLIST must contain song,album,artist")
         if self.ai_alias_wire_api not in {"chat_completions", "responses"}:
             raise ValueError("AI_ALIAS_WIRE_API must be chat_completions or responses")
         object.__setattr__(self, "ai_alias_extra_headers",
@@ -172,9 +196,18 @@ class Settings:
             raise ValueError("AI_ALIAS_MODEL must not be blank")
         if not self.ai_alias_cache_path.strip() or self.ai_alias_cache_path == ":memory:":
             raise ValueError("AI_ALIAS_CACHE_PATH must be a persistent SQLite file")
-        from pathlib import Path
-
-        if Path(self.ai_alias_cache_path).resolve() == Path(self.index_db_path).resolve():
+        index_path = Path(self.index_db_path).resolve()
+        if self.navidrome_db_path:
+            navidrome_path = Path(self.navidrome_db_path).resolve()
+            same_file = navidrome_path == index_path
+            if not same_file:
+                try:
+                    same_file = navidrome_path.samefile(index_path)
+                except FileNotFoundError:
+                    pass
+            if same_file:
+                raise ValueError("NAVIDROME_DB_PATH must differ from INDEX_DB_PATH")
+        if Path(self.ai_alias_cache_path).resolve() == index_path:
             raise ValueError("AI_ALIAS_CACHE_PATH must differ from INDEX_DB_PATH")
 
     @classmethod
@@ -185,7 +218,12 @@ class Settings:
             # empty values fall back, as with Compose's ${VAR:-default}.
             return raw if raw is not None and raw.strip() else str(default)
 
+        strip_headers = tuple(dict.fromkeys(
+            name.strip().lower() for name in value("STRIP_AUTH_HEADERS", "").split(",")
+            if name.strip())) or DEFAULT_STRIPPED_AUTH_HEADERS
         return cls(
+            strip_auth_headers=strip_headers,
+            readyz_expose_details=_boolean(value("READYZ_EXPOSE_DETAILS", "false")),
             navidrome_url=value("NAVIDROME_URL", cls.navidrome_url),
             navidrome_user=value("NAVIDROME_USER", cls.navidrome_user),
             navidrome_password=value("NAVIDROME_PASSWORD", cls.navidrome_password),
@@ -194,6 +232,11 @@ class Settings:
             max_search_results=int(value("MAX_SEARCH_RESULTS", cls.max_search_results)),
             max_query_variants=int(value("MAX_QUERY_VARIANTS", cls.max_query_variants)),
             index_db_path=value("INDEX_DB_PATH", cls.index_db_path),
+            search_backend=value("SEARCH_BACKEND", cls.search_backend),
+            native_search_mode=value("NATIVE_SEARCH_MODE", cls.native_search_mode),
+            native_search_entity_allowlist=tuple(dict.fromkeys(
+                kind.strip() for kind in value("NATIVE_SEARCH_ENTITY_ALLOWLIST", "").split(",")
+                if kind.strip())),
             custom_aliases_path=value("CUSTOM_ALIASES_PATH", cls.custom_aliases_path),
             max_concurrent_searches=int(value("MAX_CONCURRENT_SEARCHES", cls.max_concurrent_searches)),
             search_enhancement_timeout_seconds=float(value(

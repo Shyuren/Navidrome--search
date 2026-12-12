@@ -197,7 +197,11 @@ async def test_positive_cache_is_revalidated_against_current_library(ai_index, t
 
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("provider_failure", [False, True])
-async def test_ai_proxy_retains_local_results_auth_and_post_form(ai_index, tmp_path, native, provider_failure):
+async def test_ai_proxy_retains_local_results_auth_and_post_form(
+    ai_index, tmp_path, native, provider_failure, monkeypatch,
+):
+    if native:
+        monkeypatch.setenv("NATIVE_SEARCH_MODE", "legacy")
     seed_index(ai_index, [("Unlisted Original", "Foreign Artist", "Soundtrack"),
                           ("Unlisted Original (Live)", "Foreign Artist", "Concert"),
                           ("冷门译名本地版", "Local Artist", "Album")], aliases={})

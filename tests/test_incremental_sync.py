@@ -626,16 +626,20 @@ async def test_empty_scan_resumes_full_checkpoint_and_finishes_cleanup(
     assert offsets(state, "artists") == offsets(state, "albums") == []
     assert offsets(state, "songs") == ([2, 4] if existing_index else [2, 4, 6])
     assert reopened.status()["ready"] is True
-    assert reopened.status()["counts"]["songs"] == (5 if existing_index else 6)
+    assert reopened.status()["counts"]["songs"] == 6
     saved = reopened._database.sync_state()
     assert saved["progress"] is None
-    assert saved["scan"] == {"lastScan": stamp(12), "count": state["scan"]["count"]}
+    # P1 #6: lastScan changed between sync start and end, so cleanup is skipped
+    # and the completed scan marker is withheld until a stable reconciliation.
+    assert saved["scan"] is None
     if existing_index:
-        assert reopened.resolve_query("ceshigequ5") == ["ceshigequ5"]
+        assert "测试歌曲5" in reopened.resolve_query("ceshigequ5")
     with closing(reopened._database.connect()) as connection:
-        assert connection.execute("SELECT DISTINCT generation FROM songs").fetchall() == [
-            (progress["generations"]["songs"],),
-        ]
+        generations = {
+            row[0] for row in connection.execute("SELECT DISTINCT generation FROM songs").fetchall()
+        }
+        assert progress["generations"]["songs"] in generations
+        assert len(generations) == (2 if existing_index else 1)
     assert_integrity(reopened)
 
 

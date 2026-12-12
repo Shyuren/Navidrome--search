@@ -7,16 +7,23 @@ when a sync finishes. Only the serialized writer crosses worker threads.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
+import os
+import re
 import sqlite3
+import stat
+import sys
+import tempfile
 import threading
 import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from functools import lru_cache
 from itertools import groupby, pairwise, zip_longest
 from pathlib import Path
 from uuid import uuid4
@@ -24,6 +31,7 @@ from uuid import uuid4
 from app.query_work import query_deadline, remaining_seconds
 
 _LOGGER = logging.getLogger(__name__)
+INDEX_DB_APPLICATION_ID = 0x4E445358
 _SCHEMA_VERSION = 3
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS index_state (
@@ -123,6 +131,194 @@ _UNREFERENCED_ENTITY = " AND ".join(
 )
 
 
+class ForeignDatabaseError(RuntimeError):
+    """The file cannot be safely identified as an index owned by this app."""
+
+
+_FTS_TABLES = ("entity_fts", "entity_short_fts")
+_V2_REMOVED_COLUMNS = {
+    "index_state": {"last_full_sync", "scan", "watermarks", "aliases_hash"},
+    "artists": {"generation"},
+    "albums": {"generation"},
+    "songs": {"generation"},
+}
+
+
+def _schema_signature(connection: sqlite3.Connection) -> tuple[dict, dict]:
+    # table_list distinguishes real FTS virtual/shadow tables from ordinary
+    # tables with similar names. Include hidden columns and the FTS definitions.
+    definitions = {
+        (kind, name): tuple(re.findall(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\w+|[^\s\w]", sql))
+        for kind, name, sql in connection.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL",
+        )
+    }
+    signature = {
+        name: (kind, without_rowid, strict, tuple(connection.execute(
+            "SELECT * FROM pragma_table_xinfo(?) ORDER BY cid", (name,),
+        )), definitions.get(("table", name)) if kind in {"virtual", "shadow"} else None)
+        for schema, name, kind, _, without_rowid, strict in connection.execute("PRAGMA table_list")
+        if schema == "main" and name != "sqlite_schema"
+    }
+    triggers = {name: sql for (kind, name), sql in definitions.items() if kind == "trigger"}
+    return signature, triggers
+
+
+@lru_cache(maxsize=1)
+def _index_signatures() -> tuple[dict, dict, dict, dict]:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(_SCHEMA)
+        current, triggers = _schema_signature(connection)
+    # c9a75ec is the shipped v2 DDL. Some v2-labelled indexes already use
+    # the complete v3 layout, but missing or extra tables match neither layout.
+    historical = {}
+    for name, (kind, without_rowid, strict, columns, sql) in current.items():
+        if name not in {"sync_progress", "entity_gc"}:
+            historical[name] = (
+                kind, without_rowid, strict,
+                tuple(column for column in columns
+                      if column[1] not in _V2_REMOVED_COLUMNS.get(name, ())), sql,
+            )
+    fts = {
+        name: definition for name, definition in current.items()
+        if definition[0] in {"virtual", "shadow"}
+    }
+    return current, historical, fts, triggers
+
+
+def _fingerprint(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _path_state(path: Path) -> tuple | None:
+    try:
+        info = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ForeignDatabaseError("Index database or sidecar is not a regular file")
+    return _fingerprint(info)
+
+
+def _sidecars(path: Path) -> tuple[Path, Path, Path]:
+    return tuple(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal"))
+
+
+def _require_state(path: Path, fd: int, expected: tuple) -> None:
+    if (_fingerprint(os.fstat(fd)) != expected[0]
+            or tuple(_path_state(file) for file in (path, *_sidecars(path))) != expected):
+        raise ForeignDatabaseError("Index database or sidecar changed during initialization")
+
+
+@contextmanager
+def _open_file(path: Path, *, directory: bool = False):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if directory else os.O_NONBLOCK)
+    fd = os.open(path, flags)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _copy_pinned(fd: int, target: Path, size: int) -> None:
+    with target.open("xb") as stream:
+        for offset in range(0, size, 1024 * 1024):
+            stream.write(os.pread(fd, min(size - offset, 1024 * 1024), offset))
+
+
+@contextmanager
+def _probe_database(path: Path, fd: int, state: tuple):
+    main, wal, shm, journal = state
+    header = os.pread(fd, 100, 0)
+    if len(header) != 100 or header[:16] != b"SQLite format 3\x00" or journal is not None:
+        raise ForeignDatabaseError("Index database lacks a verifiable SQLite header")
+    # immutable=1 safely opens a main file without creating a WAL or modifying
+    # SHM, but it also ignores uncheckpointed frames. Replay those on a copy.
+    if shm is not None:
+        with _open_file(_sidecars(path)[1]) as shm_fd:
+            shm_version = int.from_bytes(os.pread(shm_fd, 4, 0), sys.byteorder)
+            if wal is None or shm[2] < 32768 or shm_version != 3007000:
+                raise ForeignDatabaseError("Index database has an unrecognized SHM file")
+    if wal is not None and wal[2]:
+        with tempfile.TemporaryDirectory(prefix=".index-probe-", dir=path.parent) as directory:
+            snapshot = Path(directory) / "snapshot.db"
+            with _open_file(_sidecars(path)[0]) as wal_fd:
+                wal_header = os.pread(wal_fd, 32, 0)
+                if (len(wal_header) != 32 or wal_header[:4] not in (b"7\x7f\x06\x82", b"7\x7f\x06\x83")
+                        or header[18:20] != b"\x02\x02"):
+                    raise ForeignDatabaseError("Index database has an unrecognized WAL file")
+                _copy_pinned(fd, snapshot, main[2])
+                _copy_pinned(wal_fd, _sidecars(snapshot)[0], wal[2])
+                if _fingerprint(os.fstat(wal_fd)) != wal:
+                    raise ForeignDatabaseError("Index WAL changed during probing")
+            _require_state(path, fd, state)
+            with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as connection:
+                yield connection
+    else:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+            yield connection
+    _require_state(path, fd, state)
+
+
+def _build_empty_index(path: Path) -> None:
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.close(fd)
+    with closing(sqlite3.connect(path)) as connection:
+        if connection.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+            raise sqlite3.DatabaseError("Search index requires SQLite WAL mode")
+        connection.executescript(
+            "BEGIN IMMEDIATE;\n" + _SCHEMA
+            + f"\nPRAGMA application_id={INDEX_DB_APPLICATION_ID};"
+            + f"\nPRAGMA user_version={_SCHEMA_VERSION};\nCOMMIT;"
+        )
+    with _open_file(path) as fd:
+        os.fsync(fd)
+
+
+def _has_only_empty_extension_tables(connection: sqlite3.Connection, shape: dict, current: dict):
+    for name in shape.keys() - current.keys():
+        if shape[name][0] != "table":
+            return False
+        quoted = '"' + name.replace('"', '""') + '"'
+        if connection.execute(f"SELECT 1 FROM main.{quoted} LIMIT 1").fetchone():
+            return False
+    return True
+
+
+def _inspect_index(connection: sqlite3.Connection, *, previously_owned: bool) -> tuple[int, str]:
+    application_id = connection.execute("PRAGMA application_id").fetchone()[0]
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if application_id not in (0, INDEX_DB_APPLICATION_ID):
+        raise ForeignDatabaseError("Database belongs to another application")
+    if version not in (2, _SCHEMA_VERSION) and not (application_id and previously_owned):
+        raise ForeignDatabaseError("Unrecognized index database version")
+    shape, triggers = _schema_signature(connection)
+    current, historical, fts, current_triggers = _index_signatures()
+    current_layout = shape == current and triggers == current_triggers
+    legacy_v2 = version == 2 and (current_layout or (shape == historical and not triggers))
+    if version == _SCHEMA_VERSION and current_layout:
+        action = "open" if application_id else "adopt"
+    elif legacy_v2 or (application_id and triggers.items() <= current_triggers.items() and (
+        (shape.keys() <= current.keys() and all(shape.get(name) == fts[name] for name in fts)
+         and shape.get("entities") == current["entities"]
+         and shape.get("index_state") == current["index_state"])
+        or (previously_owned and all(shape.get(name) == current[name] for name in current)
+            and _has_only_empty_extension_tables(connection, shape, current))
+    )):
+        action = "rebuild"
+    else:
+        raise ForeignDatabaseError("Unrecognized index database schema")
+    if connection.execute("PRAGMA quick_check").fetchone() != ("ok",):
+        raise ForeignDatabaseError("Index database is corrupt")
+    return version, action
+
+
+def _same_inode(path: Path, fd: int) -> None:
+    state = _path_state(path)
+    if state is None or state[:2] != _fingerprint(os.fstat(fd))[:2]:
+        raise ForeignDatabaseError("Index database was replaced during initialization")
+
+
 def _short_token(value: str) -> str:
     # Encode punctuation as well as letters so MATCH always receives a literal
     # token, never FTS syntax. This companion index handles 1/2-character queries
@@ -166,6 +362,7 @@ class IndexDatabase:
         self.path = Path(path)
         self.source_key = source_key
         self._initialized = False
+        self._owned_inode: tuple[int, int] | None = None
         self._initialization_lock = threading.RLock()
         self._local = threading.local()
         self._readers: list[tuple[sqlite3.Connection, threading.Lock]] = []
@@ -202,6 +399,7 @@ class IndexDatabase:
         with self._initialization_lock:
             self._close_readers()
             self._initialized = False
+            self._owned_inode = None
 
     @contextmanager
     def _reader(self):
@@ -256,39 +454,150 @@ class IndexDatabase:
         return result
 
     def initialize(self) -> None:
-        # Existing databases need no traversal, count(*) or in-memory rebuild.
         if self._initialized:
             return
         with self._initialization_lock:
             if self._initialized:
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            connection = self.connect()
-            try:
-                version = connection.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, _SCHEMA_VERSION):
-                    _LOGGER.warning("Search index schema version %d does not match %d; "
-                                    "rebuilding an empty index", version, _SCHEMA_VERSION)
-                    connection.close()
-                    self._close_readers()
-                    for suffix in ("", "-wal", "-shm"):
-                        Path(str(self.path) + suffix).unlink(missing_ok=True)
-                    connection = self.connect()
-                    version = 0
-                if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            path = self.path.parent.resolve() / self.path.name
+            with _open_file(path.parent, directory=True) as directory_fd:
+                fcntl.flock(directory_fd, fcntl.LOCK_EX)
+                state = tuple(_path_state(file) for file in (path, *_sidecars(path)))
+                if state[0] is None:
+                    if any(item is not None for item in state[1:]):
+                        raise ForeignDatabaseError("Index path has sidecars without a main database")
+                    with tempfile.TemporaryDirectory(prefix=".index-build-", dir=path.parent) as tmp:
+                        staged = Path(tmp) / "index.db"
+                        _build_empty_index(staged)
+                        if any(_path_state(file) is not None for file in _sidecars(path)):
+                            raise ForeignDatabaseError("Index sidecars appeared during creation")
+                        try:
+                            os.link(staged, path)  # exclusive even if the path appeared
+                        except FileExistsError as exc:
+                            raise ForeignDatabaseError("Index path appeared during creation") from exc
+                        self._owned_inode = _path_state(staged)[:2]
+                        os.fsync(directory_fd)
+                else:
+                    with _open_file(path) as fd:
+                        _require_state(path, fd, state)
+                        self._initialize_existing(path, fd, state, directory_fd)
+                self._initialized = True
+
+    def _initialize_existing(self, path: Path, fd: int, state: tuple, directory_fd: int) -> None:
+        previously_owned = self._owned_inode == state[0][:2]
+        try:
+            with _probe_database(path, fd, state) as probe:
+                version, action = _inspect_index(probe, previously_owned=previously_owned)
+                wal_mode = os.pread(fd, 2, 18) == b"\x02\x02"
+        except sqlite3.DatabaseError as exc:
+            raise ForeignDatabaseError("Index database could not be verified") from exc
+        if action == "rebuild":
+            _LOGGER.warning("Search index schema version %d does not match %d or has drifted; "
+                            "rebuilding an empty index", version, _SCHEMA_VERSION)
+            self._replace_index(path, fd, state, directory_fd, version, previously_owned)
+            return
+        if action == "adopt" or not wal_mode:
+            uri = path.as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, timeout=15, uri=True)) as connection:
+                _require_state(path, fd, state)
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _same_inode(path, fd)
+                    if _inspect_index(connection, previously_owned=previously_owned) != (
+                        version, action,
+                    ):
+                        raise ForeignDatabaseError("Index database ownership changed before adoption")
+                    _same_inode(path, fd)
+                    connection.execute(f"PRAGMA application_id={INDEX_DB_APPLICATION_ID}")
+                _same_inode(path, fd)
+                if connection.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
                     raise sqlite3.DatabaseError("Search index requires SQLite WAL mode")
-                if version == 0:
+        self._owned_inode = state[0][:2]
+
+    def _replace_index(self, path, fd, state, directory_fd, version, previously_owned) -> None:
+        with tempfile.TemporaryDirectory(prefix=".index-build-", dir=path.parent) as tmp:
+            staging = Path(tmp)
+            staged = staging / "index.db"
+            _build_empty_index(staged)
+            _require_state(path, fd, state)
+            self._close_readers()
+            _same_inode(path, fd)
+            state = tuple(_path_state(file) for file in (path, *_sidecars(path)))
+            with _probe_database(path, fd, state) as probe:
+                if _inspect_index(probe, previously_owned=previously_owned) != (version, "rebuild"):
+                    raise ForeignDatabaseError("Index database ownership changed before rebuild")
+
+            # Obtain SQLite's exclusive lock as well as the directory lock.
+            # This ensures an independently open WAL snapshot blocks replacement.
+            uri = path.as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, timeout=0, uri=True)) as connection:
+                _require_state(path, fd, state)
+                connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+                connection.execute("BEGIN EXCLUSIVE")
+                _same_inode(path, fd)
+                if _inspect_index(connection, previously_owned=previously_owned) != (
+                    version, "rebuild",
+                ):
+                    raise ForeignDatabaseError("Index database ownership changed before rebuild")
+                connection.rollback()
+                if connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise ForeignDatabaseError("Index WAL could not be safely checkpointed")
+                _same_inode(path, fd)
+
+            final = tuple(_path_state(file) for file in (path, *_sidecars(path)))
+            _require_state(path, fd, final)
+            wal, shm, journal = final[1:]
+            if (journal is not None or (wal is not None and wal[2] != 0)
+                    or (shm is not None and (state[2] is None or shm[:2] != state[2][:2]))):
+                raise ForeignDatabaseError("Index sidecars changed during checkpoint")
+            replacement = _path_state(staged)[:2]
+            if previously_owned:
+                # Keep a recoverable link until retiring the cache names and
+                # installing the replacement under the directory lock.
+                backup = staging / "previous.db"
+                files = (path, *_sidecars(path)[:2])
+                backups = (backup, *_sidecars(backup)[:2])
+                for filename, saved, info in zip(files, backups, final, strict=False):
+                    if info is not None:
+                        os.link(filename, saved, follow_symlinks=False)
+                original = tuple(_path_state(file) for file in (path, *_sidecars(path)))
+                _require_state(path, fd, original)
+                if any((after and after[:4]) != (before and before[:4])
+                       for after, before in zip(original, final, strict=True)):
+                    raise ForeignDatabaseError("Index changed before retiring the old file")
+                try:
+                    for filename, expected in zip(files, original, strict=False):
+                        if _path_state(filename) != expected:
+                            raise ForeignDatabaseError("Index file changed during rebuild")
+                        filename.unlink(missing_ok=expected is None)
+                    os.link(staged, path)
+                except BaseException:
+                    for filename, saved in zip(files, backups, strict=True):
+                        if saved.exists() and _path_state(filename) is None:
+                            os.link(saved, filename)
+                    raise
+            else:
+                # Take custody of the original before checking its identity.
+                # link() will never replace a file arriving at the public name.
+                original = staging / "previous.db"
+                os.rename(path, original)
+                try:
+                    _same_inode(original, fd)
+                    if any(_path_state(file) is not None for file in _sidecars(path)):
+                        raise ForeignDatabaseError("Index sidecar reappeared during rebuild")
+                    os.link(staged, path)
+                except BaseException:
                     try:
-                        connection.executescript(
-                            "BEGIN IMMEDIATE;\n" + _SCHEMA
-                            + f"\nPRAGMA user_version={_SCHEMA_VERSION};\nCOMMIT;"
-                        )
-                    except BaseException:
-                        connection.rollback()
-                        raise
-            finally:
-                connection.close()
-            self._initialized = True
+                        os.link(original, path, follow_symlinks=False)
+                    except FileExistsError:
+                        # Preserve the displaced file when another process now owns the name.
+                        recovery = path.with_name(f".{path.name}.recovery-{uuid4().hex}")
+                        os.rename(original, recovery)
+                        os.fsync(directory_fd)
+                    raise
+            self._owned_inode = replacement
+            os.fsync(directory_fd)
 
     def _state(self, connection: sqlite3.Connection) -> dict:
         row = connection.execute(

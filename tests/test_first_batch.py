@@ -598,40 +598,56 @@ async def test_stream_failure_records_only_safe_type_and_closes(caplog):
 
 
 @pytest.mark.parametrize('phase', ['headers', 'body'])
-async def test_original_request_is_inside_search_total_deadline(phase):
+async def test_slow_original_outlives_enhancement_budget_without_replay_or_slot_leak(phase):
     closed = asyncio.Event()
+    calls = []
+    payload = json.dumps(subsonic([{'id': 'original'}])).encode()
 
     class Slow(httpx.AsyncByteStream):
         async def __aiter__(self):
-            while True:
-                await asyncio.sleep(.01)
-                yield b' '
+            await asyncio.sleep(.1)
+            yield payload
 
         async def aclose(self):
             closed.set()
 
     async def upstream(request):
-        if phase == 'headers':
-            await asyncio.Event().wait()
-        return httpx.Response(200, stream=Slow())
+        calls.append(request)
+        if len(calls) == 1:
+            if phase == 'headers':
+                await asyncio.sleep(.1)
+                return reply(payload)
+            return httpx.Response(200, stream=Slow())
+        return reply(subsonic([{'id': request.url.params['query']}]))
 
-    async with client_for(upstream, search_enhancement_timeout_seconds=.05) as client:
-        start = time.monotonic()
-        response = await client.get('/rest/search3?query=qt')
-        assert response.status_code == 502  # no complete original exists to fall back to
-        assert time.monotonic() - start < .5
-    if phase == 'body':
-        assert closed.is_set()
+    async with client_for(upstream, search_enhancement_timeout_seconds=.05,
+                          max_concurrent_searches=1) as client:
+        response = await asyncio.wait_for(client.get('/rest/search3?query=qt'), 1)
+        assert response.status_code == 200
+        assert response.content == payload
+        assert len(calls) == 1
+        if phase == 'body':
+            assert closed.is_set()
+        second = await client.get('/rest/search3?query=qt')
+        songs = second.json()['subsonic-response']['searchResult3']['song']
+        assert {song['id'] for song in songs} == {'qt', '晴天', '紅豆'}
+
+
+@pytest.mark.parametrize('endpoint,params,term,reuse', [
+    ('/rest/search', [('query', 'qt'), ('offset', '0'), ('count', '5000')], 'qt', True),
+    ('/rest/search', [('query', 'qt'), ('offset', '1'), ('count', '5000')], 'qt', False),
+])
+def test_native_and_legacy_reuse_keeps_exact_windows(endpoint, params, term, reuse):
+    spec = detect_search(endpoint, 'GET', params, None)
+    assert spec.can_reuse_original(term, 5000) is reuse
 
 
 @pytest.mark.parametrize('endpoint,params,term,reuse', [
     ('/api/song', [('title', 'qt'), ('_start', '0'), ('_end', '5000')], 'qt', True),
     ('/api/song', [('title', 'qt'), ('_start', '0'), ('_end', '20')], 'qt', False),
     ('/api/song', [('title', 'qt'), ('_start', '0'), ('_end', '5000')], 'other', False),
-    ('/rest/search', [('query', 'qt'), ('offset', '0'), ('count', '5000')], 'qt', True),
-    ('/rest/search', [('query', 'qt'), ('offset', '1'), ('count', '5000')], 'qt', False),
 ])
-def test_native_and_legacy_reuse_keeps_exact_windows(endpoint, params, term, reuse):
+def test_native_legacy_compatibility_reuse_windows(endpoint, params, term, reuse):
     spec = detect_search(endpoint, 'GET', params, None)
     assert spec.can_reuse_original(term, 5000) is reuse
 

@@ -259,7 +259,7 @@ async def test_readyz_reports_reused_index_without_upstream(library, index, path
     def unavailable(request):
         pytest.fail("Readiness must not request upstream")
 
-    async with client_for(unavailable, indexer=index) as client:
+    async with client_for(unavailable, indexer=index, readyz_expose_details=True) as client:
         response = await client.get(path)
         assert response.status_code == 200
         assert response.json() == index.status()
@@ -300,7 +300,7 @@ async def test_unusable_or_uninitialized_database_keeps_liveness_local(tmp_path,
     path = tmp_path / "index.db"
     path.write_bytes(contents)
     index = SearchIndexer("http://navidrome", db_path=path)
-    async with client_for(lambda request: reply(b"original"), indexer=index) as client:
+    async with client_for(lambda request: reply(b"original"), indexer=index, readyz_expose_details=True) as client:
         assert (await client.get("/healthz")).json() == {"status": "ok"}
         response = await client.get("/readyz")
         assert response.status_code == 503

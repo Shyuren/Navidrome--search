@@ -386,6 +386,18 @@ class SearchIndexer:
         self._refresh_lock = asyncio.Lock()
         self._sync_status = "idle"
 
+    async def build_catalog(self, *, client=None, checkpoint=None):
+        """Explicit v5 build entry; legacy query expansion keeps its own index."""
+        from app.catalog_build import build_catalog
+        from app.config import Settings
+
+        return await build_catalog(Settings(
+            navidrome_url=self.base_url, navidrome_user=self.username,
+            navidrome_password=self.password, index_db_path=str(self._database.path),
+            navidrome_db_path=str(self.navidrome_db_path) if self.navidrome_db_path else "",
+            sync_page_size=self.page_size,
+        ), client=client, checkpoint=checkpoint)
+
     @staticmethod
     def _load_aliases(custom_path: Path | None = None) -> dict[str, dict[str, tuple[str, ...]]]:
         groups: dict[str, dict[str, list[str]]] = {
@@ -559,6 +571,10 @@ class SearchIndexer:
                         _LOGGER.info("Search index unchanged; skipping synchronization")
                         return
                     source = self._source or self._local_source() or await self._http_source(client)
+                    # begin() persists immediately: resume Subsonic before a native attempt
+                    # can replace its durable cursor.
+                    if (state["progress"] or {}).get("backend") == "subsonic" and self._source is None:
+                        source = SubsonicApiSource(self, client)
                     full = (not state["ready"] or due or scan is None
                             or source.name != "navidrome")
                     writer = IndexWriter(self._database, lambda kind, value: _variants(value))
@@ -585,17 +601,20 @@ class SearchIndexer:
                         end_scan = await self._scan_status(client)
                         if end_scan is None:
                             raise IndexerError("Upstream scan unavailable after synchronization; retrying")
-                        if end_scan["count"] != scan["count"]:
+                        if end_scan != scan:
                             # Publish the traversal, but keep unseen rows until a
                             # stable full reconciliation. No completed marker means
                             # the next refresh must fetch changes using our watermarks.
                             writer.progress["skip_generation_cleanup"] = True
                             writer.progress["scan"] = None
-                            _LOGGER.warning("Upstream song count changed during synchronization; "
+                            _LOGGER.warning("Upstream scan marker changed during synchronization; "
                                             "publishing index without generation cleanup, "
                                             "next refresh will synchronize changes")
                         else:
                             writer.progress["scan"] = end_scan
+                    # An incomplete full traversal must retry without a successful scan marker.
+                    if writer.progress.get("skip_generation_cleanup"):
+                        writer.progress["scan"] = None
                     # Enumeration completed: only now can safe cleanup begin.
                     writer.progress["enumerated"] = True
                     await _worker(writer.commit_batch)
@@ -642,7 +661,11 @@ class SearchIndexer:
             artist_name = _text(artist.get("name")) or _text(artist_ref.get("name"))
             await _worker(writer.add_artist, artist_id, artist_name)
             album_refs = {}
-            for album in _complete_children(artist, "album", "albumCount", self._warnings):
+            album_children = _complete_children(artist, "album", "albumCount", self._warnings)
+            if (type(artist.get("albumCount")) is int
+                    and len(album_children) < artist["albumCount"]):
+                writer.progress["skip_generation_cleanup"] = True
+            for album in album_children:
                 try:
                     album_refs[_identifier(album.get("id"), "album")] = album
                 except IndexerError:
@@ -659,6 +682,9 @@ class SearchIndexer:
                 album_artist = _text(album.get("artist")) or artist_name
                 await _worker(writer.add_album, album_id, album_name, album_artist)
                 records = _complete_children(album, "song", "songCount", self._warnings)
+                if (type(album.get("songCount")) is int
+                        and len(records) < album["songCount"]):
+                    writer.progress["skip_generation_cleanup"] = True
                 start = resume[2] if (artist_offset, album_offset) == resume[:2] else 0
                 size = min(self.page_size, _WRITE_BATCH_SIZE)
                 for offset in range(start, len(records), size):

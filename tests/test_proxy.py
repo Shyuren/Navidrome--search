@@ -148,32 +148,34 @@ async def test_default_xml_and_post_form_expansion():
     assert all(form["songOffset"] == ["0"] for form in calls[1:])
 
 
+
 @pytest.mark.parametrize("use_filter", [False, True])
 async def test_native_search_preserves_filters_and_repaginates(use_filter):
+    from tests.test_t06_native_ids import ids_client, response, rows
+
     seen = []
 
     def handler(request):
         params = request.url.params
+        seen.append(params)
         assert request.headers["x-nd-authorization"] == "Bearer jwt"
         assert params["starred"] == "true"
-        term = json.loads(params["filter"])["title"] if use_filter else params["title"]
+        assert params.get_list("id") == ["a", "b", "c"]
+        assert params["_start"] == "0" and params["_end"] == "3"
+        assert "title" not in params
         if use_filter:
-            assert json.loads(params["filter"])["album_id"] == "album-1"
-        seen.append(dict(params))
-        songs = {"qt": [{"id": "1", "title": "Zed"}],
-                 "晴天": [{"id": "2", "title": "Alpha"}],
-                 "紅豆": [{"id": "3", "title": "Beta"}]}[term]
-        return reply(songs, headers=[("x-total-count", "99")])
+            assert json.loads(params["filter"]) == {"album_id": "album-1"}
+        return response([rows("song")[1], rows("song")[2], rows("song")[0]])
 
     params = {"_start": "1", "_end": "2", "_sort": "title", "_order": "ASC", "starred": "true"}
     params.update({"filter": json.dumps({"title": "qt", "album_id": "album-1"})}
                   if use_filter else {"title": "qt"})
-    async with client_for(handler) as client:
-        response = await client.get("/api/song", params=params,
-                                    headers={"x-nd-authorization": "Bearer jwt"})
-    assert response.json() == [{"id": "3", "title": "Beta"}]
-    assert response.headers["x-total-count"] == "3"
-    assert all(params["_start"] == "0" for params in seen[1:])
+    async with ids_client(handler) as (client, _, _):
+        result = await client.get("/api/song", params=params,
+                                  headers={"x-nd-authorization": "Bearer jwt"})
+    assert result.json() == [rows("song")[2]]
+    assert result.headers["x-total-count"] == "3"
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize("failure", ["http", "protocol", "malformed", "timeout"])

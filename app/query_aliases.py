@@ -59,6 +59,69 @@ def _lookup(groups):
     return lookup
 
 
+def bind_catalog_aliases(connection, catalog_version, custom_path=None):
+    """Bind dictionary proposals only after reconciling actual catalog names.
+
+    Ambiguous same-name IDs stay pending. Work/meme entries remain directional;
+    none of these proposals changes an entity's own name-to-lexeme references.
+    """
+    from app.catalog_schema import MAX_FORM_LENGTH, MAX_FORMS_PER_NAME, NORMALIZER_VERSION
+
+    paths = [Path(__file__).with_name("aliases.json"),
+             Path(__file__).with_name("work_aliases.json")]
+    if custom_path:
+        paths.append(Path(custom_path))
+    groups = load_groups(paths)
+
+    def targets(kind, names):
+        found = set()
+        for name in names:
+            found.update(row[0] for row in connection.execute("""
+                SELECT e.upstream_id FROM lexeme l
+                JOIN entity_lexeme el ON el.lexeme_id=l.pk
+                JOIN catalog_entity e ON e.pk=el.entity_pk
+                WHERE l.key=? AND e.kind=? AND e.missing=0
+                """, (f"{NORMALIZER_VERSION}:{_normalize(name)}", kind)))
+        return found
+
+    def bind(kind, names, candidates):
+        if len(candidates) != 1:
+            for name in names:
+                connection.execute("INSERT OR IGNORE INTO alias_pending VALUES(?,?,?)",
+                                   (kind, name, "ambiguous" if candidates else "absent"))
+            return
+        target = next(iter(candidates))
+        for name in names:
+            forms = tuple(dict.fromkeys(form[:MAX_FORM_LENGTH] for form in _variants(name)))
+            key = f"{NORMALIZER_VERSION}:alias:{_normalize(name)}"
+            connection.execute("INSERT OR IGNORE INTO lexeme(key) VALUES(?)",
+                               (key,))
+            lexeme = connection.execute("SELECT pk FROM lexeme WHERE key=?",
+                                        (key,)).fetchone()[0]
+            for form in forms[:MAX_FORMS_PER_NAME]:
+                inserted = connection.execute("""INSERT OR IGNORE INTO lexeme_form
+                    (lexeme_id,form_type,form) VALUES(?,'alias',?) RETURNING pk""",
+                    (lexeme, form)).fetchone()
+                if inserted:
+                    connection.execute("INSERT INTO lexeme_trigram(rowid,form,lexeme_id) "
+                                       "VALUES(?,?,?)", (inserted[0], form, lexeme))
+                form_id = connection.execute("SELECT pk FROM lexeme_form "
+                                             "WHERE lexeme_id=? AND form=?",
+                                             (lexeme, form)).fetchone()[0]
+                connection.execute("""INSERT OR IGNORE INTO alias_target
+                    (form_id,target_kind,target_id,catalog_version) VALUES(?,?,?,?)""",
+                    (form_id, kind, target, catalog_version))
+
+    for plural in KINDS:
+        kind = plural[:-1]
+        for canonical, alternatives in groups[plural].items():
+            names = tuple(dict.fromkeys((canonical, *alternatives)))
+            bind(kind, names, targets(kind, names))
+    for trigger, names in groups["song_queries"].items():
+        for name in names:
+            bind("song", (trigger,), targets("song", (name,)))
+
+
 class QueryAliases:
     def __init__(self, custom_path=None, *, builtin_path=None, builtin_queries_path=None):
         self.builtin_path = builtin_path or Path(__file__).with_name("aliases.json")

@@ -15,7 +15,7 @@ services:
   proxy:
     build: .
     ports:
-      - "${PROXY_BIND:-0.0.0.0}:4534:4534"
+      - "${PROXY_BIND:-127.0.0.1}:4534:4534"
     environment:
       NAVIDROME_URL: http://navidrome:4533
       NAVIDROME_USER: ${NAVIDROME_USER:-}
@@ -25,6 +25,8 @@ services:
       SYNC_PAGE_DELAY_MS: ${SYNC_PAGE_DELAY_MS:-0}
       FULL_RECONCILE_HOURS: ${FULL_RECONCILE_HOURS:-24}
       NAVIDROME_DB_PATH: ${NAVIDROME_DB_PATH:-}
+      STRIP_AUTH_HEADERS: ${STRIP_AUTH_HEADERS:-remote-user,x-forwarded-user,x-auth-request-user}
+      READYZ_EXPOSE_DETAILS: ${READYZ_EXPOSE_DETAILS:-false}
       REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-60}
       INDEX_DB_PATH: ${INDEX_DB_PATH:-/data/search_index.db}
       MAX_QUERY_VARIANTS: ${MAX_QUERY_VARIANTS:-8}

@@ -193,11 +193,22 @@ async def test_large_post_form_passes_through_once(monkeypatch):
     assert bodies == [b"query=qt&extra=large"]
 
 
-async def test_native_json_filter_remains_supported():
-    async def handler(request):
-        term = json.loads(request.url.params["_filter"])["title"]
-        return reply([{"id": term, "title": term}])
 
-    async with client_for(handler) as client:
-        response = await client.get("/api/song", params={"_filter": '{"title":"qt"}'})
-    assert {song["id"] for song in response.json()} == {"qt", "晴天", "紅豆"}
+async def test_native_json_filter_remains_supported():
+    from tests.test_t06_native_ids import ids_client, response
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        assert json.loads(request.url.params["_filter"]) == {"starred": True}
+        assert request.url.params.get_list("id") == ["a", "b", "c"]
+        return response([{"id": value, "title": "晴天"} for value in ("a", "b", "c")])
+
+    async with ids_client(handler) as (client, catalog, _):
+        result = await client.get("/api/song", params={
+            "_filter": '{"title":"qt","starred":true}',
+        })
+    assert catalog.calls[0].query == "qt"
+    assert {song["id"] for song in result.json()} == {"a", "b", "c"}
+    assert len(calls) == 1

@@ -1,0 +1,101 @@
+{
+  "source": "mock",
+  "navidrome_version": "0.64.2",
+  "web_version": "bundled Navidrome 0.64.2 Web UI (mock contract; not captured live)",
+  "text_field": "name",
+  "semantics": {
+    "default_window": [
+      0,
+      20
+    ],
+    "interval": "half-open",
+    "stock_sort": "name",
+    "stock_order": "ASC",
+    "explicit_relevance": "proxy-only",
+    "id_filter": "union intersect caller ACL",
+    "library_acl": "mock only; live verification required before enablement"
+  },
+  "request": {
+    "method": "GET",
+    "path": "/api/album",
+    "query": [
+      [
+        "id",
+        "a"
+      ],
+      [
+        "id",
+        "b"
+      ],
+      [
+        "id",
+        "c"
+      ],
+      [
+        "_start",
+        "0"
+      ],
+      [
+        "_end",
+        "3"
+      ]
+    ],
+    "headers": {
+      "X-ND-Authorization": "Bearer caller-A",
+      "Cookie": "session=A"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": [
+      [
+        "X-Total-Count",
+        "3"
+      ],
+      [
+        "X-ND-Authorization",
+        "Bearer mock-refresh"
+      ],
+      [
+        "Set-Cookie",
+        "session=mock-refreshed; HttpOnly"
+      ],
+      [
+        "Set-Cookie",
+        "refresh=mock-refreshed; HttpOnly"
+      ]
+    ],
+    "body": [
+      {
+        "id": "a",
+        "name": "Zed",
+        "starred": true,
+        "playCount": 7,
+        "rating": 5,
+        "extension": {
+          "caller": "A"
+        }
+      },
+      {
+        "id": "b",
+        "name": "Alpha",
+        "starred": true,
+        "playCount": 8,
+        "rating": 5,
+        "extension": {
+          "caller": "A"
+        }
+      },
+      {
+        "id": "c",
+        "name": "Beta",
+        "starred": true,
+        "playCount": 9,
+        "rating": 5,
+        "extension": {
+          "caller": "A"
+        }
+      }
+    ]
+  }
+}

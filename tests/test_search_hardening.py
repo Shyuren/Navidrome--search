@@ -136,6 +136,26 @@ async def test_quoted_queries_resolve_unquoted_but_preserve_original_request(
     index = RecordingIndex()
     raw_query = '  " qt "  '
 
+    if path.startswith("/api/"):
+        from tests.test_t06_native_ids import ids_client
+        from tests.test_t06_native_ids import response as native_response
+
+        def native_handler(request):
+            calls.append(request)
+            assert not {field, "q", "query"}.intersection(request.url.params)
+            if container:
+                assert field not in json.loads(request.url.params[container])
+            assert request.url.params.get_list("id") == ["a", "b", "c"]
+            return native_response([{"id": "a", field: "晴天"}])
+
+        data = {container: json.dumps({field: raw_query})} if container else {field: raw_query}
+        async with ids_client(native_handler) as (client, catalog, _):
+            result = await client.get(path, params=data)
+        assert result.status_code == 200
+        assert catalog.calls[0].query == "qt"
+        assert len(calls) == 1
+        return
+
     async def handler(request):
         values = dict(request.url.params)
         values.update({key: value[-1] for key, value in
