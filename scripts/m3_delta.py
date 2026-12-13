@@ -7,7 +7,7 @@ import math
 import os
 import sqlite3
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 
 import httpx
 
@@ -57,6 +57,11 @@ class _DBWake:
         return changed
 
 
+def _write(control, operation, *args):
+    with control.write_lock() if control else nullcontext():
+        return operation(*args)
+
+
 async def _round(builder, checkpoint, kind, started, poll_wait):
     deadline = started + (10 if kind == "db" else 60)
     delta = await scan_delta(builder.source, checkpoint, deadline)
@@ -99,7 +104,7 @@ def _forbidden(error):
     return False
 
 
-async def run_delta(argv=None, *, source_factory=_source, online_pool=None):
+async def run_delta(argv=None, *, source_factory=_source, online_pool=None, control=None):
     """Run with a private client and no allocations when the feature is disabled."""
     enabled = os.getenv("M3_DELTA_ENABLED", "false").strip().lower() or "false"
     if enabled in {"false", "0", "no", "off"}:
@@ -117,13 +122,21 @@ async def run_delta(argv=None, *, source_factory=_source, online_pool=None):
     if args.rounds is not None and args.rounds < 30:
         parser.error("--rounds requires at least 30 samples")
     settings = Settings.from_env()
+    if os.getenv("M4_STATE_DIR") and control is None:
+        raise RuntimeError("Managed delta requires coordinator ownership")
+    if control is not None:
+        from dataclasses import replace
+
+        settings = replace(settings, search_backend="sqlite")
     period = min(72, max(24, settings.full_reconcile_hours)) * 3600
     limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
     async with httpx.AsyncClient(limits=limits, trust_env=False, timeout=30) as client:
         source = source_factory(settings, client=client)
         builder = create_builder(settings, source=source)
+        if control is not None:
+            builder.backend.publication_lock = control.write_lock
         kind = builder.source_kind
-        checkpoint = await asyncio.to_thread(recover_delta, builder.backend)
+        checkpoint = await asyncio.to_thread(_write, control, recover_delta, builder.backend)
         samples = []
         result = 0
         with ExitStack() as resources:
@@ -148,6 +161,8 @@ async def run_delta(argv=None, *, source_factory=_source, online_pool=None):
                             # without a supported delta index cannot trigger one every poll.
                             next_reconciliation = started + 300
                             builder = create_builder(settings, source=source)
+                            if control is not None:
+                                builder.backend.publication_lock = control.write_lock
                             await builder.build()
                             checkpoint = builder.backend.delta_checkpoint()
                             reason = None

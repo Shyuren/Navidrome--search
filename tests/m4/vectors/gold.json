@@ -1,0 +1,1948 @@
+{
+  "fixed": [
+    {
+      "case_id": "typo-title",
+      "query": "周结伦 晴天",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "typo",
+      "tags": [
+        "fixed",
+        "combined"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "qt": {
+          "grade": 3,
+          "group": "studio"
+        },
+        "qt-reissue": {
+          "grade": 3,
+          "group": "studio"
+        },
+        "qt-cover": {
+          "grade": 1
+        },
+        "qt-inst": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "qt",
+          "qt-reissue"
+        ],
+        "spans": [
+          "周结伦",
+          "晴天"
+        ],
+        "before": [
+          [
+            "qt",
+            "qt-cover"
+          ],
+          [
+            "qt",
+            "qt-inst"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "initials-title",
+      "query": "zjl qt",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "initials",
+      "tags": [
+        "fixed",
+        "combined"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "qt": {
+          "grade": 3,
+          "group": "studio"
+        },
+        "qt-reissue": {
+          "grade": 3,
+          "group": "studio"
+        },
+        "qt-cover": {
+          "grade": 1
+        },
+        "qt-inst": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "qt",
+          "qt-reissue"
+        ],
+        "spans": [
+          "zjl",
+          "qt"
+        ],
+        "before": [
+          [
+            "qt",
+            "qt-cover"
+          ],
+          [
+            "qt",
+            "qt-inst"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "mixed-artist",
+      "query": "zhoujie伦",
+      "kind": "artist",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "mixed",
+      "tags": [
+        "fixed"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "jay": {
+          "grade": 3
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "jay"
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "mixed-song",
+      "query": "zhoujie伦",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "mixed",
+      "tags": [
+        "fixed",
+        "representative"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "qt": {
+          "grade": 3
+        },
+        "yq": {
+          "grade": 2
+        },
+        "qt-cover": {
+          "grade": 0
+        }
+      },
+      "ordering_assertions": {
+        "first_page": [
+          "qt",
+          "yq"
+        ],
+        "main_artist": "jay"
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "initials-artist",
+      "query": "zjl",
+      "kind": "artist",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "initials",
+      "tags": [
+        "fixed",
+        "short"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "jay": {
+          "grade": 3
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "jay"
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "initials-song",
+      "query": "zjl",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "initials",
+      "tags": [
+        "fixed",
+        "representative"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "qt": {
+          "grade": 3
+        },
+        "yq": {
+          "grade": 2
+        },
+        "qt-cover": {
+          "grade": 0
+        }
+      },
+      "ordering_assertions": {
+        "first_page": [
+          "qt",
+          "yq"
+        ],
+        "main_artist": "jay"
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "pinyin-title",
+      "query": "qingtian",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "pinyin",
+      "tags": [
+        "fixed",
+        "homonym"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "qt": {
+          "grade": 3,
+          "group": "studio"
+        },
+        "qt-reissue": {
+          "grade": 3,
+          "group": "studio"
+        },
+        "qt-other": {
+          "grade": 2,
+          "group": "other"
+        },
+        "24hr Supermarket": {
+          "grade": 0
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "qt",
+          "qt-reissue"
+        ],
+        "exclude_top3": [
+          "24hr Supermarket"
+        ],
+        "distinct": [
+          [
+            "qt",
+            "qt-other"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "literal-title",
+      "query": "晴天",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "literal",
+      "tags": [
+        "fixed",
+        "short",
+        "homonym"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "qt": {
+          "grade": 3,
+          "group": "studio"
+        },
+        "qt-reissue": {
+          "grade": 3,
+          "group": "studio"
+        },
+        "qt-other": {
+          "grade": 2,
+          "group": "other"
+        },
+        "24hr Supermarket": {
+          "grade": 0
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "qt",
+          "qt-reissue"
+        ],
+        "exclude_top3": [
+          "24hr Supermarket"
+        ],
+        "distinct": [
+          [
+            "qt",
+            "qt-other"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "nocturne-song",
+      "query": "十一月的萧邦 夜曲",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "literal",
+      "tags": [
+        "fixed",
+        "album"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "yq": {
+          "grade": 3
+        },
+        "yq-live": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "yq"
+        ],
+        "before": [
+          [
+            "yq",
+            "yq-live"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "nocturne-album",
+      "query": "十一月的萧邦 夜曲",
+      "kind": "album",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "literal",
+      "tags": [
+        "fixed",
+        "album"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "chopin": {
+          "grade": 3
+        },
+        "compilation": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "chopin"
+        ],
+        "before": [
+          [
+            "chopin",
+            "compilation"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "traditional-song",
+      "query": "十一月的蕭邦 夜曲",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "traditional",
+      "tags": [
+        "fixed",
+        "album"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "yq": {
+          "grade": 3
+        },
+        "yq-live": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "yq"
+        ],
+        "before": [
+          [
+            "yq",
+            "yq-live"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "traditional-album",
+      "query": "十一月的蕭邦 夜曲",
+      "kind": "album",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "traditional",
+      "tags": [
+        "fixed",
+        "album"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "chopin": {
+          "grade": 3
+        },
+        "compilation": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "chopin"
+        ],
+        "before": [
+          [
+            "chopin",
+            "compilation"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "jay-prefix",
+      "query": "jay",
+      "kind": "artist",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "prefix",
+      "tags": [
+        "fixed",
+        "short"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "jay": {
+          "grade": 3
+        },
+        "Michael Jay": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "jay"
+        ],
+        "before": [
+          [
+            "jay",
+            "Michael Jay"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "jay-alias",
+      "query": "Jay Chou",
+      "kind": "artist",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "long_tail",
+      "tags": [
+        "fixed",
+        "translation"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "jay": {
+          "grade": 3
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "jay"
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "jay-traditional",
+      "query": "周杰倫",
+      "kind": "artist",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "traditional",
+      "tags": [
+        "fixed"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "jay": {
+          "grade": 3
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "jay"
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "taylor",
+      "query": "泰勒斯威夫特",
+      "kind": "artist",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "long_tail",
+      "tags": [
+        "fixed",
+        "translation"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "taylor": {
+          "grade": 3
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "taylor"
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "first-love",
+      "query": "宇多田光 First Love",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "mixed",
+      "tags": [
+        "fixed",
+        "translation"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "first-love": {
+          "grade": 3
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "first-love"
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "live",
+      "query": "晴天 现场",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "version",
+      "tags": [
+        "fixed",
+        "version"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "qt-live": {
+          "grade": 3
+        },
+        "qt": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "qt-live"
+        ],
+        "before": [
+          [
+            "qt-live",
+            "qt"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    },
+    {
+      "case_id": "instrumental",
+      "query": "晴天 伴奏",
+      "kind": "song",
+      "scope": [
+        1
+      ],
+      "primary_bucket": "version",
+      "tags": [
+        "fixed",
+        "version"
+      ],
+      "target_status": "present",
+      "relevance": {
+        "qt-inst": {
+          "grade": 3
+        },
+        "qt": {
+          "grade": 1
+        }
+      },
+      "ordering_assertions": {
+        "top3": [
+          "qt-inst"
+        ],
+        "before": [
+          [
+            "qt-inst",
+            "qt"
+          ]
+        ]
+      },
+      "snapshot_hash": "80b69edc9e9def001184c89975ce57915915b199b587f36de3acb5a3bc82b9ca"
+    }
+  ],
+  "forms": [
+    {
+      "name": "周结伦 晴天",
+      "forms": [
+        [
+          "original",
+          "周结伦 晴天"
+        ],
+        [
+          "original",
+          "周结伦晴天"
+        ],
+        [
+          "traditional",
+          "周結倫 晴天"
+        ],
+        [
+          "traditional",
+          "周結倫晴天"
+        ],
+        [
+          "segmented",
+          "周 结 伦 晴 天"
+        ],
+        [
+          "pinyin",
+          "zhoujielun qingtian"
+        ],
+        [
+          "pinyin",
+          "zhoujielunqingtian"
+        ],
+        [
+          "pinyin-syllables",
+          "zhou jie lun qing tian"
+        ],
+        [
+          "initials",
+          "zjl qt"
+        ],
+        [
+          "initials",
+          "zjlqt"
+        ]
+      ],
+      "syllables": [
+        "zhou",
+        "jie",
+        "lun",
+        " ",
+        "qing",
+        "tian"
+      ],
+      "tri": [
+        "周结伦",
+        "结伦晴",
+        "伦晴天"
+      ]
+    },
+    {
+      "name": "zjl qt",
+      "forms": [
+        [
+          "original",
+          "zjl qt"
+        ],
+        [
+          "original",
+          "zjlqt"
+        ],
+        [
+          "initials",
+          "z q"
+        ],
+        [
+          "initials",
+          "zq"
+        ]
+      ],
+      "syllables": [
+        "z",
+        "j",
+        "l",
+        " ",
+        "q",
+        "t"
+      ],
+      "tri": [
+        "zjl",
+        "jlq",
+        "lqt"
+      ]
+    },
+    {
+      "name": "zhoujie伦",
+      "forms": [
+        [
+          "original",
+          "zhoujie伦"
+        ],
+        [
+          "traditional",
+          "zhoujie倫"
+        ],
+        [
+          "segmented",
+          "zhoujie 伦"
+        ],
+        [
+          "pinyin",
+          "zhoujielun"
+        ],
+        [
+          "pinyin-syllables",
+          "zhoujie lun"
+        ],
+        [
+          "initials",
+          "zl"
+        ]
+      ],
+      "syllables": [
+        "z",
+        "h",
+        "o",
+        "u",
+        "j",
+        "i",
+        "e",
+        "lun"
+      ],
+      "tri": [
+        "zho",
+        "hou",
+        "ouj",
+        "uji",
+        "jie",
+        "ie伦"
+      ]
+    },
+    {
+      "name": "zjl",
+      "forms": [
+        [
+          "original",
+          "zjl"
+        ],
+        [
+          "initials",
+          "z"
+        ]
+      ],
+      "syllables": [
+        "z",
+        "j",
+        "l"
+      ],
+      "tri": [
+        "zjl"
+      ]
+    },
+    {
+      "name": "qingtian",
+      "forms": [
+        [
+          "original",
+          "qingtian"
+        ],
+        [
+          "initials",
+          "q"
+        ]
+      ],
+      "syllables": [
+        "q",
+        "i",
+        "n",
+        "g",
+        "t",
+        "i",
+        "a",
+        "n"
+      ],
+      "tri": [
+        "qin",
+        "ing",
+        "ngt",
+        "gti",
+        "tia",
+        "ian"
+      ]
+    },
+    {
+      "name": "晴天",
+      "forms": [
+        [
+          "original",
+          "晴天"
+        ],
+        [
+          "segmented",
+          "晴 天"
+        ],
+        [
+          "pinyin",
+          "qingtian"
+        ],
+        [
+          "pinyin-syllables",
+          "qing tian"
+        ],
+        [
+          "initials",
+          "qt"
+        ]
+      ],
+      "syllables": [
+        "qing",
+        "tian"
+      ],
+      "tri": []
+    },
+    {
+      "name": "十一月的萧邦 夜曲",
+      "forms": [
+        [
+          "original",
+          "十一月的萧邦 夜曲"
+        ],
+        [
+          "original",
+          "十一月的萧邦夜曲"
+        ],
+        [
+          "traditional",
+          "十一月的蕭邦 夜曲"
+        ],
+        [
+          "traditional",
+          "十一月的蕭邦夜曲"
+        ],
+        [
+          "segmented",
+          "十 一 月 的 萧 邦 夜 曲"
+        ],
+        [
+          "pinyin",
+          "shiyiyuedexiaobang yequ"
+        ],
+        [
+          "pinyin",
+          "shiyiyuedexiaobangyequ"
+        ],
+        [
+          "pinyin-syllables",
+          "shi yi yue de xiao bang ye qu"
+        ],
+        [
+          "initials",
+          "syydxb yq"
+        ],
+        [
+          "initials",
+          "syydxbyq"
+        ]
+      ],
+      "syllables": [
+        "shi",
+        "yi",
+        "yue",
+        "de",
+        "xiao",
+        "bang",
+        " ",
+        "ye",
+        "qu"
+      ],
+      "tri": [
+        "十一月",
+        "一月的",
+        "月的萧",
+        "的萧邦",
+        "萧邦夜",
+        "邦夜曲"
+      ]
+    },
+    {
+      "name": "十一月的蕭邦 夜曲",
+      "forms": [
+        [
+          "original",
+          "十一月的蕭邦 夜曲"
+        ],
+        [
+          "original",
+          "十一月的蕭邦夜曲"
+        ],
+        [
+          "simplified",
+          "十一月的萧邦 夜曲"
+        ],
+        [
+          "simplified",
+          "十一月的萧邦夜曲"
+        ],
+        [
+          "segmented",
+          "十 一 月 的 萧 邦 夜 曲"
+        ],
+        [
+          "pinyin",
+          "shiyiyuedexiaobang yequ"
+        ],
+        [
+          "pinyin",
+          "shiyiyuedexiaobangyequ"
+        ],
+        [
+          "pinyin-syllables",
+          "shi yi yue de xiao bang ye qu"
+        ],
+        [
+          "initials",
+          "syydxb yq"
+        ],
+        [
+          "initials",
+          "syydxbyq"
+        ]
+      ],
+      "syllables": [
+        "shi",
+        "yi",
+        "yue",
+        "de",
+        "xiao",
+        "bang",
+        " ",
+        "ye",
+        "qu"
+      ],
+      "tri": [
+        "十一月",
+        "一月的",
+        "月的萧",
+        "的萧邦",
+        "萧邦夜",
+        "邦夜曲"
+      ]
+    },
+    {
+      "name": "jay",
+      "forms": [
+        [
+          "original",
+          "jay"
+        ],
+        [
+          "initials",
+          "j"
+        ]
+      ],
+      "syllables": [
+        "j",
+        "a",
+        "y"
+      ],
+      "tri": [
+        "jay"
+      ]
+    },
+    {
+      "name": "Jay Chou",
+      "forms": [
+        [
+          "original",
+          "jay chou"
+        ],
+        [
+          "original",
+          "jaychou"
+        ],
+        [
+          "initials",
+          "j c"
+        ],
+        [
+          "initials",
+          "jc"
+        ]
+      ],
+      "syllables": [
+        "j",
+        "a",
+        "y",
+        " ",
+        "c",
+        "h",
+        "o",
+        "u"
+      ],
+      "tri": [
+        "jay",
+        "ayc",
+        "ych",
+        "cho",
+        "hou"
+      ]
+    },
+    {
+      "name": "周杰倫",
+      "forms": [
+        [
+          "original",
+          "周杰倫"
+        ],
+        [
+          "simplified",
+          "周杰伦"
+        ],
+        [
+          "segmented",
+          "周 杰 伦"
+        ],
+        [
+          "pinyin",
+          "zhoujielun"
+        ],
+        [
+          "pinyin-syllables",
+          "zhou jie lun"
+        ],
+        [
+          "initials",
+          "zjl"
+        ]
+      ],
+      "syllables": [
+        "zhou",
+        "jie",
+        "lun"
+      ],
+      "tri": [
+        "周杰伦"
+      ]
+    },
+    {
+      "name": "泰勒斯威夫特",
+      "forms": [
+        [
+          "original",
+          "泰勒斯威夫特"
+        ],
+        [
+          "segmented",
+          "泰 勒 斯 威 夫 特"
+        ],
+        [
+          "pinyin",
+          "taileisiweifute"
+        ],
+        [
+          "pinyin-syllables",
+          "tai lei si wei fu te"
+        ],
+        [
+          "initials",
+          "tlswft"
+        ]
+      ],
+      "syllables": [
+        "tai",
+        "lei",
+        "si",
+        "wei",
+        "fu",
+        "te"
+      ],
+      "tri": [
+        "泰勒斯",
+        "勒斯威",
+        "斯威夫",
+        "威夫特"
+      ]
+    },
+    {
+      "name": "宇多田光 First Love",
+      "forms": [
+        [
+          "original",
+          "宇多田光 first love"
+        ],
+        [
+          "original",
+          "宇多田光firstlove"
+        ],
+        [
+          "segmented",
+          "宇 多 田 光 first love"
+        ],
+        [
+          "pinyin",
+          "yuduotianguang first love"
+        ],
+        [
+          "pinyin",
+          "yuduotianguangfirstlove"
+        ],
+        [
+          "pinyin-syllables",
+          "yu duo tian guang first love"
+        ],
+        [
+          "initials",
+          "ydtg f l"
+        ],
+        [
+          "initials",
+          "ydtgfl"
+        ]
+      ],
+      "syllables": [
+        "yu",
+        "duo",
+        "tian",
+        "guang",
+        " ",
+        "f",
+        "i",
+        "r",
+        "s",
+        "t",
+        " ",
+        "l",
+        "o",
+        "v",
+        "e"
+      ],
+      "tri": [
+        "宇多田",
+        "多田光",
+        "田光f",
+        "光fi",
+        "fir",
+        "irs",
+        "rst",
+        "stl",
+        "tlo",
+        "lov",
+        "ove"
+      ]
+    },
+    {
+      "name": "晴天 现场",
+      "forms": [
+        [
+          "original",
+          "晴天 现场"
+        ],
+        [
+          "original",
+          "晴天现场"
+        ],
+        [
+          "traditional",
+          "晴天 現場"
+        ],
+        [
+          "traditional",
+          "晴天現場"
+        ],
+        [
+          "segmented",
+          "晴 天 现 场"
+        ],
+        [
+          "pinyin",
+          "qingtian xianchang"
+        ],
+        [
+          "pinyin",
+          "qingtianxianchang"
+        ],
+        [
+          "pinyin-syllables",
+          "qing tian xian chang"
+        ],
+        [
+          "initials",
+          "qt xc"
+        ],
+        [
+          "initials",
+          "qtxc"
+        ]
+      ],
+      "syllables": [
+        "qing",
+        "tian",
+        " ",
+        "xian",
+        "chang"
+      ],
+      "tri": [
+        "晴天现",
+        "天现场"
+      ]
+    },
+    {
+      "name": "晴天 伴奏",
+      "forms": [
+        [
+          "original",
+          "晴天 伴奏"
+        ],
+        [
+          "original",
+          "晴天伴奏"
+        ],
+        [
+          "segmented",
+          "晴 天 伴 奏"
+        ],
+        [
+          "pinyin",
+          "qingtian banzou"
+        ],
+        [
+          "pinyin",
+          "qingtianbanzou"
+        ],
+        [
+          "pinyin-syllables",
+          "qing tian ban zou"
+        ],
+        [
+          "initials",
+          "qt bz"
+        ],
+        [
+          "initials",
+          "qtbz"
+        ]
+      ],
+      "syllables": [
+        "qing",
+        "tian",
+        " ",
+        "ban",
+        "zou"
+      ],
+      "tri": [
+        "晴天伴",
+        "天伴奏"
+      ]
+    },
+    {
+      "name": "Ａ Straße  桜駅",
+      "forms": [
+        [
+          "original",
+          "a strasse 桜駅"
+        ],
+        [
+          "original",
+          "astrasse桜駅"
+        ],
+        [
+          "simplified",
+          "a strasse 樱站"
+        ],
+        [
+          "simplified",
+          "astrasse樱站"
+        ],
+        [
+          "segmented",
+          "a strasse 樱 站"
+        ],
+        [
+          "pinyin",
+          "a strasse yingzhan"
+        ],
+        [
+          "pinyin",
+          "astrasseyingzhan"
+        ],
+        [
+          "pinyin-syllables",
+          "a strasse ying zhan"
+        ],
+        [
+          "initials",
+          "a s yz"
+        ],
+        [
+          "initials",
+          "asyz"
+        ]
+      ],
+      "syllables": [
+        "a",
+        " ",
+        "s",
+        "t",
+        "r",
+        "a",
+        "s",
+        "s",
+        "e",
+        " ",
+        "ying",
+        "zhan"
+      ],
+      "tri": [
+        "ast",
+        "str",
+        "tra",
+        "ras",
+        "ass",
+        "sse",
+        "se樱",
+        "e樱站"
+      ]
+    },
+    {
+      "name": "é ㍿",
+      "forms": [
+        [
+          "original",
+          "é 株式会社"
+        ],
+        [
+          "original",
+          "é株式会社"
+        ],
+        [
+          "traditional",
+          "é 株式會社"
+        ],
+        [
+          "traditional",
+          "é株式會社"
+        ],
+        [
+          "segmented",
+          "é 株 式 会 社"
+        ],
+        [
+          "pinyin",
+          "é zhushihuishe"
+        ],
+        [
+          "pinyin",
+          "ézhushihuishe"
+        ],
+        [
+          "pinyin-syllables",
+          "é zhu shi hui she"
+        ],
+        [
+          "initials",
+          "é zshs"
+        ],
+        [
+          "initials",
+          "ézshs"
+        ]
+      ],
+      "syllables": [
+        "é",
+        " ",
+        "zhu",
+        "shi",
+        "hui",
+        "she"
+      ],
+      "tri": [
+        "é株式",
+        "株式会",
+        "式会社"
+      ]
+    },
+    {
+      "name": "重慶音樂",
+      "forms": [
+        [
+          "original",
+          "重慶音樂"
+        ],
+        [
+          "simplified",
+          "重庆音乐"
+        ],
+        [
+          "segmented",
+          "重 庆 音 乐"
+        ],
+        [
+          "pinyin",
+          "chongqingyinyue"
+        ],
+        [
+          "pinyin-syllables",
+          "chong qing yin yue"
+        ],
+        [
+          "initials",
+          "cqyy"
+        ]
+      ],
+      "syllables": [
+        "chong",
+        "qing",
+        "yin",
+        "yue"
+      ],
+      "tri": [
+        "重庆音",
+        "庆音乐"
+      ]
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "forms": [
+        [
+          "original",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "initials",
+          "a"
+        ]
+      ],
+      "syllables": [
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a"
+      ],
+      "tri": [
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa",
+        "aaa"
+      ]
+    },
+    {
+      "name": "李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍李Ａ 樂龍",
+      "forms": [
+        [
+          "original",
+          "李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂龍李a 樂"
+        ],
+        [
+          "original",
+          "李a樂龍李a樂龍李a樂龍李a樂龍李a樂龍李a樂龍李a樂龍李a樂龍李a樂龍李a樂龍李a樂龍李a樂龍李a樂"
+        ],
+        [
+          "simplified",
+          "李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐龙李a 乐"
+        ],
+        [
+          "simplified",
+          "李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐"
+        ],
+        [
+          "segmented",
+          "李 a 乐 龙 李 a 乐 龙 李 a 乐 龙 李 a 乐 龙 李 a 乐 龙 李 a 乐 龙 李 a 乐 龙 李 a 乐 龙 "
+        ],
+        [
+          "segmented",
+          "李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙李a乐龙"
+        ],
+        [
+          "pinyin",
+          "lia lelonglia lelonglia lelonglia lelonglia lelonglia lelonglia "
+        ],
+        [
+          "pinyin",
+          "lialelonglialelonglialelonglialelonglialelonglialelonglia"
+        ],
+        [
+          "pinyin-syllables",
+          "li a le long li a le long li a le long li a le long li a le long"
+        ],
+        [
+          "pinyin-syllables",
+          "lialelonglialelonglialelonglialelonglialelong"
+        ],
+        [
+          "initials",
+          "la llla llla llla llla llla llla llla llla llla llla llla llla l"
+        ],
+        [
+          "initials",
+          "lalllalllalllalllalllalllalllalllalllalllalllalllal"
+        ]
+      ],
+      "syllables": [
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long",
+        "li",
+        "a",
+        " ",
+        "le",
+        "long"
+      ],
+      "tri": [
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙",
+        "乐龙李",
+        "龙李a",
+        "李a乐",
+        "a乐龙"
+      ]
+    },
+    {
+      "name": "晴",
+      "forms": [
+        [
+          "original",
+          "晴"
+        ],
+        [
+          "pinyin",
+          "qing"
+        ],
+        [
+          "initials",
+          "q"
+        ]
+      ],
+      "syllables": [
+        "qing"
+      ],
+      "tri": []
+    }
+  ],
+  "fuzzy": [
+    "zhhanglin",
+    "zanglin",
+    "zhalglin",
+    "zhanglil",
+    "zhangnin",
+    "zhangglin",
+    "zhanlin",
+    "zhangling"
+  ],
+  "quotas": [
+    [
+      100,
+      128
+    ],
+    [
+      80,
+      128
+    ],
+    [
+      60,
+      112
+    ],
+    [
+      40,
+      96
+    ],
+    [
+      30,
+      48
+    ]
+  ],
+  "penalties": {
+    "instrumental": 45,
+    "karaoke": 45,
+    "cover": 30,
+    "live": 22,
+    "remix": 20
+  },
+  "spans": [
+    [
+      2,
+      8
+    ],
+    [
+      10,
+      12
+    ]
+  ],
+  "order": [
+    "a",
+    "c"
+  ],
+  "folded": [
+    [
+      "a",
+      "b"
+    ]
+  ]
+}

@@ -139,6 +139,7 @@ class Settings:
     ai_alias_min_local_hits: int = 3
     ai_alias_cache_path: str = "/data/ai_alias_cache.db"
     search_backend: str = "sqlite"
+    search_sidecar_socket: str = "/run/nd-search/query.sock"
     native_search_mode: str = "legacy"
     native_search_entity_allowlist: tuple[str, ...] = ()
     subsonic_search_mode: str = "legacy"
@@ -172,6 +173,10 @@ class Settings:
         if not valid_bind or observe.path or observe.query or observe.fragment or observe.username:
             raise ValueError("M3_OBSERVE_BIND must be a loopback host:port")
         _backend_factory(self.search_backend)
+        if self.search_backend == "tantivy_sidecar":
+            path = Path(self.search_sidecar_socket)
+            if not path.is_absolute() or ".." in path.parts or path.name in {"", "admin.sock"}:
+                raise ValueError("Invalid query socket path")
         if self.native_search_mode not in {"legacy", "ids", "passthrough"}:
             raise ValueError("NATIVE_SEARCH_MODE must be legacy, ids or passthrough")
         if any(kind not in {"song", "album", "artist"}
@@ -260,6 +265,7 @@ class Settings:
             max_search_results=int(value("MAX_SEARCH_RESULTS", cls.max_search_results)),
             max_query_variants=int(value("MAX_QUERY_VARIANTS", cls.max_query_variants)),
             index_db_path=value("INDEX_DB_PATH", cls.index_db_path),
+            search_sidecar_socket=value("SEARCH_SIDECAR_SOCKET", cls.search_sidecar_socket),
             search_backend=value("SEARCH_BACKEND", cls.search_backend),
             native_search_mode=value("NATIVE_SEARCH_MODE", cls.native_search_mode),
             subsonic_search_mode=value("SUBSONIC_SEARCH_MODE", cls.subsonic_search_mode),

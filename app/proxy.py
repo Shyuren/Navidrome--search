@@ -404,10 +404,16 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                        page_delay_ms=settings.sync_page_delay_ms,
                                        full_reconcile_hours=settings.full_reconcile_hours,
                                        navidrome_db_path=settings.navidrome_db_path)
-    native_backend = (indexer if hasattr(indexer, "search_ids") else
-                      create_search_backend(settings)) if settings.native_search_mode == "ids" else None
-    subsonic_reader = (native_backend or (indexer if hasattr(indexer, "search_ids") else
-                       create_search_backend(settings))) if settings.subsonic_search_mode == "ids" else None
+    sidecar = settings.search_backend == "tantivy_sidecar"
+    if sidecar:
+        edge_reader = create_search_backend(settings)
+        native_backend = subsonic_reader = edge_reader
+        edge_reader.epoch = lambda: getattr(app.state, "m3_epoch", None)
+    else:
+        native_backend = (indexer if hasattr(indexer, "search_ids") else
+                          create_search_backend(settings)) if settings.native_search_mode == "ids" else None
+        subsonic_reader = (native_backend or (indexer if hasattr(indexer, "search_ids") else
+                           create_search_backend(settings))) if settings.subsonic_search_mode == "ids" else None
 
     async def online_pool(upstream_request, *, budget=None, deadline=None):
         """T-09/T-11 injection: await pool(UpstreamRequest, budget=..., deadline=...).
@@ -466,7 +472,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         async def index_scope():
             try:
                 set_default_indexer(indexer)
-                if isinstance(indexer, SearchIndexer):
+                if not sidecar and isinstance(indexer, SearchIndexer):
                     try:
                         await indexer.initialize()
                     except Exception as exc:  # noqa: BLE001 -- optional index
@@ -475,7 +481,9 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             finally:
                 async def close_index():
                     try:
-                        if isinstance(indexer, SearchIndexer):
+                        if sidecar:
+                            await asyncio.to_thread(edge_reader.close)
+                        elif isinstance(indexer, SearchIndexer):
                             await asyncio.to_thread(indexer.close)
                     finally:
                         set_default_indexer(None)
@@ -497,6 +505,9 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             app.state.ai_aliases = None
             task = None
             try:
+                if sidecar:
+                    from app.access_log import install_m3_access_log_redaction
+                    install_m3_access_log_redaction()
                 if settings.subsonic_search_mode == "ids":
                     try:
                         runtime = importlib.import_module("app.subsonic_runtime")
@@ -524,11 +535,11 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                         install_m3_access_log_redaction()
                 app.state.ai_aliases = (
                     AIAliases(settings, indexer, transport=ai_transport)
-                    if settings.ai_alias_api_key and isinstance(indexer, SearchIndexer) else None
+                    if not sidecar and settings.ai_alias_api_key and isinstance(indexer, SearchIndexer) else None
                 )
-                if settings.navidrome_user and settings.navidrome_password:
+                if not sidecar and settings.navidrome_user and settings.navidrome_password:
                     task = asyncio.create_task(indexer.run())
-                else:
+                elif not sidecar:
                     log.warning("Index credentials unset; automatic index refresh disabled")
                 yield
             finally:
@@ -551,6 +562,8 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.indexer = indexer
+    if sidecar:
+        app.state.m4_backend = edge_reader
     search_slots = asyncio.Semaphore(settings.max_concurrent_searches)
     expansion_slots = asyncio.Semaphore(settings.max_concurrent_searches)
     enhancements = set()
@@ -680,7 +693,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         ceiling = min(settings.request_timeout_seconds, runtime.ceiling) if managed else (
             settings.request_timeout_seconds)
         state = {"deadline": started + ceiling, "enhancement_deadline": started + min(
-            ceiling, settings.search_enhancement_timeout_seconds), "enhanced": False}
+            ceiling, settings.search_enhancement_timeout_seconds, .8 if sidecar else ceiling), "enhanced": False}
         token = _native_state.set(state)
         op = request.url.path.rstrip("/").rsplit("/", 1)[-1]
         outcome = "error"
@@ -769,63 +782,74 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         auth_terminal = {}
         try:
             async with asyncio.timeout(timeout):
-                if spec.start >= 64 or not await query_worker(native_ready, timeout=timeout):
-                    raise ValueError("Native catalog unavailable or deep page")
-                budget = QueryBudget()
-                library_ids = None
-                for key, value in spec.params:
-                    if key == "library_id":
-                        library_ids = (int(value),)
-                    elif key in {"_filters", "filter", "_filter"}:
-                        library = parse_envelope(value).get("library_id")
-                        if library is not None:
-                            library_ids = (int(library),)
-                candidates = await query_worker(
-                    native_backend.search_ids, SearchRequest(
-                        spec.term, kind=spec.kind, limit=65, restrict_ids=spec.restrict_ids,
-                        library_ids=library_ids),
-                    budget=budget, timeout=timeout)
-                if not candidates.generation_id or candidates.stop_reason == "unavailable":
-                    raise ValueError("Unverified candidates")
-                if spec.restrict_ids is not None:
-                    candidates = dataclass_replace(candidates, hits=tuple(
-                        hit for hit in candidates.hits if hit.entity_id in spec.restrict_ids))
-                complete = not candidates.truncated and candidates.stop_reason == "complete"
-                # Keepalive cannot establish the result of an explicit library query.
-                can_probe_empty = complete and not spec.has_library_filter
-                if not candidates.hits:
-                    if not can_probe_empty:
-                        raise ValueError("Unproven empty candidates")
-                    status, data, headers = await native_get(
-                        app.state.client, url=native_url(settings.navidrome_url, "/api/keepalive/"),
-                        headers=request.headers.raw, strip_auth_headers=settings.strip_auth_headers,
-                        max_response_bytes=min(MAX_SEARCH_BYTES, MAX_SEARCH_RESPONSE_BYTES),
-                        auth_terminal=auth_terminal)
-                    if status not in {200, 401, 403}:
-                        raise ValueError("Keepalive failed")
-                    entities = []
+                if sidecar:
+                    from app.m4_edge.entries import native
+
+                    runtime = app.state.subsonic_runtime
+                    if (spec.start >= 64 or getattr(runtime, "atomic_acl", False)
+                            or type(edge_reader.epoch()) is not int):
+                        raise ValueError("Unproven Native window")
+                    payload, entities, headers = await native(
+                        edge_reader, app.state.client, settings, spec, request.headers.raw,
+                        auth_terminal, QueryBudget())
                 else:
-                    result = await hydrate_native_by_ids(
-                        app.state.client, base_url=settings.navidrome_url,
-                        entity=spec.kind + "s", candidate_ids=[hit.entity_id for hit in candidates.hits],
-                        params=spec.params, headers=request.headers.raw, budget=budget,
-                        max_response_bytes=min(MAX_SEARCH_BYTES, MAX_SEARCH_RESPONSE_BYTES),
-                        strip_auth_headers=settings.strip_auth_headers, preserve_order=True,
-                        auth_terminal=auth_terminal, complete=can_probe_empty)
-                    status, data, headers = result.status_code, result.body, result.headers
-                    if status not in {200, 401, 403}:
-                        raise ValueError("Native batch failed")
-                    entities = await query_worker(ordered_entities, candidates, result.entities,
-                                                  spec, budget, timeout=timeout) if status == 200 else []
-                    incomplete = result.truncated or not complete
-                    if status == 200 and incomplete and len(entities) < spec.end:
-                        raise ValueError("Native window cannot fill page")
-                if status in {401, 403}:
-                    response = Response(data, status_code=status)
-                    response.raw_headers = clean_headers(headers.raw, changed=True)
-                    response.raw_headers.append((b"content-length", str(len(data)).encode()))
-                    return response
-                payload = json.dumps(entities[spec.start:spec.end], ensure_ascii=False).encode()
+                    if spec.start >= 64 or not await query_worker(native_ready, timeout=timeout):
+                        raise ValueError("Native catalog unavailable or deep page")
+                    budget = QueryBudget()
+                    library_ids = None
+                    for key, value in spec.params:
+                        if key == "library_id":
+                            library_ids = (int(value),)
+                        elif key in {"_filters", "filter", "_filter"}:
+                            library = parse_envelope(value).get("library_id")
+                            if library is not None:
+                                library_ids = (int(library),)
+                    candidates = await query_worker(
+                        native_backend.search_ids, SearchRequest(
+                            spec.term, kind=spec.kind, limit=65, restrict_ids=spec.restrict_ids,
+                            library_ids=library_ids),
+                        budget=budget, timeout=timeout)
+                    if not candidates.generation_id or candidates.stop_reason == "unavailable":
+                        raise ValueError("Unverified candidates")
+                    if spec.restrict_ids is not None:
+                        candidates = dataclass_replace(candidates, hits=tuple(
+                            hit for hit in candidates.hits if hit.entity_id in spec.restrict_ids))
+                    complete = not candidates.truncated and candidates.stop_reason == "complete"
+                    # Keepalive cannot establish the result of an explicit library query.
+                    can_probe_empty = complete and not spec.has_library_filter
+                    if not candidates.hits:
+                        if not can_probe_empty:
+                            raise ValueError("Unproven empty candidates")
+                        status, data, headers = await native_get(
+                            app.state.client, url=native_url(settings.navidrome_url, "/api/keepalive/"),
+                            headers=request.headers.raw, strip_auth_headers=settings.strip_auth_headers,
+                            max_response_bytes=min(MAX_SEARCH_BYTES, MAX_SEARCH_RESPONSE_BYTES),
+                            auth_terminal=auth_terminal)
+                        if status not in {200, 401, 403}:
+                            raise ValueError("Keepalive failed")
+                        entities = []
+                    else:
+                        result = await hydrate_native_by_ids(
+                            app.state.client, base_url=settings.navidrome_url,
+                            entity=spec.kind + "s", candidate_ids=[hit.entity_id for hit in candidates.hits],
+                            params=spec.params, headers=request.headers.raw, budget=budget,
+                            max_response_bytes=min(MAX_SEARCH_BYTES, MAX_SEARCH_RESPONSE_BYTES),
+                            strip_auth_headers=settings.strip_auth_headers, preserve_order=True,
+                            auth_terminal=auth_terminal, complete=can_probe_empty)
+                        status, data, headers = result.status_code, result.body, result.headers
+                        if status not in {200, 401, 403}:
+                            raise ValueError("Native batch failed")
+                        entities = await query_worker(ordered_entities, candidates, result.entities,
+                                                      spec, budget, timeout=timeout) if status == 200 else []
+                        incomplete = result.truncated or not complete
+                        if status == 200 and incomplete and len(entities) < spec.end:
+                            raise ValueError("Native window cannot fill page")
+                    if status in {401, 403}:
+                        response = Response(data, status_code=status)
+                        response.raw_headers = clean_headers(headers.raw, changed=True)
+                        response.raw_headers.append((b"content-length", str(len(data)).encode()))
+                        return response
+                    payload = json.dumps(entities[spec.start:spec.end], ensure_ascii=False).encode()
                 _native_state.get()["enhanced"] = True
                 response = Response(payload, media_type="application/json")
                 excluded = {b"content-range", b"cache-control", b"x-total-count", b"content-type"}
@@ -864,6 +888,8 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
     @app.get("/readyz")
     @app.get("/readyz/")
     async def readyz():
+        if sidecar:
+            return Response(status_code=404)
         status = {"ready": False, "counts": {"songs": 0, "artists": 0, "albums": 0},
                   "last_sync": None, "sync_status": "unavailable"}
         if settings.native_search_mode != "ids" or settings.readyz_expose_details:
@@ -889,6 +915,15 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         parsed = parse_subsonic(request.method, request.url.path,
                                 request.scope.get("query_string", b""),
                                 tuple(request.headers.raw), body or b"")
+        if (sidecar and isinstance(parsed, SubsonicError) and request.method == "GET"
+                and request.url.path in {"/rest/search", "/rest/search.view"}):
+            # Some clients repeat the same legacy any term as query.
+            values = request.query_params
+            if (values.get("any") and values.getlist("any") == [values.get("query")]
+                    and len(values.getlist("query")) == 1):
+                params = [(k, v) for k, v in values.multi_items() if k != "query"]
+                parsed = parse_subsonic("GET", request.url.path, urlencode(params).encode(),
+                                        tuple(request.headers.raw), b"")
         services = app.state.subsonic_services
         owner = getattr(getattr(services, "recall", None), "__self__", None)
         runtime = owner if callable(getattr(owner, "available_for", None)) else None
@@ -960,6 +995,8 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"])
     async def proxy(request: Request, path: str):
+        if sidecar and request.url.path.rstrip("/") in {"/metrics", "/readyz"}:
+            return Response(status_code=404)
         body, form = b"" if request.method in {"GET", "HEAD"} else None, None
         if (settings.subsonic_search_mode != "legacy"
                 and request.url.path in SEARCH_PATHS - NATIVE_PATHS.keys()):
@@ -1049,7 +1086,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                     except UnicodeDecodeError:
                         search_path = False
         spec = detect_search(request.url.path, request.method,
-                             list(request.query_params.multi_items()), form) if search_path else None
+                             list(request.query_params.multi_items()), form) if search_path and not sidecar else None
         admitted = False
         original = None
         original_body = None

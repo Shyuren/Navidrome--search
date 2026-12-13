@@ -471,6 +471,61 @@ def _field(obj, name, default=None):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
 
+ADAPTERS = ("sqlite", "tantivy_sidecar")
+
+
+class FrozenAdapter:
+    """Capture provenance without opening a reader or warming caches."""
+
+    def __init__(self, backend, config):
+        self._generations = dict(config["generation_map"])
+        scope = config["scope"]
+        if (backend not in ADAPTERS or config["ai"] is not False
+                or type(config["warmup"]) is not int or config["warmup"] != 0
+                or any(not re.fullmatch("[0-9a-f]{64}", config[k])
+                       for k in ("source_hash", "snapshot_hash"))
+                or any(type(config[k]) is not int or config[k] < 0
+                       for k in ("watermark", "deletion_epoch"))
+                or not isinstance(scope, list) or any(type(i) is not int or i < 1 for i in scope)
+                or any(not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", self._generations[b])
+                       for b in ADAPTERS)):
+            raise ValueError("Invalid blind replay binding")
+        self._binding = {
+            "backend": backend, "source_hash": config["source_hash"],
+            "snapshot_hash": config["snapshot_hash"], "watermark": config["watermark"],
+            "deletion_epoch": config["deletion_epoch"], "scope": tuple(scope),
+            "generation": self._generations[backend], "ai_enabled": False, "warmup_seconds": 0,
+        }
+
+    def binding(self):
+        return dict(self._binding, scope=list(self._binding["scope"]))
+
+    def observations(self, cases, run):
+        if (run["backend"] != self._binding["backend"]
+                or run["snapshot_hash"] != self._binding["snapshot_hash"]
+                or any(not set(c["scope"]).issubset(self._binding["scope"]) for c in cases)):
+            raise ValueError("Run outside binding")
+        return run["results"]
+
+
+def build_adapter(backend, config):
+    try:
+        return FrozenAdapter(backend, config)
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Invalid binding") from exc
+
+
+def verify_binding(first, second):
+    a, b = first.binding(), second.binding()
+    if ({a.pop("backend"), b.pop("backend")} != set(ADAPTERS)
+            or first._generations != second._generations):
+        raise ValueError("Backend generation mapping mismatch")
+    for binding in (a, b):
+        del binding["generation"]
+    if a != b:
+        raise ValueError("Incompatible replay bindings")
+
+
 class Catalog:
     """Use the project's verified reader, including its source binding and deletion view."""
 

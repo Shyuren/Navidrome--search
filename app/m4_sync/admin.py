@@ -1,0 +1,111 @@
+"""Closed HTTP/1.1 transport for the six admin calls."""
+
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import struct
+
+from .docs import MAX_PART_BYTES, encode, unsigned, valid_text
+
+
+class CoordinatorUnready(RuntimeError):
+    pass
+
+
+class CoordinatorConflict(RuntimeError):
+    status_code = 409
+
+
+class SequenceGap(ValueError):
+    pass
+
+
+def hex64(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
+
+
+def unique(items):
+    if len(items) != len(dict(items)):
+        raise CoordinatorUnready
+    return dict(items)
+
+
+def validate_reply(op, data):
+    fields = {
+        "begin": {"tx": valid_text},
+        "batch": {"next_part": unsigned},
+        "delta": {"applied": unsigned, "visible": unsigned},
+        "publish": {"gen": valid_text, "visible": unsigned},
+        "abort": {"aborted": lambda v: v is True},
+        "status": {
+            "next_part": unsigned,
+            "digest": hex64,
+            "state": lambda v: v in ("building", "verified", "published", "aborted"),
+        },
+    }[op]
+    if data.keys() != fields.keys() or not all(check(data[k]) for k, check in fields.items()):
+        raise CoordinatorUnready
+    return data
+
+
+class Admin:
+    def __init__(self, path, uid=None):
+        self.path = str(path)
+        self.uid = os.getuid() if uid is None else uid
+
+    def call(self, op, body):
+        rid = secrets.token_hex(16)
+        raw = encode(dict(v=1, rid=rid, budget_ms=5000, **body))
+        if len(raw) > (MAX_PART_BYTES if op in ("batch", "delta") else 32768):
+            raise ValueError("size")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5)
+                sock.connect(self.path)
+                if (
+                    struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[
+                        1
+                    ]
+                    != self.uid
+                ):
+                    raise CoordinatorUnready
+                sock.sendall(
+                    (
+                        f"POST /v1/{op} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+                    ).encode()
+                    + raw
+                )
+                with http.client.HTTPResponse(sock) as response:
+                    response.begin()
+                    headers = response.headers
+                    lengths = headers.get_all("Content-Length", [])
+                    if (
+                        len(lengths) != 1
+                        or not lengths[0].isdigit()
+                        or int(lengths[0]) > 524288
+                        or "Transfer-Encoding" in headers
+                        or "Content-Encoding" in headers
+                        or headers.get_content_type() != "application/json"
+                    ):
+                        raise CoordinatorUnready
+                    data = json.loads(response.read().decode(), object_pairs_hook=unique)
+                    if (
+                        not isinstance(data, dict)
+                        or type(data.get("v")) is not int
+                        or data.pop("v") != 1
+                        or data.pop("rid", None) != rid
+                    ):
+                        raise CoordinatorUnready
+                    if response.status == 409 and data in (
+                        {"error": "stale"},
+                        {"error": "conflict"},
+                    ):
+                        raise CoordinatorConflict
+                    if response.status != 200:
+                        raise CoordinatorUnready
+                    return validate_reply(op, data)
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
+            raise CoordinatorUnready from exc

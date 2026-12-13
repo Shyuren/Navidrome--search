@@ -1,0 +1,23 @@
+[Unit]
+Description=ND Search sidecar
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=simple
+User=65532
+Group=10004
+UMask=0027
+EnvironmentFile=/etc/nd-search/sidecar.env
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/run/nd-search/rust /var/lib/nd-search/tantivy
+ExecStart=/usr/local/bin/search-sidecar serve --query-sock /run/nd-search/rust/query.sock --admin-sock /run/nd-search/rust/admin.sock --data-dir /var/lib/nd-search/tantivy --query-uids 10001,10002,65532 --admin-uids 10002 --schema 34506330c02f9c0da6749dadd25488424251eb1311098e7529137f1a582f7c38
+Restart=on-failure
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/nd-search/sqlite -/var/lib/nd-search/control -/var/lib/nd-search/source
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

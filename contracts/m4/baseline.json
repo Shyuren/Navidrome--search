@@ -1,0 +1,145 @@
+{
+  "SongProjection": [
+    {
+      "song_id": "s",
+      "title": "夜曲",
+      "artist": "",
+      "album": "",
+      "library_id": 1,
+      "missing": false,
+      "version_tags": [],
+      "album_id": null,
+      "disc_number": null,
+      "track_number": null,
+      "year": 2005,
+      "duration_ms": null,
+      "genres": [
+        "流行"
+      ],
+      "recording_mbid": null,
+      "isrc": null
+    },
+    {
+      "key": {
+        "kind": "song",
+        "id": "s"
+      },
+      "library": "1",
+      "instance": "s",
+      "name": "夜曲",
+      "aliases": [],
+      "genres": [
+        "流行"
+      ],
+      "year": 2005,
+      "duration_ms": null,
+      "version": "unknown",
+      "mbid": null,
+      "isrc": null,
+      "edges": []
+    }
+  ],
+  "AlbumProjection": [
+    {
+      "album_id": "b",
+      "name": "十一月",
+      "artist": "",
+      "library_id": 1,
+      "missing": false,
+      "release_date": null,
+      "album_type": null,
+      "release_group_mbid": null,
+      "total_tracks": null,
+      "completeness": null
+    },
+    {
+      "key": {
+        "kind": "album",
+        "id": "b"
+      },
+      "library": "1",
+      "instance": "b",
+      "name": "十一月",
+      "aliases": [],
+      "genres": [],
+      "year": null,
+      "duration_ms": null,
+      "version": "unknown",
+      "mbid": null,
+      "isrc": null,
+      "edges": []
+    }
+  ],
+  "ArtistProjection": [
+    {
+      "artist_id": "a",
+      "name": "歌手",
+      "library_id": 1,
+      "missing": false,
+      "sort_name": null,
+      "mbid": null
+    },
+    {
+      "key": {
+        "kind": "artist",
+        "id": "a"
+      },
+      "library": "1",
+      "instance": "a",
+      "name": "歌手",
+      "aliases": [],
+      "genres": [],
+      "year": null,
+      "duration_ms": null,
+      "version": "unknown",
+      "mbid": null,
+      "isrc": null,
+      "edges": []
+    }
+  ],
+  "ArtistEdge": [
+    {
+      "artist_id": "a",
+      "entity_id": "s",
+      "entity_kind": "song",
+      "role": "main",
+      "library_id": 1
+    },
+    {
+      "to": {
+        "kind": "artist",
+        "id": "a"
+      },
+      "role": "primary",
+      "relation": "a"
+    }
+  ],
+  "MatchEvidence": [
+    {
+      "span": [
+        0,
+        2
+      ],
+      "term": "歌手",
+      "route": "combination",
+      "match_type": "exact",
+      "field": "artist",
+      "role": "main",
+      "relation_id": "a",
+      "library_id": 1,
+      "cost": 0
+    },
+    {
+      "lane": "combination",
+      "start": 0,
+      "end": 2,
+      "role": "main",
+      "relation": "a",
+      "related": {
+        "kind": "artist",
+        "id": "a"
+      },
+      "confidence": 3
+    }
+  ]
+}

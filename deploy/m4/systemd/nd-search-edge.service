@@ -1,0 +1,24 @@
+[Unit]
+Description=ND Search edge
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=simple
+User=10001
+Group=10004
+UMask=0027
+EnvironmentFile=/etc/nd-search/edge.env
+Environment=M4_CONTROL_SOCKET=/run/nd-search/control/owner.sock M4_CONTROL_UID=10002 M4_WORKERS=4
+WorkingDirectory=/opt/nd-search
+Environment=SEARCH_SIDECAR_SOCKET=/run/nd-search/rust/query.sock SEARCH_SIDECAR_UID=65532 INDEX_DB_PATH=/var/lib/nd-search/sqlite/index.db PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/nd-search/venv/bin/uvicorn app.m4_control.edge:create_app --factory --host 127.0.0.1 --port 4534 --workers ${M4_WORKERS} --no-access-log
+Restart=on-failure
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/nd-search/tantivy -/var/lib/nd-search/control -/var/lib/nd-search/source
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

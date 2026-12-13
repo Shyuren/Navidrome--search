@@ -64,11 +64,25 @@ class Runtime:
         self._recall = build_recall(reader, batch_enabled=bool(self.batch))
 
         async def transport(outbound):
-            return await online_pool(outbound, budget=decode_budget.get(), deadline=_deadline.get())
+            wire = await online_pool(outbound, budget=decode_budget.get(), deadline=_deadline.get())
+            if self.sidecar and wire.status in {401, 403} and _request.get() is not None:
+                _request.get().setdefault("terminal", wire)
+            return wire
+
+        self.sidecar = settings.search_backend == "tantivy_sidecar"
+
+        async def rank(rows):
+            from app.m4_edge.entries import rank_rows
+
+            state = _request.get()
+            verified, refs = await reader.run(rank_rows, reader, state["snapshot"], rows)
+            state["refs"] = refs
+            return verified
 
         self._transport = transport
         self._hydrate = build_hydrate(transport, batch=self.batch,
-                                      stock_verified=bool(self.stock_version))
+                                      stock_verified=bool(self.stock_version),
+                                      edge_rank=rank if self.sidecar else None)
         profile = os.environ.get("M3_DEPLOYMENT_PROFILE", "wan")
         if profile not in {"local", "wan", "batch"}:
             raise ValueError("Invalid M3 deployment profile")
@@ -76,6 +90,8 @@ class Runtime:
             raise ValueError("Batch profile requires the batch capability")
         self.ceiling = min(settings.search_enhancement_timeout_seconds,
                            {"local": .4, "wan": 1.5, "batch": .8}[profile])
+        if self.sidecar:
+            self.ceiling = min(self.ceiling, .8)
         self.worker.paused = lambda: "stop_ai" in self.degradation
         self._sync_observation = None
         self.management_app = build_observe_app(metrics=self.metrics, readiness=self.readiness,
@@ -101,6 +117,7 @@ class Runtime:
 
     def available_for(self, req, *, managed=True):
         return (managed and not self._closed and bool(self.batch or self.stock_version)
+                and (not self.sidecar or type(self.reader.epoch()) is int)
                 and (not self.atomic_acl or self.batch is not None)
                 and (self.batch is None or batch_auth_equivalent(req)))
 
@@ -153,6 +170,8 @@ class Runtime:
             query_deadline.reset(query)
             _deadline.reset(timer)
             _request.reset(token)
+            if "snapshot" in state:
+                await self.reader.discard(state["snapshot"])
 
     def _event(self, req, stage, start, outcome="ok", reason="complete", size=0):
         self.metrics.observe(Event("subsonic", req.op, stage, outcome, reason,
@@ -169,7 +188,11 @@ class Runtime:
             return None
         token = weak_recall_enabled.set("stop_weak_recall" not in self.degradation)
         try:
-            candidates = await self._recall(req, scope, deadline)
+            if self.sidecar:
+                from app.m4_edge.entries import recall
+                candidates = await recall(self.reader, req, scope, self.batch, _request.get())
+            else:
+                candidates = await self._recall(req, scope, deadline)
             self._event(req, "recall", start, "ok" if candidates is not None else "fallback",
                         "complete" if candidates is not None else "unavailable",
                         len(candidates or ()))
@@ -184,10 +207,7 @@ class Runtime:
             weak_recall_enabled.reset(token)
 
     def _commit(self, req, scope, candidates, result, deadline):
-        """No awaits or network IO while the source publication lock is held."""
-        from app.sqlite_backend import _directory_lock
-
-        catalogs = tuple(c.catalog for c in candidates if hasattr(c, "catalog"))
+        """Commit immutable bytes under the same fence as final validation."""
         def encode():
             if time.monotonic() >= deadline:
                 raise TimeoutError
@@ -197,27 +217,13 @@ class Runtime:
                 raise TimeoutError
             return wire, groups
 
-        if not catalogs:
-            return encode()
-        source = self.reader.source_identity
-        location = self.reader._scope()
-        if location is None:
-            raise ValueError("Source unavailable")
-        with (_directory_lock(location.directory, exclusive=False, wait=False),
-              self.reader.read_lease(control=RecallControl(QueryBudget())) as lease):
-            if (self.reader.source_identity != source or not lease.manifest
-                    or not lease.manifest.verified or lease.manifest.source_identity != source
-                    or any(c.source != source for c in candidates if hasattr(c, "catalog"))
-                    or any((c.generation_id, c.revision) !=
-                           (lease.generation_id, lease.revision) for c in catalogs)):
-                raise ValueError("Catalog changed")
-            for candidate in candidates:
-                row = lease.connection.execute(
-                    "SELECT missing FROM catalog_entity WHERE kind=? AND upstream_id=?",
-                    (candidate.kind, candidate.id)).fetchone()
-                if row is None or row[0] or lease.deletion(candidate.kind, candidate.id) is not None:
-                    raise ValueError("Candidate unavailable")
-            # Pointer, tombstones, source and serialized bytes share this lock.
+        if self.sidecar:
+            state = _request.get()
+            with self.reader.commit_guard(state["snapshot"], state["refs"]):
+                return encode()
+        from app.search_backend import sqlite_commit_guard
+
+        with sqlite_commit_guard(self.reader, candidates):
             return encode()
 
     async def hydrate(self, req, scope, candidates, deadline):
@@ -230,6 +236,8 @@ class Runtime:
             result = await self._hydrate(req, scope, candidates, deadline)
             self._event(req, "hydrate", start, "ok" if isinstance(result, Result)
                         and result.complete else "fallback")
+            if self.sidecar and "terminal" in _request.get():
+                return _request.get()["terminal"]
             if not isinstance(result, Result) or not result.complete:
                 return result
             start = time.monotonic()
@@ -237,14 +245,21 @@ class Runtime:
                 from app.subsonic_auth import authorize
 
                 current = await authorize(req, self._transport, deadline)
+                if self.sidecar and "terminal" in _request.get():
+                    return _request.get()["terminal"]
                 if (not hasattr(current, "allowed") or current.allowed != scope.allowed
+                        or (self.sidecar and current.envelope != scope.envelope)
                         or current.target != scope.target):
                     if _request.get() is not None:
                         _request.get()["outcome"] = "rejected"
                     return fail(scope.envelope, 70, "Library not accessible", req.format)
-                wire, groups = await query_worker(
-                    self._commit, req, scope, candidates, result, deadline,
-                    timeout=max(0, deadline - time.monotonic()))
+                if self.sidecar:
+                    wire, groups = await self.reader.run(
+                        self._commit, req, scope, candidates, result, deadline)
+                else:
+                    wire, groups = await query_worker(
+                        self._commit, req, scope, candidates, result, deadline,
+                        timeout=max(0, deadline - time.monotonic()))
             except (ValueError, OSError):
                 return fail(scope.envelope, 0, "Search unavailable", req.format)
             self._event(req, "render", start)
@@ -312,6 +327,8 @@ class Runtime:
 
     async def readiness(self):
         def check():
+            if self.sidecar:
+                return self.reader.observed_ready(self._sync_observation, self.settings.m3_library_ids)
             with self.reader.read_lease(control=RecallControl(QueryBudget())) as lease:
                 manifest = lease.manifest
                 if not (manifest and manifest.verified and lease.generation_id

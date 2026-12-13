@@ -1,0 +1,81 @@
+services:
+  edge:
+    image: nd-search-python:m4
+    build: ../..
+    user: "10001:10004"
+    env_file: /etc/nd-search/edge.env
+    environment:
+      M4_CONTROL_SOCKET: /run/nd-search/control/owner.sock
+      M4_CONTROL_UID: "10002"
+      SEARCH_SIDECAR_SOCKET: /run/nd-search/rust/query.sock
+      SEARCH_SIDECAR_UID: "65532"
+      INDEX_DB_PATH: /var/lib/nd-search/sqlite/index.db
+    command: ["uvicorn", "app.m4_control.edge:create_app", "--factory", "--host", "0.0.0.0", "--port", "4534", "--workers", "${M4_WORKERS:-4}", "--no-access-log"]
+    ports: ["127.0.0.1:4534:4534"]
+    volumes:
+      - /run/nd-search:/run/nd-search:ro
+      - /var/lib/nd-search/sqlite:/var/lib/nd-search/sqlite:ro
+    restart: on-failure
+
+  coordinator:
+    image: nd-search-python:m4
+    user: "10002:10004"
+    env_file: /etc/nd-search/coordinator.env
+    environment:
+      M4_EDGE_UID: "10001"
+      M4_STATE_DIR: /var/lib/nd-search/control
+      SEARCH_SIDECAR_SOCKET: /run/nd-search/rust/query.sock
+      SEARCH_SIDECAR_UID: "65532"
+      INDEX_DB_PATH: /var/lib/nd-search/sqlite/index.db
+    command: ["python", "-m", "app.m4_control"]
+    healthcheck:
+      disable: true
+    volumes:
+      - /etc/nd-search/config:/etc/nd-search:ro
+      - /run/nd-search/control:/run/nd-search/control
+      - /run/nd-search/rust:/run/nd-search/rust:ro
+      - /var/lib/nd-search/control:/var/lib/nd-search/control
+      - /var/lib/nd-search/sqlite:/var/lib/nd-search/sqlite
+      - ../../scripts/m3_delta.py:/app/scripts/m3_delta.py:ro
+    restart: on-failure
+
+  sidecar:
+    image: nd-search-rust:m4
+    build: ../../rust/search-sidecar
+    user: "65532:10004"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file: /etc/nd-search/sidecar.env
+    environment:
+      SEARCH_SIDECAR_DATA_DIR: /var/lib/nd-search/tantivy
+      SEARCH_SIDECAR_QUERY_SOCK: /run/nd-search/rust/query.sock
+      SEARCH_SIDECAR_ADMIN_SOCK: /run/nd-search/rust/admin.sock
+      SEARCH_SIDECAR_QUERY_UIDS: "10001,10002,65532"
+      SEARCH_SIDECAR_ADMIN_UIDS: "10002"
+      SEARCH_SIDECAR_SCHEMA: 34506330c02f9c0da6749dadd25488424251eb1311098e7529137f1a582f7c38
+    volumes:
+      - /run/nd-search/rust:/run/nd-search/rust
+      - /var/lib/nd-search/tantivy:/var/lib/nd-search/tantivy
+    healthcheck:
+      test: ["CMD", "search-sidecar", "probe", "--sock", "/run/nd-search/rust/query.sock"]
+    restart: on-failure
+
+  importer:
+    image: nd-search-rust:m4
+    profiles: ["import"]
+    user: "10003:10003"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["importer"]
+    command: ["/source/navidrome.db", "${IMPORT_TX:-}", "${IMPORT_INSTANCE:-}"]
+    logging:
+      driver: none
+    volumes:
+      - /var/lib/nd-search/source:/source:ro
+    restart: "no"

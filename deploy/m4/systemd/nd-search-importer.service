@@ -1,0 +1,23 @@
+[Unit]
+Description=ND Search importer
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+User=10003
+Group=10003
+UMask=0027
+EnvironmentFile=/etc/nd-search/importer.env
+RestrictAddressFamilies=AF_UNIX
+StandardOutput=truncate:/var/lib/nd-search/import/batches.ndjson
+ReadWritePaths=/var/lib/nd-search/import
+ExecStart=/usr/local/bin/importer /var/lib/nd-search/source/navidrome.db ${IMPORT_TX} ${IMPORT_INSTANCE}
+Restart=no
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

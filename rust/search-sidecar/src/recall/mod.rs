@@ -1,0 +1,893 @@
+use crate::{
+    analysis::{self as text, analyze, compact, short, Analysis, Span},
+    index::{self, Record},
+    rank::{self, Context, Row},
+    wire::*,
+    Retrieval,
+};
+use std::{
+    collections::{BinaryHeap, HashMap, HashSet},
+    ops::Bound::*,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tantivy::{
+    query::{BooleanQuery, EnableScoring, Query, RangeQuery, TermQuery, TermSetQuery},
+    schema::{IndexRecordOption, Value},
+    DocAddress, Index, Searcher, TantivyDocument, Term, TERMINATED,
+};
+pub const QUOTAS: [(usize, usize); 5] = [(100, 128), (80, 128), (60, 112), (40, 96), (30, 48)];
+const LANES: [Lane; 5] = [
+    Lane::Literal,
+    Lane::Combination,
+    Lane::Pinyin,
+    Lane::Typo,
+    Lane::Longtail,
+];
+
+/// An immutable generation. T-18 owns lease issuance, expiry and calls release on disconnect.
+pub struct Engine {
+    searcher: Searcher,
+    gen: String,
+    rev: u64,
+    seq: u64,
+    contexts: Mutex<HashMap<String, Slot>>,
+}
+// A released in-flight lookup must never overwrite a replacement lease.
+enum Slot {
+    Searching(Arc<()>),
+    Ready(Context),
+}
+struct Clock<'a> {
+    cancel: &'a AtomicBool,
+    end: Instant,
+    soft: Instant,
+}
+impl Clock<'_> {
+    fn check(&self) -> Result<(), Error> {
+        if self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.end {
+            Err(Error::Deadline)
+        } else {
+            Ok(())
+        }
+    }
+}
+struct Part {
+    a: Analysis,
+    span: Span,
+    c: String,
+    py: String,
+}
+impl Part {
+    fn new(s: &str, span: Span) -> Self {
+        let a = analyze(s);
+        let c = compact(&a.simple);
+        let py = compact(&a.syllables.concat());
+        Self { a, span, c, py }
+    }
+}
+struct Plan {
+    truncated: bool,
+    whole: Part,
+    parts: Vec<Vec<Part>>,
+    required: Vec<Span>,
+    intent: Option<Version>,
+}
+impl Plan {
+    fn new(q: &str) -> Option<Self> {
+        let (ts, truncated) = text::query_terms(q);
+        if ts.is_empty() {
+            return None;
+        }
+        let join = |v: &[text::Term]| {
+            Part::new(
+                &v.iter()
+                    .map(|t| t.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                (v[0].span.0, v.last().unwrap().span.1),
+            )
+        };
+        let whole = join(&ts);
+        let mut parts = vec![];
+        if ts.len() > 1 {
+            let mut cuts = vec![1, ts.len() - 1, ts.len().div_ceil(2)];
+            cuts.sort();
+            cuts.dedup();
+            for i in cuts {
+                parts.push(vec![join(&ts[..i]), join(&ts[i..])])
+            }
+            if ts.len() > 2 {
+                parts.push(ts.iter().map(|t| Part::new(&t.text, t.span)).collect())
+            }
+        } else {
+            let chars: Vec<_> = whole.a.simple.chars().collect();
+            let n = chars.len();
+            let han = (4..=16).contains(&n) && chars.iter().copied().all(text::han);
+            if han || ((4..=24).contains(&n) && chars.iter().all(char::is_ascii_alphabetic)) {
+                for i in [n / 2, n / 2 + 1, n / 2 - 1] {
+                    if i > 1 && i < n - 1 && (han || i >= n / 2) {
+                        let cut = whole.span.0 + whole.a.spans[i].0;
+                        if cut < whole.span.1 {
+                            parts.push(vec![
+                                Part::new(
+                                    &chars[..i].iter().collect::<String>(),
+                                    (whole.span.0, cut),
+                                ),
+                                Part::new(
+                                    &chars[i..].iter().collect::<String>(),
+                                    (cut, whole.span.1),
+                                ),
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        let intent = ts.iter().find_map(|t| rank::version(&t.text));
+        Some(Self {
+            truncated,
+            whole,
+            parts,
+            required: ts.iter().map(|t| t.span).collect(),
+            intent,
+        })
+    }
+    fn probes(&self, lane: Lane) -> Vec<(&'static str, String)> {
+        let mut out = vec![];
+        let mut seen = HashSet::new();
+        let mut add = |field, s: &str| {
+            let v = (field, short(s));
+            if !s.is_empty() && seen.insert(v.clone()) {
+                out.push(v)
+            }
+        };
+        let p = &self.whole;
+        match lane {
+            Lane::WorkKb | Lane::Semantic => {}
+            Lane::Literal => {
+                add("literal", &p.a.original);
+                add("alias", &p.c);
+                add("compact", &p.c);
+                add("prefix", &p.c);
+            }
+            Lane::Combination => {
+                add("related", &p.c);
+                add("related", &p.py);
+                for v in &self.parts {
+                    for t in v {
+                        for k in [&t.c, &t.py] {
+                            for f in ["compact", "related", "initial", "pinyin", "alias"] {
+                                add(f, k)
+                            }
+                        }
+                    }
+                }
+            }
+            Lane::Pinyin => {
+                if p.c.chars().count() >= 2 && !p.c.chars().all(text::han) {
+                    add("pinyin", &p.py);
+                    add("initial", &p.c);
+                    add("prefix", &p.py);
+                    if p.c.len() >= 3 {
+                        for v in text::fuzzy(&short(&p.c)) {
+                            add("pinyin", &v)
+                        }
+                    }
+                }
+            }
+            Lane::Typo => {
+                let n = p.c.chars().count();
+                if (3..=64).contains(&n) {
+                    for tri in &p.a.tri {
+                        add("tri", tri)
+                    }
+                    if n <= 8 {
+                        for c in p.c.chars() {
+                            add("short", &c.to_string())
+                        }
+                    }
+                }
+            }
+            Lane::Longtail => {
+                add("alias", &p.c);
+                add("alias", &p.py);
+                if let Some(t) = p.a.tri.first() {
+                    add("tri", t)
+                } else {
+                    add("short", &p.c.chars().take(1).collect::<String>())
+                }
+            }
+        }
+        out
+    }
+}
+fn distance(a: &str, b: &str) -> Option<i32> {
+    let x: Vec<_> = a.chars().collect();
+    let n = x.len();
+    if !(3..=64).contains(&n) {
+        return None;
+    }
+    let limit = if n >= 6 { 2 } else { 1 };
+    let y: Vec<_> = b.chars().take(n + limit + 1).collect();
+    if n.abs_diff(y.len()) > limit {
+        return None;
+    }
+    let mut prev: Vec<_> = (0..=n).collect();
+    for (i, c) in y.iter().enumerate() {
+        let mut cur = vec![limit + 1; n + 1];
+        cur[0] = i + 1;
+        for j in 1.max((i + 1).saturating_sub(limit))..=n.min(i + 1 + limit) {
+            cur[j] = (prev[j] + 1)
+                .min(cur[j - 1] + 1)
+                .min(prev[j - 1] + usize::from(*c != x[j - 1]));
+        }
+        prev = cur;
+    }
+    (0 < prev[n] && prev[n] <= limit).then_some(prev[n] as i32)
+}
+#[derive(Clone, Copy)]
+struct Match {
+    i: i32,
+    confidence: u64,
+    exact: bool,
+}
+impl Match {
+    fn new(i: i32, confidence: u64) -> Self {
+        Self {
+            i,
+            confidence,
+            exact: i >= 96,
+        }
+    }
+}
+fn matches(p: &Part, a: &Analysis, lane: Lane) -> Option<Match> {
+    let comb = lane == Lane::Combination;
+    let c = compact(&a.simple);
+    if comb || lane == Lane::Literal {
+        if p.a.original == a.original {
+            return Some(Match::new(100, 3));
+        }
+        if p.c == c {
+            return Some(Match::new(
+                if p.c.chars().any(text::han) { 96 } else { 60 },
+                3,
+            ));
+        }
+        if c.starts_with(&p.c) {
+            return Some(Match::new(60, 3));
+        }
+    }
+    if (comb || lane == Lane::Pinyin)
+        && p.c.chars().count() >= 2
+        && p.c.chars().all(char::is_alphabetic)
+        && !p.c.chars().all(text::han)
+    {
+        if p.c != c && p.c == compact(&a.initials) {
+            return Some(Match::new(34, 2));
+        }
+        if text::aligned(&p.c, a, false)
+            && (p.py.len() >= 3 || p.py == compact(&a.syllables.concat()))
+        {
+            return Some(Match::new(
+                if p.py == compact(&a.syllables.concat()) {
+                    54
+                } else {
+                    50
+                },
+                2,
+            ));
+        }
+        if p.c.len() >= 3 && text::aligned(&p.c, a, true) {
+            return Some(Match::new(44, 2));
+        }
+    }
+    if comb || lane == Lane::Typo {
+        if let Some(d) = distance(&p.c, &c) {
+            let same = p.py == compact(&a.syllables.concat());
+            return Some(Match::new(
+                if same { 32 } else { 38 } - 4 * d,
+                if same { 1 } else { 2 },
+            ));
+        }
+    }
+    if lane == Lane::Longtail && c.contains(&p.c) && !c.starts_with(&p.c) {
+        return Some(Match::new(12, 1));
+    }
+    None
+}
+fn aliases(p: &Part, names: &[Analysis]) -> Option<Match> {
+    names
+        .iter()
+        .any(|a| {
+            a.forms.iter().any(|(_, v)| compact(v) == p.c) || compact(&a.simple).starts_with(&p.c)
+        })
+        .then_some(Match::new(78, 3))
+}
+fn role(edge: &Edge) -> Role {
+    match edge.role {
+        EdgeRole::Primary => Role::Main,
+        EdgeRole::Album => Role::Album,
+        EdgeRole::Featured => Role::Featured,
+        EdgeRole::AlbumArtist => Role::AlbumArtist,
+        EdgeRole::Artist => Role::Artist,
+    }
+}
+type Proof = (Evidence, Option<i32>);
+fn proof(lane: Lane, span: Span, r: Role, edge: Option<&Edge>, m: Option<Match>) -> Proof {
+    let points = m.map(|m| {
+        let penalty = if m.exact {
+            match r {
+                Role::Album => 10,
+                Role::Title => 0,
+                _ => 8,
+            }
+        } else {
+            0
+        };
+        let bonus = match r {
+            Role::Main => 12,
+            Role::Featured => 6,
+            Role::AlbumArtist => 2,
+            Role::Artist if edge.is_some() => -18,
+            _ => 0,
+        };
+        m.i - penalty + bonus
+    });
+    (
+        Evidence {
+            lane,
+            start: span.0 as u64,
+            end: span.1 as u64,
+            role: r,
+            related: edge.map(|e| e.to.clone()),
+            relation: edge.map(|e| e.relation.clone()),
+            confidence: m.map_or(0, |m| m.confidence),
+        },
+        points,
+    )
+}
+fn evaluate(rec: &Record, plan: &Plan, lane: Lane, clock: &Clock) -> Result<Vec<Proof>, Error> {
+    let own = match rec.doc.key.kind {
+        Kind::Artist => Role::Artist,
+        Kind::Album => Role::Album,
+        Kind::Song => Role::Title,
+    };
+    let whole = &plan.whole;
+    if lane != Lane::Combination {
+        let found = if lane == Lane::Longtail {
+            aliases(whole, &rec.aliases)
+                .map(|_| Match::new(30, 1))
+                .or_else(|| matches(whole, &rec.name, lane))
+        } else if lane == Lane::Literal && own != Role::Title {
+            matches(whole, &rec.name, lane).or_else(|| aliases(whole, &rec.aliases))
+        } else {
+            matches(whole, &rec.name, lane)
+        };
+        return Ok(found
+            .map(|m| vec![proof(lane, whole.span, own, None, Some(m))])
+            .unwrap_or_default());
+    }
+    if own == Role::Artist {
+        return Ok(vec![]);
+    }
+    let mut related = vec![];
+    for (i, name, names) in &rec.related {
+        clock.check()?;
+        related.push((
+            &rec.doc.edges[*i],
+            analyze(name),
+            names.iter().map(|a| analyze(a)).collect::<Vec<_>>(),
+        ))
+    }
+    let mut results = vec![];
+    let part = |p: &Part, allow_own: bool| -> Result<Vec<Proof>, Error> {
+        let mut items = vec![];
+        if allow_own {
+            if let Some(m) = matches(p, &rec.name, lane).or_else(|| aliases(p, &rec.aliases)) {
+                items.push(proof(lane, p.span, own, None, Some(m)))
+            }
+            if rank::version(&p.a.simple).is_some_and(|v| {
+                rank::features(&rec.name.simple, rec.doc.version)
+                    .1
+                    .contains(&v)
+            }) {
+                items.push(proof(
+                    lane,
+                    p.span,
+                    Role::Version,
+                    None,
+                    Some(Match::new(28, 3)),
+                ))
+            }
+        }
+        for (edge, name, names) in &related {
+            clock.check()?;
+            if let Some(m) = matches(p, name, lane).or_else(|| aliases(p, names)) {
+                items.push(proof(lane, p.span, role(edge), Some(edge), Some(m)))
+            }
+        }
+        Ok(items)
+    };
+    results.extend(part(whole, false)?);
+    for partition in &plan.parts {
+        let mut evidence = vec![];
+        let mut full = true;
+        for p in partition {
+            let v = part(p, true)?;
+            full &= !v.is_empty();
+            evidence.extend(v)
+        }
+        let fields: HashSet<_> = evidence
+            .iter()
+            .map(|(e, _)| match e.role {
+                Role::Main | Role::AlbumArtist | Role::Featured => Role::Artist,
+                r => r,
+            })
+            .collect();
+        if full && fields.len() >= 2 {
+            results.extend(evidence)
+        } else if own == Role::Album && plan.required.len() > 1 {
+            results.extend(
+                evidence
+                    .into_iter()
+                    .filter(|(e, m)| e.role == Role::Album && m.is_some_and(|v| v >= 86)),
+            )
+        }
+    }
+    Ok(results)
+}
+type BoxQuery = Box<dyn Query>;
+impl Engine {
+    pub fn memory(docs: Vec<Doc>) -> Result<Self, Error> {
+        let index = Index::create_in_ram(index::schema());
+        index::build(&index, docs)?;
+        Self::open(&index, "g".into(), 0, 0)
+    }
+    pub fn open(index: &Index, gen: String, rev: u64, seq: u64) -> Result<Self, Error> {
+        if index.schema() != index::schema() {
+            return Err(Error::Schema);
+        }
+        analyze("warm");
+        rank::features("", Version::Unknown);
+        Ok(Self {
+            searcher: index.reader().map_err(|_| Error::Unready)?.searcher(),
+            gen,
+            rev,
+            seq,
+            contexts: Mutex::new(HashMap::new()),
+        })
+    }
+    pub fn release(&self, lease: &str) {
+        if let Ok(mut c) = self.contexts.lock() {
+            c.remove(lease);
+        }
+    }
+    pub fn search_cancel(&self, r: Search, cancel: &AtomicBool) -> Result<SearchReply, Error> {
+        let now = Instant::now();
+        let clock = Clock {
+            cancel,
+            end: now + Duration::from_millis(100.min(r.budget_ms)),
+            soft: now + Duration::from_millis(60),
+        };
+        clock.check()?;
+        if r.gen != self.gen || r.min_seq > self.seq {
+            return Err(Error::Stale);
+        }
+        if r.kinds.is_empty() || r.libraries.is_empty() || r.limit == 0 {
+            return Err(Error::Invalid);
+        }
+        let token = Arc::new(());
+        {
+            let mut c = self.contexts.lock().map_err(|_| Error::Corrupt)?;
+            if c.contains_key(&r.lease) {
+                return Err(Error::Conflict);
+            }
+            if c.len() >= 256 {
+                return Err(Error::Busy);
+            }
+            c.insert(r.lease.clone(), Slot::Searching(token.clone()));
+        }
+        let result = self.retrieve(&r, &clock).map(|(ctx, cut)| {
+            let hits = ctx.rows.iter().map(|row| row.hit.clone()).collect();
+            (ctx, cut, hits)
+        });
+        let mut c = self.contexts.lock().map_err(|_| Error::Corrupt)?;
+        if !matches!(c.get(&r.lease),Some(Slot::Searching(t)) if Arc::ptr_eq(t,&token)) {
+            return Err(Error::Stale);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            c.remove(&r.lease);
+            return Err(Error::Deadline);
+        }
+        match result {
+            Ok((ctx, cut, hits)) => {
+                *c.get_mut(&r.lease).ok_or(Error::Stale)? = Slot::Ready(ctx);
+                Ok(SearchReply {
+                    v: 1,
+                    rid: r.rid,
+                    gen: self.gen.clone(),
+                    rev: self.rev,
+                    seq: self.seq,
+                    hits,
+                    cut,
+                })
+            }
+            Err(e) => {
+                c.remove(&r.lease);
+                Err(e)
+            }
+        }
+    }
+    pub fn rank_cancel(&self, r: Rank, cancel: &AtomicBool) -> Result<RankReply, Error> {
+        let now = Instant::now();
+        let clock = Clock {
+            cancel,
+            end: now + Duration::from_millis(20.min(r.budget_ms)),
+            soft: now,
+        };
+        let ctx = {
+            let mut c = self.contexts.lock().map_err(|_| Error::Corrupt)?;
+            if matches!(c.get(&r.lease), Some(Slot::Searching(_))) {
+                return Err(Error::Stale);
+            }
+            match c.remove(&r.lease) {
+                Some(Slot::Ready(ctx)) => ctx,
+                _ => return Err(Error::Stale),
+            }
+        };
+        rank::run(ctx, r, || clock.check())
+    }
+    fn candidates(
+        &self,
+        r: &Search,
+        k: Kind,
+        probes: &[(&str, String)],
+        cap: usize,
+        clock: &Clock,
+    ) -> Result<Vec<DocAddress>, Error> {
+        let s = self.searcher.schema();
+        let f = |name| s.get_field(name).unwrap();
+        let term = |name, v: &str| Term::from_field_text(f(name), v);
+        let query = |n, v: &str| {
+            Box::new(TermQuery::new(term(n, v), IndexRecordOption::WithFreqs)) as BoxQuery
+        };
+        let mut filters = vec![query("kind", index::kind(k))];
+        for (name, values) in [
+            ("library", &r.libraries),
+            ("id", &r.filters.ids),
+            ("genre", &r.filters.genres),
+        ] {
+            if !values.is_empty() {
+                filters.push(Box::new(TermSetQuery::new(
+                    values.iter().map(|v| term(name, v)),
+                )))
+            }
+        }
+        let year = |v| Included(Term::from_field_u64(f("year"), v));
+        if r.filters.year_min.is_some() || r.filters.year_max.is_some() {
+            filters.push(Box::new(RangeQuery::new(
+                r.filters.year_min.map_or(Unbounded, year),
+                r.filters.year_max.map_or(Unbounded, year),
+            )))
+        }
+        filters.push(Box::new(BooleanQuery::union(
+            probes.iter().map(|(n, v)| query(n, v)).collect(),
+        )));
+        let weight = BooleanQuery::intersection(filters)
+            .weight(EnableScoring::enabled_from_searcher(&self.searcher))
+            .map_err(|_| Error::Corrupt)?;
+        let mut heap = BinaryHeap::new();
+        for (ord, seg) in self.searcher.segment_readers().iter().enumerate() {
+            clock.check()?;
+            let mut scorer = weight.scorer(seg, 1.).map_err(|_| Error::Corrupt)?;
+            while scorer.doc() != TERMINATED {
+                clock.check()?;
+                let id = scorer.doc();
+                if !seg.is_deleted(id) {
+                    heap.push(std::cmp::Reverse((
+                        scorer.score().to_bits(),
+                        std::cmp::Reverse(DocAddress::new(ord as u32, id)),
+                    )));
+                    if heap.len() > cap {
+                        heap.pop();
+                    }
+                }
+                scorer.advance();
+            }
+        }
+        Ok(heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|std::cmp::Reverse((_, std::cmp::Reverse(a)))| a)
+            .collect())
+    }
+    fn retrieve(&self, r: &Search, clock: &Clock) -> Result<(Context, Vec<Cut>), Error> {
+        let mut ctx = Context {
+            rows: vec![],
+            required: vec![],
+            intent: None,
+        };
+        let mut cuts = vec![];
+        let Some(plan) = Plan::new(&r.q) else {
+            return Ok((ctx, cuts));
+        };
+        if plan.truncated || plan.whole.c.chars().count() > 64 {
+            cuts.push(Cut::Forms)
+        }
+        if matches!((r.filters.year_min,r.filters.year_max),(Some(a),Some(b)) if a>b) {
+            return Ok((ctx, cuts));
+        }
+        ctx.required = plan.required.clone();
+        ctx.intent = plan.intent;
+        let field = self.searcher.schema().get_field("record").unwrap();
+        let mut total = 0;
+        let mut lookup = HashMap::new();
+        let mut run = || -> Result<(), Error> {
+            for (n, lane) in LANES.into_iter().enumerate() {
+                clock.check()?;
+                if n >= 3 && Instant::now() >= clock.soft {
+                    cuts.push(Cut::Soft);
+                    break;
+                }
+                let (quota, forms) = QUOTAS[n];
+                let mut probes = plan.probes(lane);
+                let allowed = forms.min(512 - total);
+                if probes.len() > allowed {
+                    probes.truncate(allowed);
+                    if !cuts.contains(&Cut::Forms) {
+                        cuts.push(Cut::Forms)
+                    }
+                }
+                total += probes.len();
+                if probes.is_empty() {
+                    continue;
+                }
+                // A low-priority scorer may itself walk a high-frequency posting.
+                let scan = Clock {
+                    end: if n >= 3 {
+                        clock.soft.min(clock.end)
+                    } else {
+                        clock.end
+                    },
+                    ..*clock
+                };
+                let mut lists = vec![];
+                for k in [Kind::Album, Kind::Artist, Kind::Song] {
+                    if r.kinds.contains(&k) && !(lane == Lane::Combination && k == Kind::Artist) {
+                        lists.push(
+                            self.candidates(r, k, &probes, quota * 2, &scan)?
+                                .into_iter(),
+                        );
+                    }
+                }
+                let mut count = 0;
+                'round: loop {
+                    let mut found = false;
+                    for list in &mut lists {
+                        let Some(addr) = list.next() else { continue };
+                        found = true;
+                        clock.check()?;
+                        scan.check()?;
+                        let d: TantivyDocument =
+                            self.searcher.doc(addr).map_err(|_| Error::Corrupt)?;
+                        let rec: Record = serde_json::from_slice(
+                            d.get_first(field)
+                                .and_then(|v| v.as_bytes())
+                                .ok_or(Error::Corrupt)?,
+                        )
+                        .map_err(|_| Error::Corrupt)?;
+                        if rec
+                            .related
+                            .iter()
+                            .any(|(i, _, _)| *i >= rec.doc.edges.len())
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                        let mut proofs = evaluate(&rec, &plan, lane, &scan)?;
+                        clock.check()?;
+                        if proofs.is_empty() {
+                            continue;
+                        }
+                        let key = index::pk(&rec.doc.key, &rec.doc.library);
+                        let i = *lookup.entry(key).or_insert_with(|| {
+                            let (base, versions) =
+                                rank::features(&rec.name.simple, rec.doc.version);
+                            for (i, _, _) in &rec.related {
+                                let e = &rec.doc.edges[*i];
+                                if matches!(e.role, EdgeRole::Primary | EdgeRole::Album)
+                                    && !proofs.iter().any(|(p, _)| {
+                                        p.related.as_ref() == Some(&e.to)
+                                            && p.relation.as_ref() == Some(&e.relation)
+                                            && p.role == role(e)
+                                    })
+                                {
+                                    proofs.push(proof(
+                                        lane,
+                                        plan.whole.span,
+                                        role(e),
+                                        Some(e),
+                                        None,
+                                    ))
+                                }
+                            }
+                            let hit = Hit {
+                                key: rec.doc.key.clone(),
+                                library: rec.doc.library.clone(),
+                                score: 0,
+                                mask: 0,
+                                evidence: vec![],
+                            };
+                            ctx.rows.push(Row {
+                                hit,
+                                doc: rec.doc,
+                                base,
+                                versions,
+                                points: vec![],
+                            });
+                            ctx.rows.len() - 1
+                        });
+                        let row = &mut ctx.rows[i];
+                        row.hit.mask |= 1 << n;
+                        for (e, p) in proofs {
+                            clock.check()?;
+                            if !row.hit.evidence.contains(&e) {
+                                row.hit.evidence.push(e);
+                                row.points.push(p)
+                            }
+                        }
+                        count += 1;
+                        if count == quota {
+                            if !cuts.contains(&Cut::Quota) {
+                                cuts.push(Cut::Quota)
+                            }
+                            break 'round;
+                        }
+                    }
+                    if !found {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let outcome = run().and_then(|_| clock.check());
+        if clock.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Deadline);
+        }
+        match outcome {
+            Err(Error::Deadline) if Instant::now() < clock.end => cuts.push(Cut::Soft),
+            Err(Error::Deadline) => {
+                cuts.push(Cut::Hard);
+                ctx.rows.retain(|row| rank::high(row, &ctx.required))
+            }
+            other => other?,
+        }
+        // Prefer a complete multi-field proof before cutting to the requested page.
+        for row in &mut ctx.rows {
+            row.hit.score = rank::provisional(row, &ctx.required);
+        }
+        ctx.rows.sort_by(|a, b| {
+            let key = |x: &Row| (std::cmp::Reverse(x.hit.score), x.hit.mask.trailing_zeros());
+            key(a)
+                .cmp(&key(b))
+                .then_with(|| a.doc.key.id.cmp(&b.doc.key.id))
+                .then_with(|| index::kind(a.doc.key.kind).cmp(index::kind(b.doc.key.kind)))
+                .then_with(|| a.doc.library.cmp(&b.doc.library))
+        });
+        let mut counts = HashMap::new();
+        let floor = (r.limit as usize / r.kinds.len()).min(30);
+        let mut reserved = vec![];
+        let mut extra = vec![];
+        for row in ctx.rows.drain(..) {
+            let count = counts.entry(row.doc.key.kind).or_insert(0);
+            *count += 1;
+            if *count <= floor {
+                reserved.push(row)
+            } else {
+                extra.push(row)
+            }
+        }
+        reserved.extend(extra);
+        let limit = r.limit.min(300) as usize;
+        if reserved.len() > limit && !cuts.contains(&Cut::Quota) {
+            cuts.push(Cut::Quota)
+        }
+        reserved.truncate(limit);
+        ctx.rows = reserved;
+        Ok((ctx, cuts))
+    }
+}
+impl Retrieval for Engine {
+    fn search(&self, r: Search) -> Result<SearchReply, Error> {
+        self.search_cancel(r, &AtomicBool::new(false))
+    }
+    fn rank(&self, r: Rank) -> Result<RankReply, Error> {
+        self.rank_cancel(r, &AtomicBool::new(false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bounded_distance_counts_scalars() {
+        assert_eq!(distance("晴天", "青天"), None);
+        assert_eq!(distance("周结伦", "周杰伦"), Some(1));
+        assert_eq!(distance("abcde", "axbdy"), None);
+        assert_eq!(distance("abcdef", "axcdyf"), Some(2));
+        assert_eq!(distance("abcdef", "axyzyf"), None);
+    }
+
+    fn request(q: &str) -> Search {
+        serde_json::from_value(json!({"v":1,"rid":"0".repeat(32),"gen":"g","lease":"l",
+             "budget_ms":100,"libraries":["one"],"kinds":["song"],"q":q,"min_seq":0,
+             "filters":{"ids":[],"genres":[],"year_min":null,"year_max":null},"limit":300}))
+        .unwrap()
+    }
+    fn song(id: &str) -> Doc {
+        serde_json::from_value(
+            json!({"key":{"kind":"song","id":id},"library":"one","instance":"i",
+            "name":"abcdef","aliases":[],"genres":["g"],"year":2000,"duration_ms":100000,
+            "version":"studio","mbid":null,"isrc":"USABC1234567","edges":[
+            {"role":"primary","to":{"kind":"artist","id":"jay"},"relation":"edge"}]}),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn scoped_filters_and_partial_authorization() {
+        let mut a = song("jay");
+        a.key.kind = Kind::Artist;
+        a.name = "周杰伦".into();
+        a.edges.clear();
+        let mut b = song("b");
+        b.aliases.push("dub".into());
+        let mut c = song("c");
+        c.aliases.push("dub".into());
+        let e = Engine::memory(vec![a, b, c]).unwrap();
+        assert!(e.search(request("dub")).unwrap().hits.is_empty());
+        e.release("l");
+        let mut r = request("axcdyf");
+        r.filters.ids = vec!["b".into()];
+        r.filters.year_min = Some(2000);
+        r.filters.genres = vec!["g".into()];
+        let hits = e.search(r.clone()).unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key.id, "b");
+        assert_eq!(hits[0].mask, 8);
+        e.release("l");
+        r.filters.year_min = Some(2001);
+        assert!(e.search(r).unwrap().hits.is_empty());
+        e.release("l");
+        let hits = e.search(request("abcdef")).unwrap().hits;
+        assert_eq!(hits.len(), 2);
+        let accepted = hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| Accepted {
+                hit: i as u64,
+                proof: h
+                    .evidence
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, p)| p.related.is_none().then_some(j as u64))
+                    .collect(),
+                primary_complete: true,
+            })
+            .collect();
+        let r = Rank {
+            v: 1,
+            rid: "0".repeat(32),
+            budget_ms: 20,
+            lease: "l".into(),
+            accepted,
+        };
+        assert_eq!(e.rank(r.clone()).unwrap().order.len(), 2);
+        assert_eq!(e.rank(r), Err(Error::Stale));
+    }
+}

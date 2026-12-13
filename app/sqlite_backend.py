@@ -16,7 +16,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import Iterable
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -993,6 +993,7 @@ class SQLiteSearchBackend:
         self.source_identity = _safe_source(source_identity)
         self._configured_source = self.source_identity
         self.legacy_directory = Path(legacy_directory) if legacy_directory else None
+        self.publication_lock = nullcontext
         self._id_readers = threading.BoundedSemaphore(4)
 
     def _scope(self, source: SourceIdentity | None = None) -> _Scope | None:
@@ -1146,7 +1147,7 @@ class SQLiteSearchBackend:
         if not isinstance(session, _SQLiteBuildSession) or session._backend is not self:
             raise ValueError("Catalog build belongs to a different backend")
         scope, generation_id = session._scope, session._generation_id
-        with session._lock:
+        with self.publication_lock(), session._lock:
             if session._published is not None:
                 _sync(scope.directory)
                 return session._published
@@ -1192,6 +1193,10 @@ class SQLiteSearchBackend:
                         self._carry_delta_deletions(scope, pointer["active"])
                         if pointer["active"] not in self._disabled_generations(scope):
                             self._confirm_missing(session, pointer, database)
+                    if os.getenv("M4_STATE_DIR"):
+                        # Only published, inode-verified catalogs are visible to the Edge group.
+                        os.fchmod(session._lease_fd, 0o750)
+                        _sync(target)
                     _write_json(scope.directory / "active.json", {
                         "active": generation_id, "previous": pointer["active"],
                         "revision": uuid4().hex,
@@ -1613,7 +1618,7 @@ class SQLiteSearchBackend:
     def read_lease(self, *, control=None, allow_disabled=False):
         scope = self._scope()
         if scope is None or not scope.directory.exists():
-            if control is None:
+            if control is None and not os.getenv("M4_CONTROL_SOCKET"):
                 with self._legacy_snapshot() as legacy:
                     if legacy is not None:
                         yield _LegacyReadLease(*legacy)
@@ -1643,8 +1648,13 @@ class SQLiteSearchBackend:
                     resources.callback(_close_reader, connection, control)
                     if _file_identity(directory / _DATABASE) != identity:
                         raise RuntimeError("Catalog lease path changed during open")
-                    deletions = scope.deletion_connection(readonly=True, **options)
-                    resources.callback(_close_reader, deletions, control)
+                    if os.getenv("M4_CONTROL_SOCKET"):
+                        from app.m4_control.ipc import DeletionReader
+
+                        deletions = DeletionReader(scope)
+                    else:
+                        deletions = scope.deletion_connection(readonly=True, **options)
+                        resources.callback(_close_reader, deletions, control)
                     lease = _ReadLease(connection, manifest, scope, deletions, pointer["revision"])
             if disabled:
                 yield _ReadLease(None, None, None)
@@ -1652,7 +1662,7 @@ class SQLiteSearchBackend:
             if active is not None:
                 yield lease
                 return
-            if control is None:
+            if control is None and not os.getenv("M4_CONTROL_SOCKET"):
                 with self._legacy_snapshot() as legacy:
                     if legacy is not None:
                         yield _LegacyReadLease(*legacy)
@@ -1733,6 +1743,8 @@ class _ReadLease:
         proof = self.connection.execute(
             "SELECT source_key,source_kind FROM ingest_checkpoint").fetchone()
         instance = proof[0] if proof and proof[1] != "manual" else ""
+        if hasattr(self.deletions, "deletion"):
+            return self.deletions.deletion(_kind(kind), entity_id, instance)
         row = self.deletions.execute("SELECT epoch FROM catalog_deletion WHERE kind=? AND entity_id=? "
                                      "AND instance_key IN ('',?) ORDER BY epoch DESC LIMIT 1",
                                      (_kind(kind), entity_id, instance)).fetchone()
@@ -1777,6 +1789,8 @@ def _search(connection: sqlite3.Connection, request: SearchRequest, deleted) -> 
     instance = proof[0] if proof and proof[1] != "manual" else ""
 
     def visible(kind, entity_id, evidence):
+        if hasattr(deleted, "deletion"):
+            return deleted.deletion(kind, entity_id, instance) is None
         row = deleted.execute("SELECT epoch FROM catalog_deletion WHERE kind=? AND entity_id=? "
                               "AND instance_key IN ('',?) ORDER BY epoch DESC LIMIT 1",
                               (kind, entity_id, instance)).fetchone()

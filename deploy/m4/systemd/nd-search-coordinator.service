@@ -1,0 +1,25 @@
+[Unit]
+Description=ND Search coordinator
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=simple
+User=10002
+Group=10004
+UMask=0027
+EnvironmentFile=/etc/nd-search/coordinator.env
+Environment=M4_EDGE_UID=10001 M4_CONFIG=/etc/nd-search/config/search.env M4_STATE_DIR=/var/lib/nd-search/control
+ExecReload=/bin/kill -HUP $MAINPID
+WorkingDirectory=/opt/nd-search
+Environment=SEARCH_SIDECAR_SOCKET=/run/nd-search/rust/query.sock SEARCH_SIDECAR_UID=65532 INDEX_DB_PATH=/var/lib/nd-search/sqlite/index.db PYTHONDONTWRITEBYTECODE=1
+ReadWritePaths=/run/nd-search/control /var/lib/nd-search/control /var/lib/nd-search/sqlite
+ExecStart=/opt/nd-search/venv/bin/python -m app.m4_control
+Restart=on-failure
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

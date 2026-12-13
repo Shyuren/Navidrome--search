@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import math
+import os
 import re
 import threading
 import time
@@ -45,7 +46,8 @@ class LocalProvider:
 
 
 class AliasWorker:
-    def __init__(self, settings, provider=None, *, clock=None, timeout=None):
+    def __init__(self, settings, provider=None, *, clock=None, timeout=None, gate=None):
+        self.gate = gate
         self.enabled = settings.m3_ai_enabled
         self.clock = clock or time.monotonic
         self.provider = provider if provider is not None else LocalProvider()
@@ -69,7 +71,7 @@ class AliasWorker:
 
     def qsize(self):
         with self._lock:
-            return len(self._queue)
+            return len(self._queue) if self.gate is None else self.gate.stats()["queued"]
 
     def enqueue(self, event):
         return self._enqueue(event, expires_at=None)
@@ -96,6 +98,8 @@ class AliasWorker:
         with self._lock:
             if self._closed:
                 return False
+            if self.gate is not None:
+                return self.gate.admit(self, AliasEvent(normalized, (), event.confidence), expires_at)
             if len(self._queue) >= QUEUE_CAPACITY:
                 self.dropped += 1
                 return False
@@ -128,43 +132,54 @@ class AliasWorker:
         suggestions = []
         try:
             while not self._closed and not self.paused():
-                with self._lock:
-                    if not self._queue:
+                owner = self
+                if self.gate is not None:
+                    item = self.gate.take()
+                    if item is None:
                         break
-                    timestamp = self.clock() if now is None else now
-                    while (self._queue and self._queue[0][1] is not None
-                           and self._queue[0][1] <= timestamp):
-                        self._queue.popleft()
-                    if not self._queue:
-                        break
-                    if not self._reserve(timestamp):
-                        break
-                    event, _expires_at = self._queue.popleft()
+                    owner, event, _expires_at = item
+                else:
+                    with self._lock:
+                        if not self._queue:
+                            break
+                        timestamp = self.clock() if now is None else now
+                        while (self._queue and self._queue[0][1] is not None
+                               and self._queue[0][1] <= timestamp):
+                            self._queue.popleft()
+                        if not self._queue:
+                            break
+                        if not self._reserve(timestamp):
+                            break
+                        event, _expires_at = self._queue.popleft()
+                failed = False
                 try:
-                    async with asyncio.timeout(self.timeout):
+                    async with asyncio.timeout(owner.timeout):
                         # Synchronous providers are deliberately unsupported:
                         # cancelling to_thread cannot stop their actual work.
-                        if not inspect.iscoroutinefunction(self.provider.suggest):
+                        if not inspect.iscoroutinefunction(owner.provider.suggest):
                             raise TypeError("Async provider required")
-                        reply = await self.provider.suggest(event.normalized_public_tokens)
+                        reply = await owner.provider.suggest(event.normalized_public_tokens)
                     if not isinstance(reply, (tuple, list)) or not 1 <= len(reply) <= MAX_REFS:
-                        self.last_error = "invalid_reply"
+                        owner.last_error = "invalid_reply"
                         continue
                     safe = tuple(dict.fromkeys(t for t in reply
                                  if isinstance(t, str) and t in event.normalized_public_tokens
                                  and _TOKEN.fullmatch(t)))[:MAX_REFS]
                     if safe:
                         suggestion = AliasSuggestion(safe)
-                        self.pending_suggestions.append(suggestion)
+                        owner.pending_suggestions.append(suggestion)
                         suggestions.append(suggestion)
-                    self.last_error = None
+                    owner.last_error = None
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 -- no provider text crosses the boundary
-                    self.last_error = "provider_unavailable"
-                    self._until = self.clock() + BREAKER_SECONDS
+                    failed = True
+                    owner.last_error = "provider_unavailable"
+                    owner._until = owner.clock() + BREAKER_SECONDS
                     break
                 finally:
+                    if self.gate is not None:
+                        self.gate.finish(failed=failed)
                     # Do not retain verified references in the review queue.
                     del event
             return tuple(suggestions)
@@ -191,5 +206,9 @@ class AliasWorker:
             await asyncio.sleep(0)
 
 
-def create_worker(settings, provider=None, *, clock=None, timeout=None):
-    return AliasWorker(settings, provider, clock=clock, timeout=timeout)
+def create_worker(settings, provider=None, *, clock=None, timeout=None, gate=None):
+    if gate is None and os.getenv("M4_CONTROL_SOCKET"):
+        from app.m4_control.ipc import RemoteGate
+
+        gate = RemoteGate()
+    return AliasWorker(settings, provider, clock=clock, timeout=timeout, gate=gate)

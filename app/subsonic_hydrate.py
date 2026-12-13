@@ -154,10 +154,14 @@ def _object(kind, ident, payload, scope):
         'main_artists_complete': payload.get('mainArtistsComplete') in (True, 'true')})
 
 
-def verify(read, wire, scope):
+def verify(read, wire, scope, *, single_album=False):
     if read.kind not in _KINDS or not valid_id(read.id):
         raise ValueError('Invalid read')
     root = _envelope(wire)
+    if (single_album and read.kind == "album" and read.expected_keys == (read.id,)
+            and isinstance(root.get("song"), list)):
+        # Unscoped siblings cannot prove any song, even with matching IDs.
+        root = {k: v for k, v in root.items() if k != "song"}
     if set(root) & set(_KINDS) != {read.kind}:
         raise ValueError('Wrong read container')
     payload = root.get(read.kind)
@@ -211,7 +215,7 @@ def batch_auth_equivalent(req):
         or (values.get('t') and values.get('s') and not values.get('p'))))
 
 
-def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=False):
+def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=False, edge_rank=None):
     """The transport owns stream cleanup; its await ends after real IO stops.
 
     Production catalog candidates default to fresh caller-only authorization;
@@ -273,7 +277,8 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
                         'GET', '/rest/get' + read.kind.title() + '.view',
                         credentials + (('id', read.id),), req.auth.headers)
                     wire = await transport(outbound)
-                    rows = () if wire.status == 404 else verify(read, wire, scope)
+                    rows = () if wire.status == 404 else verify(
+                        read, wire, scope, single_album=edge_rank is not None)
                     if time.monotonic() < deadline:
                         decide(read, rows)
                 except _Revoked:
@@ -351,7 +356,10 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
             rank_token = query_deadline.set(min(deadline, inherited)
                                             if inherited is not None else deadline)
             try:
-                rows = rank_verified(rows, scope, candidates=candidates)
+                if edge_rank:
+                    rows = await edge_rank(rows)
+                else:
+                    rows = rank_verified(rows, scope, candidates=candidates)
             finally:
                 query_deadline.reset(rank_token)
             if rows is None:
