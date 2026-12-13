@@ -1,0 +1,244 @@
+{
+  "schema": "m3.clients/1",
+  "source": "mock",
+  "sanitized": true,
+  "fixtures": {
+    "legacy_xml": "legacy.xml",
+    "legacy_json": "legacy.json"
+  },
+  "redactions": [
+    {
+      "placeholder": "<REDACTED>",
+      "applies_to": [
+        "Authorization header",
+        "Cookie header",
+        "username",
+        "password",
+        "token",
+        "salt",
+        "server address",
+        "original query"
+      ],
+      "note": "All request credentials, identities, server addresses and free-text queries are replaced before recording."
+    },
+    {
+      "placeholder": "mock-*",
+      "applies_to": ["entity IDs", "entity titles", "artist and album names"],
+      "note": "Catalog identifiers and names are synthetic mock values with no relation to a real library."
+    }
+  ],
+  "clients": [
+    {
+      "name": "DSub",
+      "kind": "third_party_subsonic",
+      "platform": "android",
+      "version": "6.1.4",
+      "source": "mock",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/rest/search3.view",
+          "format": "json",
+          "query": {
+            "query": "<REDACTED>",
+            "artistCount": "20",
+            "artistOffset": "0",
+            "albumCount": "20",
+            "albumOffset": "0",
+            "songCount": "20",
+            "songOffset": "0",
+            "f": "json",
+            "c": "DSub",
+            "v": "1.16.1",
+            "u": "<REDACTED>",
+            "t": "<REDACTED>",
+            "s": "<REDACTED>"
+          },
+          "headers": {
+            "Authorization": "<REDACTED>",
+            "Cookie": "<REDACTED>",
+            "User-Agent": "DSub/6.1.4"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/rest/search2.view",
+          "format": "xml",
+          "form": {
+            "query": "<REDACTED>",
+            "artistCount": "20",
+            "artistOffset": "0",
+            "albumCount": "20",
+            "albumOffset": "0",
+            "songCount": "20",
+            "songOffset": "0",
+            "f": "xml",
+            "c": "DSub",
+            "v": "1.16.1",
+            "u": "<REDACTED>",
+            "t": "<REDACTED>",
+            "s": "<REDACTED>"
+          },
+          "headers": {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": "<REDACTED>",
+            "Cookie": "<REDACTED>"
+          }
+        }
+      ],
+      "responses": [
+        {
+          "format": "json",
+          "status": 200,
+          "body": {
+            "subsonic-response": {
+              "status": "ok",
+              "version": "1.16.1",
+              "type": "navidrome",
+              "serverVersion": "0.64.2",
+              "openSubsonic": true,
+              "searchResult3": {
+                "artist": [],
+                "album": [],
+                "song": [
+                  {
+                    "id": "mock-song-1",
+                    "parent": "mock-album-1",
+                    "title": "Mock Song One",
+                    "artist": "Mock Artist",
+                    "album": "Mock Album One",
+                    "isDir": false,
+                    "coverArt": "mock-cover-1",
+                    "duration": 214,
+                    "playCount": 7,
+                    "starred": "2024-01-02T03:04:05Z"
+                  },
+                  {
+                    "id": "mock-song-2",
+                    "parent": "mock-album-2",
+                    "title": "Mock Song Two",
+                    "artist": "Mock Artist",
+                    "album": "Mock Album Two",
+                    "isDir": false,
+                    "coverArt": "mock-cover-2",
+                    "duration": 198,
+                    "playCount": 0
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "format": "xml",
+          "status": 200,
+          "body": "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\" type=\"navidrome\" serverVersion=\"0.64.2\" openSubsonic=\"true\"><searchResult2><song id=\"mock-song-1\" title=\"Mock Song One\" artist=\"Mock Artist\" album=\"Mock Album One\"/><song id=\"mock-song-2\" title=\"Mock Song Two\" artist=\"Mock Artist\" album=\"Mock Album Two\"/></searchResult2></subsonic-response>"
+        }
+      ]
+    },
+    {
+      "name": "Symfonium",
+      "kind": "third_party_subsonic",
+      "platform": "android",
+      "version": "9.2.0",
+      "source": "mock",
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/rest/search3",
+          "format": "json",
+          "query": {
+            "query": "<REDACTED>",
+            "artistCount": "10",
+            "artistOffset": "0",
+            "albumCount": "10",
+            "albumOffset": "0",
+            "songCount": "50",
+            "songOffset": "0",
+            "f": "json",
+            "c": "Symfonium",
+            "v": "1.16.1",
+            "u": "<REDACTED>",
+            "t": "<REDACTED>",
+            "s": "<REDACTED>"
+          },
+          "headers": {
+            "Authorization": "<REDACTED>",
+            "Cookie": "<REDACTED>",
+            "User-Agent": "Symfonium/9.2.0"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/rest/search.view",
+          "format": "xml",
+          "form": {
+            "query": "<REDACTED>",
+            "artistCount": "10",
+            "artistOffset": "0",
+            "albumCount": "10",
+            "albumOffset": "0",
+            "songCount": "50",
+            "songOffset": "0",
+            "f": "xml",
+            "c": "Symfonium",
+            "v": "1.16.1",
+            "u": "<REDACTED>",
+            "t": "<REDACTED>",
+            "s": "<REDACTED>"
+          },
+          "headers": {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": "<REDACTED>",
+            "Cookie": "<REDACTED>"
+          }
+        }
+      ],
+      "responses": [
+        {
+          "format": "json",
+          "status": 200,
+          "body": {
+            "subsonic-response": {
+              "status": "ok",
+              "version": "1.16.1",
+              "type": "navidrome",
+              "serverVersion": "0.64.2",
+              "openSubsonic": true,
+              "searchResult3": {
+                "artist": [],
+                "album": [],
+                "song": [
+                  {
+                    "id": "mock-song-1",
+                    "title": "Mock Song One",
+                    "artist": "Mock Artist",
+                    "album": "Mock Album One",
+                    "isDir": false,
+                    "duration": 214,
+                    "playCount": 7,
+                    "starred": "2024-01-02T03:04:05Z"
+                  },
+                  {
+                    "id": "mock-song-2",
+                    "title": "Mock Song Two",
+                    "artist": "Mock Artist",
+                    "album": "Mock Album Two",
+                    "isDir": false,
+                    "duration": 198,
+                    "playCount": 0
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "format": "xml",
+          "status": 200,
+          "body": "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\" type=\"navidrome\" serverVersion=\"0.64.2\" openSubsonic=\"true\"><searchResult><match id=\"mock-song-1\" title=\"Mock Song One\" artist=\"Mock Artist\" album=\"Mock Album One\"/><match id=\"mock-song-2\" title=\"Mock Song Two\" artist=\"Mock Artist\" album=\"Mock Album Two\"/></searchResult></subsonic-response>"
+        }
+      ]
+    }
+  ]
+}

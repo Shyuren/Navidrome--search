@@ -6,12 +6,13 @@ caller's credentials, so the index never supplies records to the caller.
 
 import asyncio
 import copy
-import ipaddress
+import importlib
 import json
 import logging
 import re
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from urllib.parse import parse_qsl, unquote_plus, urlencode
@@ -22,6 +23,7 @@ import httpx
 from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring as safe_xml
 from fastapi import FastAPI, Request
+from starlette.requests import ClientDisconnect
 from starlette.responses import Response, StreamingResponse
 
 from app.access_log import install_log_redaction
@@ -38,9 +40,17 @@ from app.native_hydrate import (
     native_url,
     wait_for_cleanup,
 )
-from app.native_search import ordered_entities, parse_search
+from app.native_search import ordered_entities, parse_envelope, parse_search
 from app.query_work import QueryBudget, query_deadline, query_worker
 from app.search_backend import create_search_backend
+from app.subsonic_auth import authorize as authorize_subsonic
+from app.subsonic_codec import DecodeBudget, decode_budget, read_frame
+from app.subsonic_codec import fail as fail_subsonic
+from app.subsonic_codec import parse as parse_subsonic
+from app.subsonic_contract import Error as SubsonicError
+from app.subsonic_contract import Request as SubsonicRequest
+from app.subsonic_contract import Wire as SubsonicWire
+from app.subsonic_search import dispatch as dispatch_subsonic
 
 log = logging.getLogger(__name__)
 HOP_HEADERS = {
@@ -60,6 +70,7 @@ MAX_SEARCH_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_SEARCH_BYTES = MAX_SEARCH_RESPONSE_BYTES
 MAX_QUERY_LENGTH = 256
 MAX_FORM_BYTES = 64 * 1024
+_native_state = ContextVar("m3_native_state", default=None)
 
 
 def clean_headers(headers, *, changed=False, request=False):
@@ -395,6 +406,42 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                        navidrome_db_path=settings.navidrome_db_path)
     native_backend = (indexer if hasattr(indexer, "search_ids") else
                       create_search_backend(settings)) if settings.native_search_mode == "ids" else None
+    subsonic_reader = (native_backend or (indexer if hasattr(indexer, "search_ids") else
+                       create_search_backend(settings))) if settings.subsonic_search_mode == "ids" else None
+
+    async def online_pool(upstream_request, *, budget=None, deadline=None):
+        """T-09/T-11 injection: await pool(UpstreamRequest, budget=..., deadline=...).
+
+        Request context supplies the shared budget when adapters omit it. The
+        pool returns a decoded Wire charged exactly once, and owns stream close.
+        """
+        if (not re.fullmatch(r"/rest/[A-Za-z0-9]+(?:\.view)?", upstream_request.path)
+                or upstream_request.method not in {"GET", "POST"}):
+            raise ValueError("Invalid Subsonic upstream request")
+        # Each call borrows only connections, never the shared client's cookie jar.
+        headers = [(k, v) for k, v in upstream_request.headers
+                   if k.lower() not in set(settings.strip_auth_headers) | {
+                       "host", "remote-user", "forwarded", "x-forwarded-for",
+                       "x-forwarded-host", "x-forwarded-proto", "accept-encoding"}]
+        headers.append(("accept-encoding", "identity"))
+        async with httpx.AsyncClient(transport=BorrowedTransport(app.state.client),
+                                    timeout=settings.request_timeout_seconds,
+                                    trust_env=False, follow_redirects=False) as isolated:
+            url = settings.navidrome_url.rstrip("/") + upstream_request.path
+            async with asyncio.timeout_at(deadline):
+                response = await isolated.send(isolated.build_request(
+                    upstream_request.method, url, params=upstream_request.params,
+                    headers=headers, content=upstream_request.body), stream=True)
+            response.stream = ShieldedCloseStream(response.stream)
+            budget = budget or decode_budget.get() or DecodeBudget()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    data = await read_frame(response, budget)
+                hs = tuple(clean_headers(response.headers.raw, changed=True))
+                return SubsonicWire(response.status_code, hs + (
+                    (b"content-length", str(len(data)).encode()),), data, budget)
+            finally:
+                await close_upstream(response)
 
     def native_ready():
         if hasattr(native_backend, "read_lease"):
@@ -413,41 +460,94 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                               settings.ai_alias_extra_body_json,
                               *settings.ai_alias_extra_body_secrets,
                               *settings.ai_alias_extra_headers.values())
-        set_default_indexer(indexer)
-        if isinstance(indexer, SearchIndexer):
+        access_logger = logging.getLogger("uvicorn.access")
+        initial_filters = tuple(access_logger.filters)
+        @asynccontextmanager
+        async def index_scope():
             try:
-                await indexer.initialize()
-            except Exception as exc:  # noqa: BLE001 -- an optional index cannot stop proxy startup
-                log.warning("Search index unavailable at startup (%s)", type(exc).__name__)
-        async with httpx.AsyncClient(
+                set_default_indexer(indexer)
+                if isinstance(indexer, SearchIndexer):
+                    try:
+                        await indexer.initialize()
+                    except Exception as exc:  # noqa: BLE001 -- optional index
+                        log.warning("Search index unavailable at startup (%s)", type(exc).__name__)
+                yield
+            finally:
+                async def close_index():
+                    try:
+                        if isinstance(indexer, SearchIndexer):
+                            await asyncio.to_thread(indexer.close)
+                    finally:
+                        set_default_indexer(None)
+                        from app.access_log import M3PathOnlyFilter
+
+                        for installed in tuple(access_logger.filters):
+                            if (isinstance(installed, M3PathOnlyFilter)
+                                    and installed not in initial_filters):
+                                access_logger.removeFilter(installed)
+                await wait_for_cleanup(asyncio.create_task(close_index()))
+
+        async with index_scope(), httpx.AsyncClient(
             transport=transport, follow_redirects=False, trust_env=False,
             timeout=httpx.Timeout(settings.request_timeout_seconds, read=None),
         ) as client:
             app.state.client = client
-            app.state.ai_aliases = (
-                AIAliases(settings, indexer, transport=ai_transport)
-                if settings.ai_alias_api_key and isinstance(indexer, SearchIndexer) else None
-            )
+            app.state.subsonic_services = None
+            app.state.subsonic_runtime = None
+            app.state.ai_aliases = None
             task = None
-            if settings.navidrome_user and settings.navidrome_password:
-                task = asyncio.create_task(indexer.run())
-            else:
-                log.warning("Index credentials unset; automatic index refresh disabled")
             try:
+                if settings.subsonic_search_mode == "ids":
+                    try:
+                        runtime = importlib.import_module("app.subsonic_runtime")
+                    except ModuleNotFoundError as exc:
+                        if exc.name != "app.subsonic_runtime":
+                            raise
+                    else:
+                        app.state.subsonic_services = runtime.build_services(
+                            settings, online_pool, subsonic_reader)
+                        owner = getattr(app.state.subsonic_services.recall, "__self__", None)
+                        if callable(getattr(owner, "available_for", None)):
+                            app.state.subsonic_runtime = owner
+                            original_close = owner.close
+                            close_task = None
+
+                            async def close_runtime_once():
+                                # Both factories share one cleanup, including its failure.
+                                nonlocal close_task
+                                if close_task is None:
+                                    close_task = asyncio.create_task(original_close())
+                                await wait_for_cleanup(close_task)
+
+                            owner.close = close_runtime_once
+                        from app.access_log import install_m3_access_log_redaction
+                        install_m3_access_log_redaction()
+                app.state.ai_aliases = (
+                    AIAliases(settings, indexer, transport=ai_transport)
+                    if settings.ai_alias_api_key and isinstance(indexer, SearchIndexer) else None
+                )
+                if settings.navidrome_user and settings.navidrome_password:
+                    task = asyncio.create_task(indexer.run())
+                else:
+                    log.warning("Index credentials unset; automatic index refresh disabled")
                 yield
             finally:
-                if task:
-                    task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await task
-                for pending in tuple(enhancements):
-                    pending.cancel()
-                await asyncio.gather(*tuple(enhancements), return_exceptions=True)
-                if app.state.ai_aliases is not None:
-                    await app.state.ai_aliases.close()
-                if isinstance(indexer, SearchIndexer):
-                    await asyncio.to_thread(indexer.close)
-                set_default_indexer(None)
+                async def cleanup():
+                    try:
+                        if task:
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                        for pending in tuple(enhancements):
+                            pending.cancel()
+                        await asyncio.gather(*tuple(enhancements), return_exceptions=True)
+                    finally:
+                        try:
+                            if app.state.ai_aliases is not None:
+                                await app.state.ai_aliases.close()
+                        finally:
+                            if app.state.subsonic_runtime is not None:
+                                await app.state.subsonic_runtime.close()
+                await wait_for_cleanup(asyncio.create_task(cleanup()))
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.indexer = indexer
@@ -572,6 +672,46 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         return bytes(data)
 
     async def native_proxy(request, body):
+        services = app.state.subsonic_services
+        runtime = getattr(getattr(services, "recall", None), "__self__", None)
+        metrics = getattr(runtime, "metrics", None)
+        started = time.monotonic()
+        managed = getattr(app.state, "m3_managed", False) and runtime is not None
+        ceiling = min(settings.request_timeout_seconds, runtime.ceiling) if managed else (
+            settings.request_timeout_seconds)
+        state = {"deadline": started + ceiling, "enhancement_deadline": started + min(
+            ceiling, settings.search_enhancement_timeout_seconds), "enhanced": False}
+        token = _native_state.set(state)
+        op = request.url.path.rstrip("/").rsplit("/", 1)[-1]
+        outcome = "error"
+        if metrics is not None:
+            metrics.record_request(op, "ok")
+        try:
+            response = await native_request(request, body)
+            outcome = ("rejected" if response.status_code in {400, 401, 403} else
+                       "error" if response.status_code >= 499 else
+                       "ok" if state["enhanced"] else "fallback")
+            return response
+        finally:
+            if time.monotonic() >= state["deadline"] and not state["enhanced"]:
+                outcome = "timeout"
+            if metrics is not None:
+                from app.m3_metrics import Event
+
+                if outcome == "ok":
+                    metrics.record_enhancement()
+                elif outcome == "timeout":
+                    metrics.record_timeout()
+                elif outcome == "rejected":
+                    metrics.record_rejection()
+                else:
+                    metrics.record_bypass()
+                metrics.observe(Event("native", op, "total", outcome, "complete"
+                                      if outcome == "ok" else "unavailable",
+                                      (time.monotonic() - started) * 1000, "0"))
+            _native_state.reset(token)
+
+    async def native_request(request, body):
         if request.method != "GET":
             return await native_enhancement(request, body)
 
@@ -595,7 +735,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             watcher.cancel()
             if not work.done():
                 work.cancel()
-            await asyncio.gather(work, watcher, return_exceptions=True)
+            await wait_for_cleanup(asyncio.gather(work, watcher, return_exceptions=True))
 
     async def native_enhancement(request, body):
         query = list(request.query_params.multi_items())
@@ -609,7 +749,11 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
             rewritten = None
             if spec is not None and spec.sort == "relevance":
                 rewritten = [(k, v) for k, v in query if k not in {"_sort", "_order"}]
-            deadline = time.monotonic() + settings.request_timeout_seconds
+            if spec is not None and spec.fallback_filters is not None:
+                # Upstream fallback still needs the search text.
+                rewritten = list(query) if rewritten is None else rewritten
+                rewritten.append(("_filters", spec.fallback_filters))
+            deadline = _native_state.get()["deadline"]
             try:
                 async with asyncio.timeout_at(deadline):
                     upstream = await send(request, query=rewritten, body=body, search=True)
@@ -620,23 +764,26 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         if spec is None or expansion_slots.locked():
             return await fallback_native()
         await expansion_slots.acquire()
-        # Local origins get the stricter LAN ceiling. Public origins have an
-        # absolute ceiling as well, even if the legacy timeout is much larger.
-        host = httpx.URL(settings.navidrome_url).host
-        try:
-            local = ipaddress.ip_address(host).is_private
-        except ValueError:
-            local = "." not in host or host.endswith(".localhost")
-        timeout = min(settings.search_enhancement_timeout_seconds, .18 if local else .5)
-        token = query_deadline.set(time.monotonic() + timeout)
+        timeout = max(0, _native_state.get()["enhancement_deadline"] - time.monotonic())
+        token = query_deadline.set(_native_state.get()["enhancement_deadline"])
         auth_terminal = {}
         try:
             async with asyncio.timeout(timeout):
                 if spec.start >= 64 or not await query_worker(native_ready, timeout=timeout):
                     raise ValueError("Native catalog unavailable or deep page")
                 budget = QueryBudget()
+                library_ids = None
+                for key, value in spec.params:
+                    if key == "library_id":
+                        library_ids = (int(value),)
+                    elif key in {"_filters", "filter", "_filter"}:
+                        library = parse_envelope(value).get("library_id")
+                        if library is not None:
+                            library_ids = (int(library),)
                 candidates = await query_worker(
-                    native_backend.search_ids, SearchRequest(spec.term, kind=spec.kind, limit=65, restrict_ids=spec.restrict_ids),
+                    native_backend.search_ids, SearchRequest(
+                        spec.term, kind=spec.kind, limit=65, restrict_ids=spec.restrict_ids,
+                        library_ids=library_ids),
                     budget=budget, timeout=timeout)
                 if not candidates.generation_id or candidates.stop_reason == "unavailable":
                     raise ValueError("Unverified candidates")
@@ -679,6 +826,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                     response.raw_headers.append((b"content-length", str(len(data)).encode()))
                     return response
                 payload = json.dumps(entities[spec.start:spec.end], ensure_ascii=False).encode()
+                _native_state.get()["enhanced"] = True
                 response = Response(payload, media_type="application/json")
                 excluded = {b"content-range", b"cache-control", b"x-total-count", b"content-type"}
                 response.raw_headers = [(k, v) for k, v in clean_headers(headers.raw, changed=True)
@@ -736,9 +884,143 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         return Response(json.dumps(status), status_code=200 if ready else 503,
                         media_type="application/json")
 
+
+    async def subsonic_enhancement(request, body, deadline, entered):
+        parsed = parse_subsonic(request.method, request.url.path,
+                                request.scope.get("query_string", b""),
+                                tuple(request.headers.raw), body or b"")
+        services = app.state.subsonic_services
+        owner = getattr(getattr(services, "recall", None), "__self__", None)
+        runtime = owner if callable(getattr(owner, "available_for", None)) else None
+        if settings.subsonic_search_mode == "ids" and isinstance(parsed, SubsonicError):
+            if runtime is not None:
+                runtime.entry_failure(request.url.path, "rejected", entered)
+            return Response("Invalid request", status_code=parsed.status)
+        available = (runtime is None or runtime.available_for(
+            parsed, managed=getattr(app.state, "m3_managed", False))) if isinstance(
+                parsed, SubsonicRequest) else False
+        if (settings.subsonic_search_mode == "ids" and services is not None
+                and isinstance(parsed, SubsonicRequest)):
+            if runtime is not None:
+                async with runtime.request(parsed, deadline - .02, entered=entered) as admitted:
+                    return await subsonic_dispatch(request, body, parsed, services, runtime,
+                                                   deadline, available and admitted)
+            return await subsonic_dispatch(request, body, parsed, services, None,
+                                           deadline, available)
+        return await subsonic_fallback(request, body, parsed, deadline)
+
+    async def subsonic_dispatch(request, body, parsed, services, runtime, deadline, available):
+        if available:
+            budget = DecodeBudget()
+            parsed = dataclass_replace(parsed, decode_budget=budget)
+            token = decode_budget.set(budget)
+            try:
+                start = time.monotonic()
+                async def caller_pool(outbound):
+                    return await online_pool(outbound, budget=budget, deadline=deadline - .02)
+                scope = await authorize_subsonic(parsed, caller_pool, deadline - .02)
+                if runtime is not None:
+                    runtime._event(parsed, "authorize", start,
+                                   "rejected" if isinstance(scope, SubsonicWire) else "ok")
+                    if isinstance(scope, SubsonicWire):
+                        from app.subsonic_runtime import _request
+                        _request.get()["outcome"] = "rejected"
+                outcome = scope if isinstance(scope, SubsonicWire) else await dispatch_subsonic(
+                    dataclass_replace(parsed, scope=scope), services, deadline - .02)
+                if runtime is not None and not isinstance(scope, SubsonicWire) and not scope.target:
+                    from app.subsonic_runtime import _request
+                    _request.get().update(enhanced=True, alias=None)
+                    runtime._event(parsed, "render", start, reason="empty")
+            finally:
+                decode_budget.reset(token)
+            if isinstance(outcome, SubsonicWire):
+                response = Response(outcome.body, status_code=outcome.status)
+                response.raw_headers = clean_headers(outcome.headers)
+                return response
+            if parsed.op == "search":
+                outcome = fail_subsonic(parsed.meta, 0, "Search unavailable", parsed.format)
+                response = Response(outcome.body, status_code=outcome.status)
+                response.raw_headers = list(outcome.headers)
+                return response
+        return await subsonic_fallback(request, body, parsed, deadline)
+
+    async def subsonic_fallback(request, body, parsed, deadline):
+        if (settings.subsonic_search_mode == "ids"
+                and isinstance(parsed, SubsonicRequest) and parsed.op == "search"):
+            outcome = fail_subsonic(parsed.meta, 0, "Search unavailable", parsed.format)
+            response = Response(outcome.body, status_code=outcome.status)
+            response.raw_headers = list(outcome.headers)
+            return response
+        try:
+            async with asyncio.timeout_at(deadline):
+                upstream = await send(request, body=body, search=True)
+        except (httpx.HTTPError, TimeoutError):
+            return Response("Upstream unavailable", status_code=502)
+        return stream_response(upstream, deadline)
+
     @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"])
     async def proxy(request: Request, path: str):
         body, form = b"" if request.method in {"GET", "HEAD"} else None, None
+        if (settings.subsonic_search_mode != "legacy"
+                and request.url.path in SEARCH_PATHS - NATIVE_PATHS.keys()):
+            entered = time.monotonic()
+            services = app.state.subsonic_services
+            runtime = getattr(getattr(services, "recall", None), "__self__", None)
+            deadline = entered + getattr(runtime, "ceiling",
+                                         settings.search_enhancement_timeout_seconds)
+            # Read form bodies with a bound before any optional service or upstream IO.
+            if body is None and settings.subsonic_search_mode == "ids":
+                data = bytearray()
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        async for chunk in request.stream():
+                            data.extend(chunk)
+                            if len(data) > MAX_FORM_BYTES:
+                                if callable(getattr(runtime, "entry_failure", None)):
+                                    runtime.entry_failure(request.url.path, "rejected", entered)
+                                return Response("Invalid request", status_code=400)
+                except TimeoutError:
+                    if callable(getattr(runtime, "entry_failure", None)):
+                        runtime.entry_failure(request.url.path, "timeout", entered)
+                    return Response("Upstream unavailable", status_code=504)
+                body = bytes(data)
+            body_complete = asyncio.Event()
+            if body is not None:
+                body_complete.set()
+            else:
+                receive_body = request.receive
+
+                async def receive_once():
+                    message = await receive_body()
+                    if message["type"] == "http.request" and not message.get("more_body", False):
+                        body_complete.set()
+                    return message
+
+                request._receive = receive_once
+            work = asyncio.create_task(subsonic_enhancement(request, body, deadline, entered))
+            async def disconnected():
+                # The sending chain owns receive until the final body frame.
+                await body_complete.wait()
+                while True:
+                    if (await request.receive())["type"] == "http.disconnect":
+                        return
+            watcher = asyncio.create_task(disconnected())
+            try:
+                done, _ = await asyncio.wait({work, watcher}, return_when=asyncio.FIRST_COMPLETED)
+                if watcher in done:
+                    work.cancel()
+                    results = await asyncio.gather(work, return_exceptions=True)
+                    if isinstance(results[0], UpstreamStreamingResponse):
+                        await close_upstream(results[0].upstream)
+                    return Response(status_code=499)
+                return await work
+            except ClientDisconnect:
+                return Response(status_code=499)
+            finally:
+                watcher.cancel()
+                if not work.done():
+                    work.cancel()
+                await wait_for_cleanup(asyncio.gather(work, watcher, return_exceptions=True))
         if (settings.native_search_mode != "legacy"
                 and request.url.path.rstrip("/") in NATIVE_PATHS):
             return await native_proxy(request, body)

@@ -304,3 +304,40 @@ def test_public_stdout_and_json_exclude_private_configuration(
                            "--report", str(output)]) != 0
     for private in ["source_key", "native_url", "custom_path", *secrets]:
         assert private not in output.read_text()
+
+
+def test_generation_cli_rejects_private_build_pause_evidence(tmp_path, small_library, capsys):
+    import runpy
+    from pathlib import Path
+
+    from scripts import m2_benchmark as benchmark
+
+    private_path = tmp_path / "synthetic-private-library"
+    helper = runpy.run_path(str(Path(__file__).with_name("test_t05_search_ids.py")))
+    backend = helper["build_catalog"](private_path / "catalog")
+    _, queries = small_library
+    credential = "https://synthetic-user:synthetic-token@private.invalid/music"
+    private_text = "synthetic-private-description"
+    cgroup = private_path / "cgroup"
+    cgroup.mkdir()
+    (cgroup / "cpu.max").write_text(private_text)
+    config = private_path / "config.json"
+    config.write_text(json.dumps({"source_key": backend.source_identity.source_key,
+                                  "cgroup": str(cgroup), "ssd": credential}))
+    evidence = private_path / "evidence.json"
+    evidence.write_text(json.dumps({"build_pause_ms": str(private_path / "private-pause"),
+                                    "build_windows": [[0, 10**12]],
+                                    "write_baseline_p95_ms": 10, "write_build_p95_ms": 11}))
+
+    code = benchmark.main(["--generation", str(backend.directory), "--queries", str(queries),
+                           "--config", str(config), "--evidence", str(evidence),
+                           "--scenario", "build_concurrent", "--warmup", "0", "--duration", ".01"])
+    public = capsys.readouterr().out
+    report = json.loads(public)
+    assert code != 0
+    for private in (str(private_path), private_path.name, "private-pause", credential,
+                    "synthetic-user", "synthetic-token", private_text):
+        assert private not in public
+    assert report["release_passed"] is False
+    assert "build_pause" in report["failures"]
+    assert report["build_pause_ms"] is None

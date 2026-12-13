@@ -21,6 +21,7 @@ class NativeSearch:
     sort: str | None
     restrict_ids: frozenset[str] | None = None
     has_library_filter: bool = False
+    fallback_filters: str | None = None
 
 
 def encode_envelope(data):
@@ -120,8 +121,18 @@ def parse_search(path, method, query):
             if name in envelopes:
                 value = encode_envelope({k: v for k, v in envelopes[name].items() if k != key})
             params.append((name, value))
+        # 0.64.2 ignores singular envelopes. Mirror unambiguous restrictions
+        # for hydration while retaining the client's legacy parameter.
+        fallback_filters = None
+        if len(envelopes) == 1 and "_filters" not in envelopes:
+            data = next(iter(envelopes.values()))
+            remaining = {k: v for k, v in data.items() if k != key}
+            if not data.keys() & first.keys():
+                fallback_filters = encode_envelope(data)
+                if remaining:
+                    params.append(("_filters", encode_envelope(remaining)))
         return NativeSearch(kind, term, tuple(params), start, end, sort, restrict_ids,
-                            has_library_filter=bool(libraries))
+                            has_library_filter=bool(libraries), fallback_filters=fallback_filters)
     except (ValueError, TypeError, StopIteration):
         return None
 

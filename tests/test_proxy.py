@@ -274,3 +274,118 @@ def test_hop_by_hop_header_names_are_case_insensitive():
 def test_invalid_settings_fail_early(kwargs):
     with pytest.raises(ValueError):
         Settings(**kwargs)
+
+
+async def test_passthrough_chunked_post_has_one_receive_consumer():
+    import asyncio
+
+    from app.subsonic_runtime import create_app as managed_factory
+
+    class DelayedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            await asyncio.sleep(.04)
+            received.append(await request.aread())
+            return httpx.Response(200, content=b"ok")
+
+    for factory in (create_app, managed_factory):
+        received, sent = [], []
+        queue = asyncio.Queue()
+        app = factory(Settings(subsonic_search_mode="passthrough"),
+                      indexer=Index(), transport=DelayedTransport())
+
+        async def feed(queue=queue):
+            await queue.put({"type": "http.request", "body": b"query=first", "more_body": True})
+            await asyncio.sleep(.075)
+            await queue.put({"type": "http.request", "body": b"&f=json", "more_body": False})
+
+        async def emit(message, sent=sent):
+            sent.append(message)
+
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+                 "http_version": "1.1", "method": "POST", "scheme": "http",
+                 "path": "/rest/search3", "raw_path": b"/rest/search3", "query_string": b"",
+                 "headers": [(b"content-type", b"application/x-www-form-urlencoded")],
+                 "client": ("127.0.0.1", 1000), "server": ("local", 80)}
+        async with app.router.lifespan_context(app):
+            feeder = asyncio.create_task(feed())
+            try:
+                await asyncio.wait_for(app(scope, queue.get, emit), 2)
+            finally:
+                await feeder
+        assert sent[0]["status"] == 200
+        assert received == [b"query=first&f=json"]
+
+
+async def test_lifespan_cancellation_and_runtime_cleanup_once(tmp_path, monkeypatch):
+    import asyncio
+
+    import app.indexer as index_module
+    from app.subsonic_runtime import Runtime
+    from app.subsonic_runtime import create_app as managed_factory
+
+    original_close = Runtime.close
+    for mode in ("initialize", "listener", "cancel_listener", "cancel_active", "runtime", "normal"):
+        calls = []
+        armed = asyncio.Event()
+        app = managed_factory(Settings(index_db_path=str(tmp_path / (mode + ".db")),
+                                       subsonic_search_mode="ids"))
+        index = app.state.indexer
+        initialize, close = index.initialize, index.close
+
+        async def paused_initialize(initialize=initialize, armed=armed):
+            await initialize()
+            armed.set()
+            await asyncio.Future()
+
+        def close_index(calls=calls, close=close):
+            calls.append("index")
+            close()
+
+        async def close_runtime(runtime, calls=calls, mode=mode):
+            calls.append("runtime")
+            await original_close(runtime)
+            if mode == "runtime":
+                raise ValueError("close failed")
+
+        async def serve(server, *args, mode=mode, armed=armed, calls=calls, **kwargs):
+            try:
+                if mode == "listener":
+                    raise RuntimeError("listener failed")
+                if mode == "cancel_listener":
+                    armed.set()
+                else:
+                    server.started = True
+                while not server.should_exit:
+                    await asyncio.sleep(.001)
+            finally:
+                calls.append("listener")
+
+        async def run(app=app, mode=mode, armed=armed):
+            async with app.router.lifespan_context(app):
+                if mode == "cancel_active":
+                    armed.set()
+                    await asyncio.Future()
+
+        monkeypatch.setattr(index, "close", close_index)
+        if mode == "initialize":
+            monkeypatch.setattr(index, "initialize", paused_initialize)
+        monkeypatch.setattr(Runtime, "close", close_runtime)
+        monkeypatch.setattr("uvicorn.Server.serve", serve)
+        task = asyncio.create_task(run())
+        if mode in {"initialize", "cancel_listener", "cancel_active"}:
+            await asyncio.wait_for(armed.wait(), 3)
+            task.cancel()
+            expected = asyncio.CancelledError
+        else:
+            expected = {"listener": RuntimeError, "runtime": ValueError}.get(mode)
+        if expected:
+            with pytest.raises(expected):
+                await asyncio.wait_for(task, 5)
+        else:
+            await asyncio.wait_for(task, 5)
+        assert calls.count("index") == 1
+        assert index_module._default_indexer is None
+        if mode != "initialize":
+            assert calls.count("runtime") == 1
+            assert calls.index("listener") < calls.index("runtime") < calls.index("index")
+            assert app.state.client.is_closed

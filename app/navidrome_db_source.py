@@ -3,8 +3,10 @@
 import asyncio
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 
 from app.catalog_models import AlbumProjection, ArtistEdge, ArtistProjection, SourceIdentity
@@ -21,6 +23,24 @@ from app.sync_sources import (
 
 def _fingerprint(value):
     return hashlib.sha256(json.dumps(value).encode()).hexdigest()
+
+
+_DELTA_TABLES = (
+    ("song", "media_file", song_projection),
+    ("album", "album", album_projection),
+    ("artist", "artist", artist_projection),
+)
+_MAX_UNINDEXED_MEMBERSHIPS = 20_000
+_CATALOG_COLUMNS = {
+    "song": ("id", "title", "artist", "album", "album_id", "artist_id", "library_id",
+             "missing", "disc_number", "track_number", "year", "duration", "genre",
+             "recording_mbid", "isrc"),
+    "album": ("id", "name", "artist", "artist_id", "library_id", "missing", "release_date",
+              "album_type", "release_group_mbid", "total_tracks"),
+    "artist": ("id", "name", "library_id", "missing", "sort_name", "mbid"),
+}
+for _kind in ("song", "album"):
+    _CATALOG_COLUMNS[_kind] += ("album_artist_id", "featured_artist_ids", "writer_ids")
 
 
 class InvalidNavidromeDatabaseError(RuntimeError):
@@ -66,20 +86,31 @@ class NavidromeDbSyncSource:
                                    "WHERE source_kind='db'").fetchone()
             if row is not None:
                 state = previous.execute("SELECT proof FROM build_state WHERE singleton=1").fetchone()
+                proof = json.loads(state[0]) if state else {}
                 anchors = previous.execute("SELECT upstream_id,recording_mbid,isrc FROM catalog_entity "
                                            "WHERE kind='song' ORDER BY upstream_id LIMIT 64").fetchall()
-                prior = (row[0], json.loads(row[1]), json.loads(state[0]).get("db_file")
-                         if state else None, anchors)
+                prior = (row[0], json.loads(row[1]), proof, anchors)
 
         def probe():
             file = self._file_marker()
             with self._connect() as connection:
                 connection.execute("BEGIN")
                 file_key = source_key = _fingerprint(file)
+                evidence = self._instance_evidence(connection)
+                if evidence:
+                    source_key = _fingerprint((file_key, evidence))
                 if prior is not None:
-                    key, libraries, prior_file_key, anchors = prior
+                    key, libraries, prior_proof, anchors = prior
+                    prior_file_key = prior_proof.get("db_file")
                     legacy_key = _fingerprint((*file, [(i,) for i in libraries]))
-                    if prior_file_key == file_key or (prior_file_key is None and key == legacy_key):
+                    prior_evidence = {}
+                    if prior_proof.get("instance_uuid"):
+                        prior_evidence["instance_uuid"] = prior_proof["instance_uuid"]
+                    if type(prior_proof.get("id_generation")) is int:
+                        prior_evidence["id_generation"] = prior_proof["id_generation"]
+                    if (prior_evidence == evidence and (
+                        prior_file_key == file_key or (prior_file_key is None and key == legacy_key)
+                    )):
                         current_libraries = self._libraries(connection)
                         # Without a source UUID, require independent evidence of
                         # ID reuse as well as a completely replaced library scope.
@@ -92,6 +123,7 @@ class NavidromeDbSyncSource:
                 if file != self._file_marker():
                     raise InvalidNavidromeDatabaseError("Source database changed during identity probe")
                 self._file_key, self._source_key = file_key, source_key
+                self._instance = evidence
                 return SourceIdentity(source_key), SyncCapabilities(
                     library_artist={"library_id", "artist_id"} <= columns,
                     album_enumeration=True, artist_enumeration=True,
@@ -105,6 +137,32 @@ class NavidromeDbSyncSource:
     @staticmethod
     def _libraries(connection):
         return [row[0] for row in connection.execute("SELECT id FROM library ORDER BY id")]
+
+    @staticmethod
+    def _instance_evidence(connection):
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(property)")}
+        if not {"key", "value"} <= columns:
+            return {}
+        values = dict(connection.execute(
+            "SELECT key,value FROM property WHERE key IN ('InstanceUUID','IDGeneration')"
+        ))
+        evidence = {}
+        value = values.get("InstanceUUID")
+        if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", value):
+            evidence["instance_uuid"] = value.lower()
+        value = values.get("IDGeneration")
+        if isinstance(value, (str, int)) and re.fullmatch(r"[0-9]{1,15}", str(value)):
+            evidence["id_generation"] = int(value)
+        return evidence
+
+    def _identity_evidence(self, connection, file_key):
+        evidence = self._instance_evidence(connection)
+        if file_key == self._file_key and evidence == getattr(self, "_instance", {}):
+            source_key = self._source_key
+        else:
+            source_key = _fingerprint((file_key, evidence)) if evidence else file_key
+        return {"source_key": source_key, "id_generation": source_key, "instance_uuid": None,
+                **evidence}
 
     @staticmethod
     def _reused_ids(connection, anchors):
@@ -149,32 +207,188 @@ class NavidromeDbSyncSource:
                       for kind, table in (("song", "media_file"), ("album", "album"),
                                           ("artist", "artist"))}
             libraries = self._libraries(connection)
+            identity = self._identity_evidence(connection, file_key)
             if marker != self._scan_marker() or file_key != _fingerprint(self._file_marker()):
                 raise InvalidNavidromeDatabaseError("Source database changed during snapshot proof")
             return {
-                "source_key": self._source_key if file_key == self._file_key else file_key,
+                **identity,
                 "db_file": file_key,
+                "canonical_url": getattr(self, "_delta_url", ""),
                 "schema": _fingerprint([tuple(row) for row in schema]),
                 "libraries": libraries,
                 "scan": marker,
                 "normalizer": NORMALIZER_VERSION, "counts": counts,
             }
 
+    def delta_identity(self):
+        """Read identity and traversal marker without counting source entities."""
+        marker = self._scan_marker()
+        file_key = _fingerprint(self._file_marker())
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            schema = connection.execute(
+                "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+            ).fetchall()
+            libraries = self._libraries(connection)
+            identity = self._identity_evidence(connection, file_key)
+        if marker != self._scan_marker():
+            raise InvalidNavidromeDatabaseError("Source changed during identity probe")
+        return SourceIdentity(identity["source_key"]), {
+            **identity, "db_file": file_key, "libraries": libraries,
+            "canonical_url": getattr(self, "_delta_url", ""),
+            "schema": _fingerprint([tuple(row) for row in schema]),
+            "normalizer": NORMALIZER_VERSION, "scan": marker,
+        }
+
+    @staticmethod
+    def _leading_index(connection, table, keys):
+        for row in connection.execute("SELECT name FROM pragma_index_list(?) WHERE partial=0",
+                                      (table,)):
+            columns = connection.execute(
+                'SELECT name,"desc",coll FROM pragma_index_xinfo(?) WHERE key=1 '
+                'ORDER BY seqno LIMIT ?',
+                (row[0], len(keys)),
+            ).fetchall()
+            if (tuple(item[0] for item in columns) == keys
+                    and len({item[1] for item in columns}) == 1
+                    and all(item[2] == "BINARY" for item in columns)):
+                return '"' + row[0].replace('"', '""') + '"'
+        return None
+
+    def _delta_bounds(self, table, cutoff):
+        from app.catalog_delta import ScanRefused, stamp_time
+
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            index = self._leading_index(connection, table, ("updated_at", "id"))
+            if index is None:
+                raise ScanRefused("missing_delta_index")
+            if connection.execute(
+                f'SELECT 1 FROM "{table}" INDEXED BY {index} WHERE updated_at IS NULL LIMIT 1'
+            ).fetchone():
+                raise ScanRefused("invalid_timestamp")
+            first = connection.execute(
+                f'SELECT updated_at FROM "{table}" INDEXED BY {index} '
+                'WHERE updated_at IS NOT NULL ORDER BY updated_at,id LIMIT 1'
+            ).fetchone()
+            last = connection.execute(
+                f'SELECT updated_at FROM "{table}" INDEXED BY {index} '
+                'WHERE updated_at IS NOT NULL ORDER BY updated_at DESC,id DESC LIMIT 1'
+            ).fetchone()
+        if first is None:
+            return index, "", None
+        stamp_time(first[0])
+        stamp_time(last[0])
+        if first[0][10] != last[0][10]:
+            raise ScanRefused("inconsistent_timestamp_format")
+        if not cutoff:
+            raise ScanRefused("missing_watermark")
+        # An unzoned SQLite datetime in the source is interpreted as UTC, as
+        # are Navidrome's timestamps. Start at the whole second of lookback.
+        sample = last[0]
+        lower = (stamp_time(cutoff) - timedelta(minutes=5)).strftime(
+            "%Y-%m-%d" + sample[10] + "%H:%M:%S")
+        return index, lower, last[0]
+
+    def _delta_artist_memberships(self, connection):
+        from app.catalog_delta import ScanRefused
+
+        available = {row[1] for row in connection.execute("PRAGMA table_info(library_artist)")}
+        if not {"artist_id", "library_id"} <= available:
+            return None, {}
+        index = self._leading_index(connection, "library_artist", ("artist_id",))
+        if index is not None:
+            return index, {}
+        # Read raw rows so duplicate pairs cannot hide an oversized full scan.
+        rows = connection.execute("SELECT artist_id,library_id FROM library_artist LIMIT ?",
+                                  (_MAX_UNINDEXED_MEMBERSHIPS + 1,))
+        memberships = {}
+        for count, (artist_id, library) in enumerate(rows, 1):
+            if count > _MAX_UNINDEXED_MEMBERSHIPS:
+                raise ScanRefused("unindexed_artist_memberships")
+            memberships.setdefault(artist_id, set()).add(library)
+        return None, memberships
+
+    def _delta_page(self, kind, table, projection, index, after, upper, size, artist_memberships):
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            columns = self._columns(connection, table, (*_CATALOG_COLUMNS[kind], "updated_at"))
+            rows = [dict(row) for row in connection.execute(
+                f'SELECT {columns} FROM "{table}" INDEXED BY {index} '
+                "WHERE (updated_at,id)>(?,?) AND updated_at<=? ORDER BY updated_at,id LIMIT ?",
+                (*after, upper, size),
+            )]
+            memberships = {}
+            if kind == "artist" and rows:
+                if artist_memberships is None:
+                    artist_memberships = self._delta_artist_memberships(connection)
+                membership_index, memberships = artist_memberships
+                if membership_index is not None:
+                    memberships = {}
+                    for artist_id, library in connection.execute(
+                        "SELECT DISTINCT artist_id,library_id FROM library_artist "
+                        f"INDEXED BY {membership_index} "
+                        "WHERE artist_id COLLATE BINARY IN (SELECT value FROM json_each(?))",
+                        (json.dumps([row["id"] for row in rows]),),
+                    ):
+                        memberships.setdefault(artist_id, set()).add(library)
+        records, edges = [], []
+        for row in rows:
+            if kind == "song":
+                row["duration_ms"] = row.pop("duration", None)
+            records.append(projection(row))
+            if kind == "artist":
+                records.extend(projection({**row, "library_id": library})
+                               for library in sorted(memberships.get(row["id"], ()))
+                               if library != row.get("library_id"))
+            edges.extend(role_edges(row, kind, scalar_lists=True))
+        return rows, records, edges, artist_memberships
+
+    async def iter_delta_batches(self, checkpoint, deadline, *, clock, marker):
+        from app.catalog_delta import ScanRefused, canonical_stamp, stamp_time
+
+        size = min(2000, max(500, self.batch_size))
+        cutoff = checkpoint.get("updated_at")
+        with self._connect() as observer:
+            wake = observer.execute("PRAGMA data_version").fetchone()[0]
+            for kind, table, projection in _DELTA_TABLES:
+                index, lower, upper = await asyncio.to_thread(self._delta_bounds, table, cutoff)
+                if upper is None:
+                    continue
+                after = (lower, "")
+                artist_memberships = None
+                while True:
+                    if clock() >= deadline:
+                        raise ScanRefused("deadline")
+                    rows, records, edges, artist_memberships = await asyncio.to_thread(
+                        self._delta_page, kind, table, projection, index, after, upper, size,
+                        artist_memberships)
+                    if not rows:
+                        break
+                    if any(not isinstance(row["id"], str) for row in rows):
+                        raise ScanRefused("invalid_db_key")
+                    after = (rows[-1]["updated_at"], rows[-1]["id"])
+                    high = max(stamp_time(row["updated_at"]) for row in rows)
+                    yield SyncBatch(**{kind + "s": tuple(records)}, artist_edges=tuple(edges),
+                                    checkpoint={"updated_at": canonical_stamp(high)})
+                    if (observer.execute("PRAGMA data_version").fetchone()[0] != wake
+                            or marker != self._scan_marker()):
+                        raise ScanRefused("scan_marker_changed")
+                    if len(rows) < size:
+                        break
+            if (observer.execute("PRAGMA data_version").fetchone()[0] != wake
+                    or marker != self._scan_marker()):
+                raise ScanRefused("scan_marker_changed")
+
     async def iter_catalog_batches(self, checkpoint=None):
+        from app.catalog_delta import newest_delta_stamp
+
         # The v5 traversal enumerates every kind independently, including empty
         # albums/artists. Only explicitly whitelisted columns cross this boundary.
-        wanted = {
-            "song": ("id", "title", "artist", "album", "album_id", "artist_id", "library_id",
-                     "missing", "disc_number", "track_number", "year", "duration", "genre",
-                     "recording_mbid", "isrc"),
-            "album": ("id", "name", "artist", "artist_id", "library_id", "missing", "release_date",
-                      "album_type", "release_group_mbid", "total_tracks"),
-            "artist": ("id", "name", "library_id", "missing", "sort_name", "mbid"),
-        }
-        for kind in ("song", "album"):
-            wanted[kind] += ("album_artist_id", "featured_artist_ids", "writer_ids")
+        wanted = _CATALOG_COLUMNS
         with self._connect() as connection:
             checkpoint = checkpoint or {}
+            high = checkpoint.get("updated_at", "")
             phase = checkpoint.get("kind", "song")
             if phase not in {"song", "album", "artist", "membership"}:
                 raise ValueError("Invalid database scan checkpoint kind")
@@ -189,7 +403,7 @@ class NavidromeDbSyncSource:
                 last_id = checkpoint.get("last_id", "") if kind == phase else ""
                 while True:
                     connection.execute("BEGIN")
-                    columns = self._columns(connection, table, wanted[kind])
+                    columns = self._columns(connection, table, (*wanted[kind], "updated_at"))
                     rows = [dict(row) for row in connection.execute(
                         f'SELECT {columns} FROM "{table}" WHERE id>? ORDER BY id LIMIT ?',
                         (last_id, self.batch_size),
@@ -206,6 +420,7 @@ class NavidromeDbSyncSource:
                     # Do not hold the source WAL snapshot across a destination
                     # transaction or an async consumer pause. Proofs bracket all pages.
                     connection.rollback()
+                    high = newest_delta_stamp(high, (row.get("updated_at") for row in rows))
                     cursor = {"kind": kind, "last_id": last_id,
                               "page_signature": hashlib.sha256(json.dumps(
                                   rows, sort_keys=True).encode()).hexdigest()}
@@ -213,14 +428,14 @@ class NavidromeDbSyncSource:
                         cursor = {"kind": {"song": "album", "album": "artist",
                                            "artist": "membership"}[kind], "last_id": ""}
                     yield SyncBatch(**{kind + "s": tuple(records)}, artist_edges=tuple(edges),
-                                    checkpoint=cursor)
+                                    checkpoint={**cursor, "updated_at": high})
                     if done:
                         break
             # Membership rows have their own bounded keyset, independent of
             # artist entity deduplication and number of libraries per artist.
             available = {r[1] for r in connection.execute("PRAGMA table_info(library_artist)")}
             if not {"artist_id", "library_id"} <= available:
-                yield SyncBatch(checkpoint={"kind": "membership"}, complete=True)
+                yield SyncBatch(checkpoint={"kind": "membership", "updated_at": high}, complete=True)
                 return
             last_artist = checkpoint.get("last_id", "") if phase == "membership" else ""
             last_library = checkpoint.get("last_library", -1) if phase == "membership" else -1
@@ -244,6 +459,7 @@ class NavidromeDbSyncSource:
                 complete = len(rows) < self.batch_size
                 yield SyncBatch(artists=tuple(artists), checkpoint={
                     "kind": "membership", "last_id": last_artist, "last_library": last_library,
+                    "updated_at": high,
                 }, complete=complete)
                 if complete:
                     return

@@ -11,6 +11,7 @@ import math
 import os
 import platform
 import random
+import re
 import sqlite3
 import sys
 import threading
@@ -30,6 +31,8 @@ MIB = 1024**2
 GIB = 1024**3
 SCENARIOS = ("hot", "cold", "build", "build_concurrent", "native")
 STATUSES = ("success", "partial", "timeout", "rejected", "error", "fallback")
+CONFIG_NUMBERS = ("workers", "connections", "read_cache_mib", "write_cache_mib", "mmap_bytes",
+                  "qps", "concurrency", "warmup_seconds", "duration_seconds", "seed")
 
 
 def _fingerprint(value):
@@ -37,14 +40,19 @@ def _fingerprint(value):
 
 
 def _number(value):
-    return value if type(value) in (int, float, bool) and math.isfinite(value) else None
+    return value if type(value) in (int, float) and 0 <= value <= sys.float_info.max else None
+
+
+def _validate_numbers(record, fields):
+    if any(_number(record[key]) is None for key in fields if key in record):
+        raise ValueError("Invalid numeric field")
 
 
 def _safe_config(config):
     # No caller-provided keys or strings cross the public report boundary.
-    fields = ("workers", "connections", "read_cache_mib", "write_cache_mib", "mmap_bytes",
-              "legacy_index", "qps", "concurrency", "warmup_seconds", "duration_seconds", "seed")
-    return {"sha256": _fingerprint(config), **{k: _number(config.get(k)) for k in fields}}
+    legacy = config.get("legacy_index")
+    return {"sha256": _fingerprint(config), "legacy_index": legacy if type(legacy) is bool else _number(legacy),
+            **{k: _number(config.get(k)) for k in CONFIG_NUMBERS}}
 
 
 def _public_samples(samples):
@@ -52,7 +60,7 @@ def _public_samples(samples):
              "profile": ("normal", "deep", "sort", "capacity", "refresh", "large", "high_rtt"),
              "stop_reason": ("complete", "cap", "soft", "hard", "unavailable")}
     return [{k: (v if v in enums[k] else "unknown") if k in enums else
-             [_fingerprint(item) for item in v] if k == "ids" else _number(v)
+             [_fingerprint(item) for item in v] if k == "ids" else v if type(v) is bool else _number(v)
              for k, v in sample.items()} for sample in samples]
 
 
@@ -61,7 +69,7 @@ def nearest_rank(values, p):
     if not 0 < p <= 1:
         raise ValueError("Percentile out of range")
     ordered = sorted(values)
-    if not ordered or not all(math.isfinite(v) and v >= 0 for v in ordered):
+    if not ordered or any(_number(v) is None for v in ordered):
         raise ValueError("Missing or invalid observations")
     return ordered[math.ceil(p * len(ordered)) - 1]
 
@@ -190,6 +198,14 @@ def _read_optional(path):
         return None
 
 
+def _public_cgroup(cgroup):
+    formats = {"cpu.max": r"(?:max|[0-9]+) [0-9]+", "memory.max": r"max|[0-9]+",
+               "cpuset.cpus.effective": r"(?:[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*)?"}
+    values = {key: _read_optional(cgroup / key) for key in formats}
+    return {key: value if value is not None and re.fullmatch(formats[key], value) else None
+            for key, value in values.items()}
+
+
 def _resource_probe(catalog, config, scenario):
     cgroup = Path(config.get("cgroup", "/sys/fs/cgroup"))
     root = catalog.database.parent.parent
@@ -202,8 +218,10 @@ def _resource_probe(catalog, config, scenario):
         if scenario != "native":
             pids = [os.getpid(), *pids]
         previous = read_json(root / "active.json")["previous"]
-        return {"pss_bytes": total_pss_bytes(pids), "processes": len(set(pids)),
-                "memory_current": int((cgroup / "memory.current").read_text()),
+        memory = _number(int((cgroup / "memory.current").read_text()))
+        if memory is None:
+            raise ValueError("Invalid resource observation")
+        return {"pss_bytes": total_pss_bytes(pids), "processes": len(set(pids)), "memory_current": memory,
                 **disk_usage(catalog.database.parent, workspace, previous)}
 
     return probe
@@ -398,22 +416,28 @@ def _native_runner(client, base):
 
 def _join_native(samples, records):
     # Do not infer enhancement / fallback or a correct user state from HTTP 200.
+    timings = ("local_ms", "upstream_ms", "assembly_ms")
+    flags = ("enhanced", "fallback", "saturated", "wrong_user_state")
+    for row in records:
+        _validate_numbers(row, ("sequence", "acl_errors", *timings))
+        if any(type(row[key]) is not bool for key in flags if key in row):
+            raise ValueError("Invalid telemetry flag")
     telemetry = {row["sequence"]: row for row in records}
     if len(telemetry) != len(records):
         raise ValueError("Duplicate telemetry sequence")
     for sample in samples:
         row = telemetry.get(sample["sequence"], {})
-        for key in ("enhanced", "fallback", "saturated", "local_ms", "upstream_ms", "assembly_ms",
-                    "wrong_user_state", "acl_errors"):
+        for key in (*flags, *timings, "acl_errors"):
             if key in row:
                 sample[key] = row[key] + sample.get(key, 0) if key == "acl_errors" else row[key]
-        sample["telemetry_complete"] = all(k in row for k in (
-            "enhanced", "fallback", "saturated", "local_ms", "upstream_ms", "assembly_ms",
-            "wrong_user_state", "acl_errors"))
+        sample["telemetry_complete"] = all(k in row for k in (*flags, *timings, "acl_errors"))
 
 
 def evaluate_benchmark(samples, scenario, *, network="local", evidence=None):
-    evidence = evidence or {}
+    if evidence is None:
+        evidence = {}
+    if not isinstance(evidence, dict):
+        raise TypeError("Invalid evidence object")
     failures, extra = [], {}
     metrics = summarize_samples(samples)
     if not samples:
@@ -436,10 +460,16 @@ def evaluate_benchmark(samples, scenario, *, network="local", evidence=None):
         extra["first_query_ms"] = _latency(samples[0])
         if metrics["p95_ms"] > 250 or metrics["availability"] < 1:
             failures.append("cold_latency")
-        if len(samples) < 2 or not evidence.get("cold_verified"):
+        if len(samples) < 2 or evidence.get("cold_verified") is not True:
             failures.append("cold_coverage")
     elif scenario in ("build", "build_concurrent"):
         windows = evidence.get("build_windows", [])
+        if not isinstance(windows, (list, tuple)) or any(
+            not isinstance(window, (list, tuple)) or len(window) != 2
+            or any(_number(bound) is None for bound in window) or window[0] >= window[1]
+            for window in windows
+        ):
+            raise ValueError("Invalid build windows")
         active = [s for s in samples if any(a <= s["scheduled_at"] < b for a, b in windows)]
         extra["during_build"] = summarize_samples(active)
         if (not active or extra["during_build"]["p95_ms"] > 120
@@ -448,10 +478,12 @@ def evaluate_benchmark(samples, scenario, *, network="local", evidence=None):
         for field in ("full_build", "resumed", "wal_ok", "no_swapping", "no_oom"):
             if evidence.get(field) is not True:
                 failures.append(field)
-        baseline, loaded = evidence.get("write_baseline_p95_ms"), evidence.get("write_build_p95_ms")
-        extra["build_pause_ms"] = evidence.get("build_pause_ms")
-        extra["write_increase"] = loaded / baseline - 1 if baseline and loaded is not None else None
-        if not baseline or baseline <= 0 or loaded is None or loaded < 0 or loaded > 1.2 * baseline:
+        baseline = _number(evidence.get("write_baseline_p95_ms"))
+        loaded = _number(evidence.get("write_build_p95_ms"))
+        extra["build_pause_ms"] = _number(evidence.get("build_pause_ms"))
+        ratio = _number(loaded / baseline) if baseline and loaded is not None else None
+        extra["write_increase"] = ratio - 1 if ratio is not None else None
+        if ratio is None or loaded > 1.2 * baseline:
             failures.append("write_p95")
         if extra["build_pause_ms"] is None:
             failures.append("build_pause")
@@ -485,11 +517,15 @@ def _metadata(args, catalog, config):
         page_size = db.execute("PRAGMA page_size").fetchone()[0]
         fts5 = db.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone() is not None
         try:
-            dbstat = dict(db.execute("SELECT name,sum(pgsize) FROM dbstat GROUP BY name"))
+            # SQLite object names can contain caller-provided text.
+            dbstat = {_fingerprint(name): size for name, size in
+                      db.execute("SELECT name,sum(pgsize) FROM dbstat GROUP BY name")}
         except sqlite3.OperationalError:
             dbstat = None
     cgroup = Path(config.get("cgroup", "/sys/fs/cgroup"))
     cpu = (_read_optional("/proc/cpuinfo") or "").splitlines()
+    _validate_numbers({"deletion_epoch": catalog.epoch}, ("deletion_epoch",))
+    _validate_numbers(catalog.counts, KINDS)
     return {
         "git_sha": git_sha(), "generation_sha256": sha256(catalog.database),
         "generation_id": _fingerprint(catalog.generation), "revision": _fingerprint(catalog.revision),
@@ -504,13 +540,19 @@ def _metadata(args, catalog, config):
         "cpu": next((s.partition(":")[2].strip() for s in cpu if s.startswith("model name")), platform.machine()),
         "cpu_count": os.cpu_count(), "memory": (_read_optional("/proc/meminfo") or "").splitlines()[:1],
         "ssd": _fingerprint(config.get("ssd")), "rtt_ms": _number(config.get("rtt_ms")),
-        "cgroup": {key: _read_optional(cgroup / key) for key in ("cpu.max", "memory.max", "cpuset.cpus.effective")},
+        "cgroup": _public_cgroup(cgroup),
         "application": _safe_config(config),
     }
 
 
 def _execute(args):
     config = read_json(args.config) if args.config else {}
+    if not isinstance(config, dict):
+        raise TypeError("Invalid config object")
+    _validate_numbers(config, (*CONFIG_NUMBERS, "rtt_ms", "deletion_epoch"))
+    evidence = read_json(args.evidence) if args.evidence else {}
+    if not isinstance(evidence, dict):
+        raise TypeError("Invalid evidence object")
     queries = read_rows(args.queries)
     catalog = Catalog(args.generation, config)
     settings = {"qps": args.qps, "concurrency": args.concurrency, "warmup": args.warmup,
@@ -525,7 +567,6 @@ def _execute(args):
         run = _run_load(queries, _local_runner(catalog), **settings)
     catalog.check_frozen()
     samples = run["samples"]
-    evidence = read_json(args.evidence) if args.evidence else {}
     if args.scenario == "native":
         _join_native(samples, read_rows(args.telemetry) if args.telemetry else [])
     if args.scenario == "cold":
@@ -534,11 +575,14 @@ def _execute(args):
         for path in args.cold_trial:
             prior = read_json(path)
             old = prior["metadata"]
-            if (old["scenario"] != "cold" or old["warmup"]
+            if (old["scenario"] != "cold" or _number(old["warmup"]) != 0
                     or old["generation_id"] != _fingerprint(catalog.generation)
-                    or old["data_sha256"] != sha256(args.queries) or not prior["cold_verified"]):
+                    or old["data_sha256"] != sha256(args.queries) or prior["cold_verified"] is not True):
                 raise ValueError("Incompatible cold trial")
-            samples.append(prior["cold_first"])
+            first = prior["cold_first"]
+            _validate_numbers(first, ("scheduled_at", "finished_at", "scheduled_ms", "finished_ms",
+                                      "latency_ms", "queue_ms"))
+            samples.append(first)
     report = evaluate_benchmark(samples, args.scenario, network=args.network, evidence=evidence)
     report["metadata"] = meta = _metadata(args, catalog, config)
     report["resources"] = resource_summary(run["resource_samples"], build=args.scenario in ("build", "build_concurrent"))
@@ -546,7 +590,7 @@ def _execute(args):
     failures.extend(report["resources"]["failures"])
     if args.scenario == "cold":
         report.update(cold_first=_public_samples(samples[:1])[0],
-                      cold_verified=bool(evidence.get("cold_verified")))
+                      cold_verified=evidence.get("cold_verified") is True)
         if args.warmup or len({s["scheduled_at"] for s in samples}) != len(samples):
             failures.append("cold_trials")
     elif (args.qps != 5 or args.concurrency != 4 or args.warmup < 300 or args.duration < 1800
@@ -719,7 +763,7 @@ def run_benchmark(*, snapshot, queries, config, clock=None, runner=None, resourc
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
     parser.add_argument("--generation", type=Path)
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--queries", "--query-set", required=True, type=Path)
@@ -737,12 +781,20 @@ def main(argv=None):
     parser.add_argument("--cold-trial", action="append", type=Path, default=[])
     parser.add_argument("--evidence", type=Path, help="Isolated cold or side-build measurements")
     parser.add_argument("--telemetry", type=Path, help="Native phase and ACL audit by arrival sequence")
-    args = parser.parse_args(argv)
-    if args.warmup is None:
-        args.warmup = 0 if args.scenario == "cold" else 300
-    if args.duration is None:
-        args.duration = 1 / args.qps if args.scenario == "cold" and args.qps > 0 else 1800
     try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError:
+        write_json(None, {"passed": False, "release_passed": False,
+                          "failure_reasons": ["invalid_cli_arguments"]})
+        return 2
+    try:
+        values = (args.qps, args.concurrency, args.warmup, args.duration, args.timeout_ms, args.seed)
+        if any(_number(value) is None for value in values if value is not None):
+            raise ValueError("Invalid numeric argument")
+        if args.warmup is None:
+            args.warmup = 0 if args.scenario == "cold" else 300
+        if args.duration is None:
+            args.duration = 1 / args.qps if args.scenario == "cold" and args.qps > 0 else 1800
         if args.snapshot:
             config = read_json(args.config) if args.config else {}
             config.update(scenario=args.scenario, qps=args.qps, concurrency=args.concurrency,
@@ -754,7 +806,7 @@ def main(argv=None):
             raise ValueError("Snapshot or generation required")
         write_json(args.output, report)
         return 0 if report.get("release_passed", report.get("passed", False)) else 1
-    except (OSError, ValueError, TypeError, LookupError, RuntimeError, sqlite3.Error) as exc:
+    except (OSError, ValueError, TypeError, LookupError, RuntimeError, ArithmeticError, sqlite3.Error) as exc:
         write_json(args.output, {"passed": False, "release_passed": False,
                                  "failure_reasons": [type(exc).__name__]})
         return 2

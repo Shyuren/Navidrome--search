@@ -95,3 +95,42 @@ def install_log_redaction(*secrets):
         for handler in logger.handlers:
             if not isinstance(handler.formatter, RedactingFormatter):
                 handler.setFormatter(RedactingFormatter(handler.formatter))
+
+
+_M3_PATHS = frozenset({"/healthz", "/healthz/", "/readyz", "/readyz/", "/metrics",
+                       "/api/song", "/api/album", "/api/artist"} | {
+    f"/rest/{operation}{suffix}" for operation in ("search", "search2", "search3")
+    for suffix in ("", ".view")})
+
+
+class M3PathOnlyFilter(logging.Filter):
+    """Final access sink with five Uvicorn nodes and no caller-derived text."""
+
+    def filter(self, record):
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5:
+            # Reject unstructured access records, including preformatted URLs.
+            return False
+        _, method, target, version, status = args
+        path = target.split("?", 1)[0] if isinstance(target, str) else ""
+        if path not in _M3_PATHS:
+            path = "/other"
+        method = method if method in {"GET", "POST", "HEAD", "PUT", "DELETE",
+                                      "PATCH", "OPTIONS", "TRACE"} else "OTHER"
+        version = version if version in {"1.0", "1.1", "2", "2.0", "3"} else "1.1"
+        status = status if type(status) is int and 100 <= status <= 599 else 500
+        record.msg = '%s - "%s %s HTTP/%s" %d'
+        record.args = ("[REDACTED]", method, path, version, status)
+        record.exc_info = record.exc_text = record.stack_info = None
+        # Also remove extras: custom formatters may reference these fields.
+        for key in tuple(record.__dict__):
+            if key not in logging.LogRecord("", 0, "", 0, "", (), None).__dict__:
+                del record.__dict__[key]
+        return True
+
+
+def install_m3_access_log_redaction():
+    install_access_log_redaction()
+    logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, M3PathOnlyFilter) for f in logger.filters):
+        logger.addFilter(M3PathOnlyFilter())

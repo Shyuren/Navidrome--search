@@ -3,8 +3,10 @@
 import asyncio
 import hashlib
 import json
+import time
 from dataclasses import asdict, replace
 
+from app.catalog_delta import alias_fingerprint, canonical_source_url
 from app.navidrome_db_source import NavidromeDbSyncSource
 from app.search_backend import create_search_backend
 from app.sqlite_backend import validate_checkpoint
@@ -27,18 +29,24 @@ class CatalogBuilder:
             )
         )
         self.backend = create_search_backend(settings)
+        self.backend._delta_alias_path = settings.custom_aliases_path
+        if isinstance(self.source, (NavidromeApiSyncSource, NavidromeDbSyncSource)):
+            self.source._delta_backend = self.backend
+        if isinstance(self.source, NavidromeDbSyncSource):
+            self.source._delta_url = canonical_source_url(settings.navidrome_url)
         self._identity = self._capabilities = None
         self.checkpoint = None
 
     async def probe_identity(self):
         if isinstance(self.source, NavidromeDbSyncSource):
-            with self.backend.read_lease() as lease:
+            with self.backend.read_lease(allow_disabled=True) as lease:
                 self._identity, self._capabilities = await self.source.probe_identity(
                     previous=lease.connection)
         else:
             self._identity, self._capabilities = await self.source.probe_identity()
         if isinstance(self.source, NavidromeApiSyncSource):
             await self.source.refresh_proof()
+            self._identity = self.source._identity
         return self._identity
 
     def source_proof(self):
@@ -111,13 +119,26 @@ class CatalogBuilder:
             after = self.source_proof()
             if before != after:
                 raise CatalogBuildError("Source changed during catalog construction")
+            aliases = None
+            if isinstance(self.source, (NavidromeApiSyncSource, NavidromeDbSyncSource)):
+                aliases = alias_fingerprint(self.settings.custom_aliases_path)
             session.reconcile(self.settings.custom_aliases_path)
             manifest = session.verify()
             actual = dict(zip(("song", "album", "artist"), (
                 manifest.song_count, manifest.album_count, manifest.artist_count), strict=True))
             if actual != before.get("counts"):
                 raise CatalogBuildError("Distinct catalog counts differ from the source proof")
-            session.record_proof(before, self.source_kind, asdict(self._capabilities))
+            final_checkpoint = None
+            if aliases is not None:
+                if aliases != alias_fingerprint(self.settings.custom_aliases_path):
+                    raise CatalogBuildError("Alias dictionary changed during catalog construction")
+                final_checkpoint = {
+                    "updated_at": before.get("updated_at", self.checkpoint.get("updated_at", "")),
+                    "last_full_inventory_at": int(time.time()),
+                    "aliases": aliases,
+                }
+            session.record_proof(before, self.source_kind, asdict(self._capabilities),
+                                 delta_checkpoint=final_checkpoint)
             return self.backend.publish_generation(session)
         except BaseException as exc:
             if session is not None:

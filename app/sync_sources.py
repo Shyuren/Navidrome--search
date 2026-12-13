@@ -7,9 +7,13 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import time
+import zlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -26,6 +30,19 @@ from app.catalog_models import (
 from app.catalog_schema import NORMALIZER_VERSION
 
 USER_AGENT = "NavidromeSearchProxy/1.0"
+
+
+def _created_key(row, entity_id):
+    from app.catalog_delta import stamp_time
+
+    # Preserve ID-only rows and legacy decimal sort tokens. A traversal
+    # cannot switch between these and timestamp ordering.
+    if "createdAt" not in row and "created_at" not in row:
+        return None, entity_id
+    value = _field(row, "created_at", "createdAt")
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
+        return value, entity_id
+    return stamp_time(value), entity_id
 
 
 class CatalogDigest:
@@ -176,18 +193,41 @@ def artist_projection(row):
     ))
 
 
+def _genre_names(row):
+    values = row.get("genres")
+    if values is None:
+        values = row.get("genre")
+        if values is None:
+            return ()
+        if not isinstance(values, str):
+            raise ValueError("Invalid genre")
+    if isinstance(values, str):
+        values = (values,) if values.strip() else ()
+    if not isinstance(values, (list, tuple)) or len(values) > 32:
+        raise ValueError("Invalid genres container")
+    objects = bool(values) and isinstance(values[0], dict)
+    names = {}
+    for value in values:
+        if objects:
+            if not isinstance(value, dict) or value.keys() - {"name", "id"}:
+                raise ValueError("Invalid genre object")
+            if "id" in value:
+                if not isinstance(value["id"], str):
+                    raise ValueError("Invalid genre ID")
+                source_id(value["id"])
+            value = value.get("name")
+        if not isinstance(value, str) or len(value) > 255 or not value.strip():
+            raise ValueError("Invalid genre name")
+        names[value.strip()] = None
+    return tuple(names)
+
+
 def song_projection(row: dict) -> SongProjection:
     duration = row.get("duration")
     if duration is not None and (type(duration) not in (int, float) or not 0 <= duration < 2**43):
         raise ValueError("Invalid duration seconds")
     if not isinstance(row.get("title", ""), str) or not isinstance(row.get("subtitle", ""), str):
         raise TypeError("Invalid title or subtitle")
-    genres = row.get("genres")
-    if genres is None:
-        genre = row.get("genre")
-        genres = (genre,) if genre is not None else ()
-    if not isinstance(genres, (list, tuple)):
-        raise TypeError("Invalid narrow string list: genres")
     return validate_projection(SongProjection(
         song_id=source_id(row["id"]), title=row.get("title") or "",
         artist=row.get("artist") or "", album=row.get("album") or "",
@@ -200,14 +240,14 @@ def song_projection(row: dict) -> SongProjection:
         track_number=_field(row, "track_number", "trackNumber"), year=row.get("year"),
         duration_ms=(row.get("duration_ms") if "duration_ms" in row else
                      int(row["duration"] * 1000) if row.get("duration") is not None else None),
-        genres=tuple(genres),
+        genres=_genre_names(row),
         recording_mbid=_field(row, "recording_mbid", "mbid"), isrc=row.get("isrc"),
     ))
 
 
 class NavidromeApiSyncSource:
     def __init__(self, base_url, username, password, *, client=None, page_size=500,
-                 max_page_bytes=16 * 1024 * 1024):
+                 max_page_bytes=16 * 1024 * 1024, dedicated_worker=False):
         if page_size <= 0 or max_page_bytes <= 0:
             raise ValueError("Page limits must be positive")
         self.base_url = base_url.rstrip("/")
@@ -217,6 +257,11 @@ class NavidromeApiSyncSource:
         self.token = None
         self._proof = None
         self._coverage_totals = {}
+        self._delta_lock = asyncio.Lock()
+        self._delta_next_request = None
+        self._delta_clock = None
+        self._delta_forbidden = False
+        self._dedicated_worker = dedicated_worker
         # Native endpoints live at the server root; Subsonic honors the configured prefix.
         url = urlsplit(self.base_url)
         self.api_url = f"{url.scheme}://{url.netloc}/api"
@@ -229,16 +274,25 @@ class NavidromeApiSyncSource:
             async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
                 yield client
 
-    async def _json(self, client, method, url, **kwargs):
+    async def _json(self, client, method, url, *, bounded_encoding=False, **kwargs):
         headers = {"User-Agent": USER_AGENT, **kwargs.pop("headers", {})}
+        if self._dedicated_worker and not bounded_encoding:
+            bounded_encoding = True
+            headers["Accept-Encoding"] = "identity"
+            now = time.monotonic()
+            wait = max(0, (self._delta_next_request or now) - now)
+            if wait:
+                await asyncio.sleep(wait)
+            self._delta_clock = time.monotonic
+            self._delta_next_request = time.monotonic() + 1
         # Stream and enforce the decoded byte budget before parsing or retaining a page.
         async with client.stream(method, url, headers=headers, **kwargs) as response:
+            if self._dedicated_worker and response.status_code == 429:
+                retry = self._retry_delay(response.headers.get("retry-after"))
+                if self._delta_clock is time.monotonic:
+                    self._delta_next_request = max(self._delta_next_request, time.monotonic() + retry)
             response.raise_for_status()
-            content = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(content) + len(chunk) > self.max_page_bytes:
-                    raise ValueError("Metadata page exceeds max_page_bytes")
-                content.extend(chunk)
+            content = await self._read_page(response, bounded_encoding)
             payload = json.loads(content)
             total = response.headers.get("x-total-count")
             if total is None and "/" in response.headers.get("content-range", ""):
@@ -251,17 +305,49 @@ class NavidromeApiSyncSource:
                 self.token = refreshed.removeprefix("Bearer ")
             return payload
 
-    async def _music_folders(self):
+    async def _read_page(self, response, bounded_encoding):
+        content = bytearray()
+        encoding = response.headers.get("content-encoding", "identity").lower()
+        limit = min(self.max_page_bytes, 8 * 1024 * 1024) if bounded_encoding else self.max_page_bytes
+        if bounded_encoding and not response.is_stream_consumed:
+            if encoding not in {"identity", "gzip"}:
+                raise ValueError("Unsupported metadata content encoding")
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+            wire_size = 0
+            async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                wire_size += len(chunk)
+                if wire_size > limit:
+                    raise ValueError("Encoded metadata page exceeds byte budget")
+                if decoder is not None:
+                    try:
+                        chunk = decoder.decompress(chunk, limit - len(content) + 1)
+                    except zlib.error as exc:
+                        raise ValueError("Invalid compressed metadata page") from exc
+                if len(content) + len(chunk) > limit:
+                    raise ValueError("Decoded metadata page exceeds byte budget")
+                content.extend(chunk)
+            if decoder is not None and (not decoder.eof or decoder.unused_data):
+                raise ValueError("Invalid compressed metadata page")
+            return content
+        async for chunk in response.aiter_bytes():
+            if len(content) + len(chunk) > limit:
+                raise ValueError("Decoded metadata page exceeds byte budget")
+            content.extend(chunk)
+        return content
+
+    async def _music_folders(self, request=None):
         salt = secrets.token_hex(8)
         token = hashlib.md5((self.password + salt).encode(), usedforsecurity=False).hexdigest()
         async with self._client() as client:
-            payload = await self._json(
+            call = request or self._json
+            payload = await call(
                 client, "GET", f"{self.base_url}/rest/getMusicFolders.view",
                 params={"u": self.username, "t": token, "s": salt, "v": "1.16.1",
                         "c": "NavidromeSearchProxy", "f": "json"},
             )
             if payload.get("subsonic-response", {}).get("status") != "ok":
                 raise RuntimeError("Music folder probe failed")
+            self._capture_delta_instance(payload)
             wrapper = payload["subsonic-response"].get("musicFolders")
             if not isinstance(wrapper, dict):
                 raise TypeError("Missing authoritative music folders")
@@ -275,9 +361,23 @@ class NavidromeApiSyncSource:
 
     async def probe_identity(self):
         self.authorized_libraries = await self._music_folders()
+        identity, _ = self.delta_identity()
+        return identity, SyncCapabilities(album_enumeration=True, artist_enumeration=True)
+
+    def delta_identity(self):
+        from app.catalog_delta import canonical_source_url
+
         key = hashlib.sha256(f"{self.base_url}\n{self.username}".encode()).hexdigest()
+        instance = getattr(self, "_delta_instance", {})
+        if instance:
+            key = hashlib.sha256(json.dumps((key, instance), sort_keys=True).encode()).hexdigest()
         self._identity = SourceIdentity(key, self.base_url, self.username)
-        return self._identity, SyncCapabilities(album_enumeration=True, artist_enumeration=True)
+        return self._identity, {
+            "source_key": key, "canonical_url": canonical_source_url(self.base_url),
+            "schema": "navidrome-native-narrow-v1", "normalizer": NORMALIZER_VERSION,
+            "libraries": self.authorized_libraries, "id_generation": key,
+            "instance_uuid": None, **instance,
+        }
 
     def source_proof(self):
         if self._proof is None:
@@ -290,9 +390,11 @@ class NavidromeApiSyncSource:
         counts = dict.fromkeys(("song", "album", "artist"), 0)
         libraries = set()
         last_ids = dict.fromkeys(counts)
+        high = ""
         self._coverage_totals.clear()
-        async for batch in self.iter_full_batches({"sort": "id"}):
+        async for batch in self.iter_full_batches():
             batch_digest(batch, digest)
+            high = batch.checkpoint.get("updated_at", high)
             for kind, records in (("song", batch.songs), ("album", batch.albums),
                                   ("artist", batch.artists)):
                 for record in records:
@@ -304,19 +406,199 @@ class NavidromeApiSyncSource:
                         libraries.add(record.library_id)
         if reprobe_libraries:
             self.authorized_libraries = await self._music_folders()
-        self._proof = {"source_key": self._identity.source_key,
-                       "schema": "navidrome-native-narrow-v1",
-                       "libraries": self.authorized_libraries,
+        _, identity = self.delta_identity()
+        self._proof = {**identity,
                        "observed_libraries": sorted(libraries),
                        "authoritative_counts": dict(self._coverage_totals),
                        "scan": digest.hexdigest(), "normalizer": NORMALIZER_VERSION,
-                       "counts": counts}
+                       "counts": counts, "updated_at": high}
         return self.source_proof()
+
+    @staticmethod
+    def _retry_delay(header):
+        if header is None:
+            return 1.0
+        try:
+            if header.isdecimal():
+                return max(1.0, float(header))
+            retry_at = parsedate_to_datetime(header)
+            return max(1.0, (retry_at - datetime.now(UTC)).total_seconds())
+        except (OverflowError, TypeError, ValueError):
+            return 1.0
+
+    async def iter_delta_batches(self, checkpoint, deadline, *, clock, sleep):
+        from app.catalog_delta import ScanRefused, canonical_stamp, stamp_time
+
+        cutoff = checkpoint.get("updated_at")
+        lower = stamp_time(cutoff) - timedelta(minutes=5) if cutoff else None
+        page_size = min(500, max(250, self.page_size))
+        pages = 0
+
+        async def request(client, method, url, *, is_page=False, **kwargs):
+            nonlocal pages
+            while True:
+                now = clock()
+                wake = now if self._delta_next_request is None else self._delta_next_request
+                if wake >= deadline or now >= deadline:
+                    raise ScanRefused("deadline")
+                if is_page:
+                    if pages >= 20:
+                        raise ScanRefused("page_limit")
+                    pages += 1
+                if wake > now:
+                    await sleep(wake - now)
+                if clock() >= deadline:
+                    raise ScanRefused("deadline")
+                self._delta_next_request = clock() + 1
+                headers = {"Accept-Encoding": "identity", **kwargs.pop("headers", {})}
+                kwargs["headers"] = headers
+                try:
+                    async with asyncio.timeout(deadline - clock()):
+                        value = await self._json(client, method, url, bounded_encoding=True, **kwargs)
+                    if clock() >= deadline:
+                        raise ScanRefused("deadline")
+                    if not is_page and isinstance(value, dict):
+                        self._capture_delta_instance(value)
+                    return value
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 403:
+                        self._delta_forbidden = True
+                    if exc.response.status_code != 429:
+                        raise
+                    retry = self._retry_delay(exc.response.headers.get("retry-after"))
+                    self._delta_next_request = max(self._delta_next_request, clock() + retry)
+
+        async with self._delta_slot(deadline, clock):
+            if self._delta_forbidden:
+                raise ScanRefused("forbidden")
+            if clock is not self._delta_clock:
+                self._delta_clock = clock
+                self._delta_next_request = None
+            authorized = await self._music_folders(request=request)
+            previous = (checkpoint.get("proof") or {}).get("libraries")
+            self.authorized_libraries = authorized
+            if previous is not None and authorized != previous:
+                raise ScanRefused("manifest_libraries")
+            async with self._client() as client:
+                if self.token is None:
+                    login = await request(client, "POST", f"{self.base_url}/auth/login",
+                                          json={"username": self.username, "password": self.password})
+                    self.token = login.get("token")
+                    if not isinstance(self.token, str) or not self.token:
+                        raise ScanRefused("native_login")
+
+                async def page(kind, offset):
+                    payload = await request(
+                        client, "GET", f"{self.api_url}/{kind}", is_page=True,
+                        headers={"X-ND-Authorization": f"Bearer {self.token}"},
+                        params={"_start": offset, "_end": offset + page_size,
+                                "_sort": "updated_at", "_order": "DESC"},
+                    )
+                    if (not isinstance(payload, list) or len(payload) > page_size
+                            or any(not isinstance(row, dict) or "id" not in row for row in payload)):
+                        raise ScanRefused("invalid_page")
+                    return payload, self._last_total
+
+                for kind, projection in (("song", song_projection), ("album", album_projection),
+                                         ("artist", artist_projection)):
+                    offset = 0
+                    seen = set()
+                    boundaries = []
+                    upper = last = None
+                    observed_total = None
+                    while True:
+                        payload, total = await page(kind, offset)
+                        end = offset + len(payload)
+                        if (offset and observed_total != total) or total is None or end > total or (
+                            len(payload) < page_size and end != total
+                        ):
+                            raise ScanRefused("page_coverage")
+                        prior_totals = (checkpoint.get("proof") or {}).get("authoritative_counts", {})
+                        if prior_totals.get(kind) is not None and total < prior_totals[kind]:
+                            raise ScanRefused("coverage_changed")
+                        observed_total = total
+                        boundaries.append(hashlib.sha256(json.dumps(
+                            payload, sort_keys=True, separators=(",", ":")).encode()).digest())
+                        records, edges = [], []
+                        below = False
+                        for row in payload:
+                            stamp = stamp_time(_field(row, "updated_at", "updatedAt"))
+                            identity = source_id(row["id"])
+                            if (last is not None and stamp > last) or identity in seen:
+                                raise ScanRefused("page_drift")
+                            last = stamp
+                            if upper is None:
+                                upper = stamp
+                            seen.add(identity)
+                            if lower is not None and stamp < lower:
+                                below = True
+                            else:
+                                subtitle = row.get("subtitle", "")
+                                if not isinstance(subtitle, str) or len(subtitle) > 4096:
+                                    raise ScanRefused("field_limit")
+                                records.append(projection(row))
+                                edges.extend(role_edges(row, kind))
+                        if records:
+                            yield SyncBatch(**{kind + "s": tuple(records)},
+                                            artist_edges=tuple(edges), checkpoint={
+                                                "updated_at": canonical_stamp(upper),
+                                            })
+                        offset = end
+                        if below or end == total:
+                            break
+                    # Offset pages have no server-side snapshot token. Recheck
+                    # each consumed boundary when crossing a page boundary.
+                    if len(boundaries) > 1:
+                        for index, signature in enumerate(boundaries):
+                            payload, total = await page(kind, index * page_size)
+                            if observed_total != total or signature != hashlib.sha256(json.dumps(
+                                payload, sort_keys=True, separators=(",", ":")
+                            ).encode()).digest():
+                                raise ScanRefused("page_drift")
+            after = await self._music_folders(request=request)
+            self.authorized_libraries = after
+            if after != authorized:
+                raise ScanRefused("manifest_libraries")
+
+    @asynccontextmanager
+    async def _delta_slot(self, deadline, clock):
+        from app.catalog_delta import ScanRefused
+
+        if clock() >= deadline:
+            raise ScanRefused("deadline")
+        try:
+            async with asyncio.timeout(deadline - clock()):
+                await self._delta_lock.acquire()
+        except TimeoutError as exc:
+            raise ScanRefused("deadline") from exc
+        try:
+            yield
+        finally:
+            self._delta_lock.release()
+
+    def _capture_delta_instance(self, payload):
+        payload = payload.get("subsonic-response", payload)
+        if not isinstance(payload, dict):
+            return
+        if self._dedicated_worker and payload.get("isAdmin") is True:
+            from app.catalog_delta import ScanRefused
+
+            self._delta_forbidden = True
+            raise ScanRefused("forbidden")
+        evidence = getattr(self, "_delta_instance", {})
+        value = payload.get("instanceUuid")
+        if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", value):
+            evidence["instance_uuid"] = value.lower()
+        value = payload.get("idGeneration")
+        if type(value) is int and value >= 0:
+            evidence["id_generation"] = value
+        self._delta_instance = evidence
 
     async def _page(self, client, start, sort, kind="song"):
         if self.token is None:
             login = await self._json(client, "POST", f"{self.base_url}/auth/login",
                                      json={"username": self.username, "password": self.password})
+            self._capture_delta_instance(login)
             self.token = login.get("token")
             if not isinstance(self.token, str) or not self.token:
                 raise RuntimeError("Native login returned no token")
@@ -325,7 +607,8 @@ class NavidromeApiSyncSource:
                 page = await self._json(
                     client, "GET", f"{self.api_url}/{kind}",
                     headers={"X-ND-Authorization": f"Bearer {self.token}"},
-                    params={"_start": start, "_end": start + self.page_size, "_sort": sort,
+                    params={"_start": start, "_end": start + self.page_size,
+                            **({} if sort == "default" else {"_sort": sort}),
                             "_order": "DESC" if sort == "updated_at" else "ASC"},
                 )
                 break
@@ -341,16 +624,27 @@ class NavidromeApiSyncSource:
             raise ValueError("Invalid metadata page")
         return page
 
+    def iter_catalog_batches(self, checkpoint, *, expected_totals):
+        # CatalogBuilder seeds new stages with id. Only an untouched seed
+        # may adopt the proof order without invalidating the hash chain.
+        if (checkpoint.get("kind") == "song" and not checkpoint.get("start")
+                and checkpoint.get("chain") == CatalogDigest().hexdigest()):
+            checkpoint = {**checkpoint, "sort": "created_at"}
+        return self.iter_full_batches(checkpoint, expected_totals=expected_totals)
+
     async def iter_full_batches(self, checkpoint=None, *, expected_totals=None):
+        from app.catalog_delta import newest_delta_stamp
+
         checkpoint = checkpoint or {}
         kinds = ("song", "album", "artist")
         phase = checkpoint.get("kind", "song")
         if phase not in kinds:
             raise ValueError("Invalid full-sync checkpoint kind")
+        high = checkpoint.get("updated_at", "")
         async with self._client() as client:
             for kind in kinds[kinds.index(phase):]:
                 start = int(checkpoint.get("start", 0)) if kind == phase else 0
-                sort = checkpoint.get("sort", "created_at")
+                sort = checkpoint.get("sort", "created_at") if kind == phase else "created_at"
                 # A disk set keeps retry de-duplication bounded in RAM. It is not
                 # serialized into the resume checkpoint; generation upserts are idempotent.
                 with tempfile.TemporaryDirectory(prefix="catalog-seen-") as temporary:
@@ -363,11 +657,14 @@ class NavidromeApiSyncSource:
                         resume = checkpoint if kind == phase else {}
                         async for batch in self._full_kind(client, kind, start, sort, kinds,
                                                            seen, resume, expected_totals):
-                            yield batch
+                            high = newest_delta_stamp(high, (batch.checkpoint.get("updated_at"),))
+                            yield replace(batch, checkpoint={**batch.checkpoint, "updated_at": high})
                     finally:
                         seen.close()
 
     async def _full_kind(self, client, kind, start, sort, kinds, seen, resume, expected_totals):
+        from app.catalog_delta import newest_delta_stamp
+
         sort_epoch = resume.get("sort_epoch", 0)
         total = resume.get("total")
         scanned = start
@@ -377,6 +674,9 @@ class NavidromeApiSyncSource:
             if "page_start" not in resume or "page_signature" not in resume:
                 raise ValueError("API resume boundary lacks page proof")
             boundary = await self._page(client, resume["page_start"], sort, kind)
+            if sort != "id" and boundary:
+                last = boundary[-1]
+                previous_key = _created_key(last, source_id(last["id"]))
             if hashlib.sha256(json.dumps(boundary, sort_keys=True).encode()).hexdigest() != resume[
                 "page_signature"
             ] or (self._last_total is not None and self._last_total != total):
@@ -385,9 +685,12 @@ class NavidromeApiSyncSource:
             try:
                 page = await self._page(client, start, sort, kind)
             except httpx.HTTPStatusError as exc:
-                if sort != "created_at" or exc.response.status_code != 500:
+                # A resumed prefix is absent from the temporary ID set.
+                # Never splice a new order onto it or emit it twice.
+                fallback = {"created_at": "id", "id": "default"}
+                if exc.response.status_code != 500 or sort not in fallback or resume.get("start"):
                     raise
-                sort, start = "id", 0
+                sort, start = fallback[sort], 0
                 sort_epoch += 1
                 # Previously emitted IDs suppress duplicate consumer writes only.
                 # They never establish coverage for the restarted traversal.
@@ -401,7 +704,7 @@ class NavidromeApiSyncSource:
                     raise ValueError("Metadata total changed during traversal")
                 total = observed_total
             end = start + len(page)
-            done = len(page) < self.page_size
+            done = len(page) < self.page_size or end == total
             if total is not None and (end > total or (done and end != total)):
                 raise ValueError("Incomplete metadata page contradicts total count")
             if expected_totals is not None:
@@ -415,11 +718,14 @@ class NavidromeApiSyncSource:
             records = []
             for row in page:
                 entity_id = source_id(row["id"])
-                key = (entity_id if sort == "id" else
-                       (row.get("createdAt", row.get("created_at", "")), entity_id))
-                if previous_key is not None and (key < previous_key or
-                                                 key == previous_key and kind != "artist"):
-                    raise ValueError("Metadata ordering or equal-timestamp page boundary is invalid")
+                key = entity_id if sort == "id" else _created_key(row, entity_id)
+                if previous_key is not None:
+                    if sort != "id" and type(key[0]) is not type(previous_key[0]):
+                        raise ValueError("Inconsistent createdAt ordering")
+                    if key < previous_key or (key == previous_key and kind != "artist"):
+                        raise ValueError(
+                            "Metadata ordering or equal-timestamp page boundary is invalid"
+                        )
                 previous_key = key
                 canonical = ({k: v for k, v in row.items() if k not in {"library_id", "libraryId"}}
                              if kind == "artist" else row)
@@ -458,7 +764,9 @@ class NavidromeApiSyncSource:
                                "page_start": start-len(page), "total": total,
                                "last_id": str(page[-1]["id"]) if page else ""}
             if done and kind != "artist":
-                next_checkpoint = {"kind": kinds[kinds.index(kind) + 1], "sort": sort}
+                next_checkpoint = {"kind": kinds[kinds.index(kind) + 1], "sort": "created_at"}
+            next_checkpoint["updated_at"] = newest_delta_stamp(
+                "", (_field(row, "updated_at", "updatedAt") for row in page))
             yield SyncBatch(**values, artist_edges=tuple(edges),
                             checkpoint=next_checkpoint, complete=done and kind == "artist")
             if done:
@@ -467,8 +775,10 @@ class NavidromeApiSyncSource:
 
 
     async def iter_incremental_batches(self, since_checkpoint=None, max_pages=100):
+        from app.catalog_delta import stamp_time
+
         cutoff = (since_checkpoint or {}).get("updated_at", "")
-        high = cutoff
+        bound = high = stamp_time(cutoff) if cutoff else None
         async with self._client() as client:
             for position in range(max_pages):
                 try:
@@ -478,13 +788,15 @@ class NavidromeApiSyncSource:
                         raise
                     yield SyncBatch(checkpoint=dict(since_checkpoint or {}), complete=False)
                     return
-                eligible = [row for row in page
-                            if row.get("updatedAt", row.get("updated_at", "")) > cutoff]
-                high = max([high] + [row.get("updatedAt", row.get("updated_at", ""))
-                                     for row in eligible])
+                eligible = []
+                for row in page:
+                    stamp = stamp_time(_field(row, "updated_at", "updatedAt"))
+                    if bound is None or stamp > bound:
+                        eligible.append(row)
+                        high = stamp if high is None else max(high, stamp)
                 complete = len(page) < self.page_size or len(eligible) < len(page)
                 yield SyncBatch(songs=tuple(song_projection(row) for row in eligible),
-                                checkpoint={"updated_at": high if complete else cutoff},
+                                checkpoint={"updated_at": high.raw if complete and high else cutoff},
                                 complete=complete)
                 if complete:
                     return

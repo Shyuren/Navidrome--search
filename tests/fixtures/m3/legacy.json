@@ -1,0 +1,38 @@
+{
+  "subsonic-response": {
+    "status": "ok",
+    "version": "1.16.1",
+    "type": "navidrome",
+    "serverVersion": "0.64.2",
+    "openSubsonic": true,
+    "searchResult": {
+      "offset": 0,
+      "totalHits": 2,
+      "match": [
+        {
+          "id": "mock-song-1",
+          "parent": "mock-album-1",
+          "title": "Mock Song One",
+          "artist": "Mock Artist",
+          "album": "Mock Album One",
+          "isDir": false,
+          "coverArt": "mock-cover-1",
+          "duration": 214,
+          "playCount": 7,
+          "starred": "2024-01-02T03:04:05Z"
+        },
+        {
+          "id": "mock-song-2",
+          "parent": "mock-album-2",
+          "title": "Mock Song Two",
+          "artist": "Mock Artist",
+          "album": "Mock Album Two",
+          "isDir": false,
+          "coverArt": "mock-cover-2",
+          "duration": 198,
+          "playCount": 0
+        }
+      ]
+    }
+  }
+}

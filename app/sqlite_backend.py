@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -26,6 +27,7 @@ from app.catalog_models import (
     ArtistProjection,
     CandidateHit,
     CandidateSet,
+    EntityRef,
     GenerationManifest,
     SearchRequest,
     SongProjection,
@@ -505,12 +507,21 @@ def _catalog_counts(connection: sqlite3.Connection) -> tuple[int, ...]:
     return tuple(counts.get(kind, 0) for kind in _KINDS)
 
 
+def _source_id_generation(proof):
+    generation = proof.get("id_generation")
+    if generation is None:
+        return 1
+    encoded = json.dumps(generation, sort_keys=True).encode()
+    return int.from_bytes(hashlib.sha256(encoded).digest()[:7], "big")
+
+
 class _SQLiteBuildSession:
-    def __init__(self, backend: SQLiteSearchBackend, scope: _Scope, sequence: int):
+    def __init__(self, backend: SQLiteSearchBackend, scope: _Scope, sequence: int, *, snapshot=None):
         self._backend = backend
         self._scope = scope
         self._generation_id = uuid4().hex
-        self._stage = scope.directory / f".build-{self._generation_id}"
+        prefix = ".build-" if snapshot is None else ".delta-"
+        self._stage = scope.directory / (prefix + self._generation_id)
         self._stage.mkdir(mode=0o700)
         self._recovery_sequence = sequence + 1
         self._lock = threading.RLock()
@@ -519,11 +530,23 @@ class _SQLiteBuildSession:
         self._lease_fd = os.open(self._stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         fcntl.flock(self._lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            with closing(sqlite3.connect(self._stage / _DATABASE)) as connection:
-                connection.executescript(_SCHEMA)
+            database = self._stage / _DATABASE
+            if snapshot is not None:
+                with snapshot.open("rb") as source, database.open("xb") as destination:
+                    try:
+                        fcntl.ioctl(destination, 0x40049409, source.fileno())  # Linux FICLONE
+                    except OSError as exc:
+                        if exc.errno not in {errno.ENOTTY, errno.EOPNOTSUPP, errno.EXDEV,
+                                             errno.EINVAL, errno.ENOSYS}:
+                            raise
+                        shutil.copyfileobj(source, destination, length=1024 * 1024)
+            with closing(sqlite3.connect(database)) as connection:
+                if snapshot is None:
+                    connection.executescript(_SCHEMA)
                 with connection:
-                    connection.execute("INSERT INTO generation_identity VALUES (1, ?, ?, ?)",
+                    connection.execute("INSERT OR REPLACE INTO generation_identity VALUES (1, ?, ?, ?)",
                                        (scope.index_identity, scope.source_token, self._generation_id))
+                    self._prepare_delta_tables(connection)
             scope.register_object(self._generation_id, self._stage)
         except BaseException:
             self.release()
@@ -750,36 +773,174 @@ class _SQLiteBuildSession:
         from app.sync_sources import SyncBatch
         self.apply_batch(SyncBatch(artist_edges=tuple(edges)))
 
+    @staticmethod
+    def _prepare_delta_tables(connection):
+        connection.execute("""CREATE TABLE IF NOT EXISTS delta_projection (
+            kind TEXT NOT NULL, id TEXT NOT NULL, library INTEGER NOT NULL,
+            signature TEXT NOT NULL, PRIMARY KEY(kind,id,library)) WITHOUT ROWID""")
+        connection.execute("CREATE INDEX IF NOT EXISTS pending_artist ON pending_edge(artist_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS short_by_lexeme ON short_posting(lexeme_id)")
+
+    def _apply_rows(self, connection, batch, *, delta=False):
+        from app.catalog_delta import batch_records, projection_signatures, record_ref
+
+        connection.execute("CREATE TEMP TABLE affected(kind TEXT,id TEXT,PRIMARY KEY(kind,id)) "
+                           "WITHOUT ROWID")
+        connection.execute("CREATE TEMP TABLE artist_dirty(pk INTEGER PRIMARY KEY)")
+        records = batch_records(batch)
+        for kind, entity_id in {(ref.kind, ref.upstream_id) for ref in map(record_ref, records)}:
+            if delta or kind != "artist":
+                connection.execute("DELETE FROM delta_projection WHERE kind=? AND id=?",
+                                   (kind, entity_id))
+            if delta and kind == "artist":
+                connection.execute("""DELETE FROM direct_library WHERE entity_pk IN
+                    (SELECT pk FROM catalog_entity WHERE kind='artist' AND upstream_id=?)""",
+                    (entity_id,))
+        for record in records:
+            ref = record_ref(record)
+            if delta and connection.execute("SELECT 1 FROM catalog_deletion WHERE kind=? AND entity_id=?",
+                                            (ref.kind, ref.upstream_id)).fetchone():
+                continue
+            self._upsert(connection, ref.kind, record)
+        self._edges(connection, batch.artist_edges)
+        self._resolve(connection)
+        connection.executemany("INSERT OR REPLACE INTO delta_projection VALUES(?,?,?,?)",
+                               projection_signatures(records, batch.artist_edges))
+
     def apply_batch(self, batch):
         validate_checkpoint(batch.checkpoint)
         checkpoint = json.dumps(batch.checkpoint, separators=(",", ":"), sort_keys=True)
         if len(checkpoint) >= 2048:
             raise ValueError("Unbounded catalog checkpoint")
         with self._transaction() as connection:
-            connection.execute("CREATE TEMP TABLE affected(kind TEXT,id TEXT,PRIMARY KEY(kind,id)) "
-                               "WITHOUT ROWID")
-            connection.execute("CREATE TEMP TABLE artist_dirty(pk INTEGER PRIMARY KEY)")
-            for kind, records in (("song", batch.songs), ("album", batch.albums),
-                                  ("artist", batch.artists)):
-                for record in records:
-                    self._upsert(connection, kind, record)
-            self._edges(connection, batch.artist_edges)
-            self._resolve(connection)
+            self._prepare_delta_tables(connection)
+            self._apply_rows(connection, batch)
             connection.execute("""INSERT INTO ingest_checkpoint VALUES(
                 1,?,'manual','[]','v5',?,1,'',?,'{}','{}','')
                 ON CONFLICT(singleton) DO UPDATE SET checkpoint=excluded.checkpoint""",
                 (self._scope.source.source_key, NORMALIZER_VERSION, checkpoint))
 
-    def record_proof(self, proof, source_kind, capabilities):
+    def record_proof(self, proof, source_kind, capabilities, *, delta_checkpoint=None):
         with self._transaction() as connection:
             libraries = proof["libraries"]
             connection.execute("""UPDATE ingest_checkpoint SET source_key=?,source_kind=?,
                 library_ids=?,schema_fingerprint=?,normalizer_version=?,scan_marker=?,
-                counts=?,capabilities=? WHERE singleton=1""", (
+                counts=?,capabilities=?,id_generation=? WHERE singleton=1""", (
                 proof["source_key"], source_kind, json.dumps(libraries), proof["schema"],
                 proof["normalizer"], json.dumps(proof["scan"]),
                 json.dumps(dict(zip(_KINDS, _catalog_counts(connection), strict=True))),
-                json.dumps(capabilities)))
+                json.dumps(capabilities), _source_id_generation(proof)))
+            if delta_checkpoint is not None:
+                self._write_delta_checkpoint(connection, delta_checkpoint)
+
+    @staticmethod
+    def _write_delta_checkpoint(connection, checkpoint):
+        row = json.dumps(checkpoint, separators=(",", ":"), sort_keys=True)
+        validate_checkpoint(checkpoint)
+        connection.execute("UPDATE ingest_checkpoint SET checkpoint=?,updated_at=? WHERE singleton=1",
+                           (row, checkpoint.get("updated_at", "")))
+
+    def apply_delta(self, delta, checkpoint, *, alias_path, phase, missing_refs):
+        from app.catalog_delta import delta_batch
+        from app.query_aliases import bind_catalog_aliases
+
+        with self._transaction() as connection:
+            self._prepare_delta_tables(connection)
+            # The proof relation stores the authoritative role edges, including
+            # those whose artist has yet to arrive.
+            self._check_delta_edges(connection, delta)
+            connection.execute("CREATE TEMP TABLE changed_lexeme(pk INTEGER PRIMARY KEY)")
+            self._capture_lexemes(connection, delta)
+            self._apply_rows(connection, delta_batch(delta), delta=True)
+            connection.executemany("INSERT OR IGNORE INTO catalog_deletion VALUES(?,?,?)",
+                                   ((ref.kind, ref.upstream_id, self._recovery_sequence)
+                                    for ref in missing_refs.union(delta.tombstones)))
+            for ref in delta.tombstones:
+                self._apply_tombstone(connection, ref)
+            if delta.tombstones:
+                self._resolve(connection)
+            phase("after_upserts")
+            self._capture_lexemes(connection, delta)
+            # Alias groups are a small, configured dictionary. The resolver
+            # uses indexed lookups of its names against the changed snapshot.
+            connection.execute("DELETE FROM alias_pending")
+            connection.execute("DELETE FROM alias_target")
+            bind_catalog_aliases(connection, self._generation_id, alias_path)
+            self._refresh_delta_postings(connection)
+            self._write_delta_checkpoint(connection, checkpoint)
+            counts = _catalog_counts(connection)
+            connection.execute("UPDATE ingest_checkpoint SET counts=? WHERE singleton=1",
+                               (json.dumps(dict(zip(_KINDS, counts, strict=True))),))
+            _check_integrity(connection)
+            phase("before_commit")
+        return GenerationManifest(self._generation_id, self._scope.source, True, *counts)
+
+    @staticmethod
+    def _capture_lexemes(connection, delta):
+        from app.catalog_delta import record_ref
+
+        refs = set(map(record_ref, delta.upserts)) | set(delta.tombstones)
+        connection.executemany("""INSERT OR IGNORE INTO changed_lexeme
+            SELECT el.lexeme_id FROM catalog_entity c CROSS JOIN entity_lexeme el ON el.entity_pk=c.pk
+            WHERE c.kind=? AND c.upstream_id=?""", ((r.kind, r.upstream_id) for r in refs))
+
+    @staticmethod
+    def _check_delta_edges(connection, delta):
+        from app.catalog_delta import record_ref
+
+        upserts = set(map(record_ref, delta.upserts))
+        for edge in delta.edges:
+            for ref in (EntityRef("artist", edge.artist_id), EntityRef(edge.entity_kind, edge.entity_id)):
+                if ref in upserts:
+                    continue
+                if not connection.execute(
+                    "SELECT 1 FROM catalog_entity WHERE kind=? AND upstream_id=?",
+                    (ref.kind, ref.upstream_id),
+                ).fetchone():
+                    # DB/API adapters provide explicit orphan evidence for the
+                    # entity being updated. Arbitrary unproven edges are refused.
+                    if ref.kind == "artist" and (
+                        edge.to_dict() in delta.watermark.get("_source_orphan_edges", ())
+                        and EntityRef(edge.entity_kind, edge.entity_id) in upserts
+                    ):
+                        continue
+                    raise ValueError("Delta edge references an unknown endpoint")
+
+    def _apply_tombstone(self, connection, ref):
+        connection.execute("UPDATE catalog_entity SET missing=1 WHERE kind=? AND upstream_id=?",
+                           (ref.kind, ref.upstream_id))
+        connection.execute("DELETE FROM delta_projection WHERE kind=? AND id=?",
+                           (ref.kind, ref.upstream_id))
+        pk = connection.execute("SELECT pk FROM catalog_entity WHERE kind=? AND upstream_id=?",
+                                (ref.kind, ref.upstream_id)).fetchone()
+        if pk is None:
+            return
+        connection.execute("INSERT OR IGNORE INTO artist_dirty SELECT artist_pk FROM artist_edge "
+                           "WHERE entity_pk=?", pk)
+        connection.execute("DELETE FROM artist_edge WHERE entity_pk=? OR artist_pk=?", (*pk, *pk))
+        connection.execute("DELETE FROM song_album WHERE song_pk=? OR album_pk=?", (*pk, *pk))
+        connection.execute("DELETE FROM entity_library WHERE entity_pk=?", pk)
+        connection.execute("DELETE FROM direct_library WHERE entity_pk=?", pk)
+        connection.execute("DELETE FROM entity_lexeme WHERE entity_pk=?", pk)
+
+    @staticmethod
+    def _refresh_delta_postings(connection):
+        connection.execute("""CREATE TEMP TABLE changed_token AS SELECT DISTINCT token
+            FROM changed_lexeme c CROSS JOIN short_posting s ON s.lexeme_id=c.pk""")
+        connection.execute("""CREATE TEMP TABLE unused_lexeme AS SELECT pk FROM changed_lexeme c
+            WHERE NOT EXISTS(SELECT 1 FROM entity_lexeme WHERE lexeme_id=c.pk)""")
+        connection.execute("DELETE FROM lexeme_trigram WHERE rowid IN (SELECT f.pk FROM lexeme_form f "
+                           "JOIN unused_lexeme u ON u.pk=f.lexeme_id)")
+        for table in ("typo_key", "short_posting", "lexeme_form", "lexeme_stat"):
+            connection.execute(f"DELETE FROM {table} WHERE lexeme_id IN (SELECT pk FROM unused_lexeme)")
+        connection.execute("DELETE FROM lexeme WHERE pk IN (SELECT pk FROM unused_lexeme)")
+        connection.execute("""INSERT OR REPLACE INTO lexeme_stat SELECT l.pk,
+            (SELECT count(*) FROM entity_lexeme e WHERE e.lexeme_id=l.pk),
+            (SELECT count(*) FROM short_posting s WHERE s.lexeme_id=l.pk)
+            FROM changed_lexeme c CROSS JOIN lexeme l ON l.pk=c.pk""")
+        connection.execute("DELETE FROM posting_stat WHERE term IN (SELECT token FROM changed_token)")
+        connection.execute("""INSERT INTO posting_stat SELECT t.token,count(*)
+            FROM changed_token t CROSS JOIN short_posting s ON s.token=t.token GROUP BY t.token""")
 
     def reconcile(self, custom_aliases_path=None):
         from app.query_aliases import bind_catalog_aliases
@@ -926,8 +1087,7 @@ class SQLiteSearchBackend:
             sql = "SELECT source_key,source_kind,id_generation,library_ids FROM ingest_checkpoint"
             proof, old_proof = fresh.execute(sql).fetchone(), old.execute(sql).fetchone()
             if (proof is None or old_proof is None or proof[1] == "manual"
-                    or proof[:3] != old_proof[:3]
-                    or (proof[1] == "api" and proof[3] != old_proof[3])):
+                    or proof != old_proof):
                 return
         with closing(session._scope.deletion_connection()) as deleted:
             deleted.execute("ATTACH ? AS old", (previous.as_uri()+"?mode=ro&immutable=1",))
@@ -981,7 +1141,8 @@ class SQLiteSearchBackend:
             if session._stage.exists():
                 scope.remove_object(session._generation_id, session._stage)
 
-    def publish_generation(self, session: CatalogBuildSession) -> GenerationManifest:
+    def publish_generation(self, session: CatalogBuildSession, *, delta_manifest=None,
+                           expected_pointer=None, delta_deletions=()) -> GenerationManifest:
         if not isinstance(session, _SQLiteBuildSession) or session._backend is not self:
             raise ValueError("Catalog build belongs to a different backend")
         scope, generation_id = session._scope, session._generation_id
@@ -991,13 +1152,19 @@ class SQLiteSearchBackend:
                 return session._published
             with _directory_lock(scope.directory, exclusive=True):
                 pointer = scope.pointer()
+                if expected_pointer is not None and (
+                    pointer != expected_pointer or pointer["active"] in self._disabled_generations(scope)
+                ):
+                    from app.catalog_delta import GenerationConflict
+
+                    raise GenerationConflict("Catalog changed before publishing shadow")
                 scope.sequence()
                 registered = scope.registry()
                 scope.collect(pointer, registered)
                 target = scope.directory / generation_id
                 if target.exists() or target.is_symlink():
                     raise RuntimeError("Catalog generation directory already exists")
-                manifest = session.verify()
+                manifest = delta_manifest if delta_manifest is not None else session.verify()
                 identity = _file_identity(session._stage / _DATABASE)
                 space = os.statvfs(session._stage)
                 if space.f_bavail * space.f_frsize < max(identity[2], 1024 * 1024):
@@ -1017,7 +1184,14 @@ class SQLiteSearchBackend:
                         raise RuntimeError("Catalog database changed during publication")
                     if pointer["active"] is None:
                         self._inherit_legacy_deletions(session, database)
-                    self._confirm_missing(session, pointer, database)
+                    if delta_deletions:
+                        # Commit confirmed absence before exposing the verified
+                        # generation or allowing a rollback to its predecessor.
+                        self._carry_delta_deletions(scope, generation_id, refs=delta_deletions)
+                    if delta_manifest is None and pointer["active"] is not None:
+                        self._carry_delta_deletions(scope, pointer["active"])
+                        if pointer["active"] not in self._disabled_generations(scope):
+                            self._confirm_missing(session, pointer, database)
                     _write_json(scope.directory / "active.json", {
                         "active": generation_id, "previous": pointer["active"],
                         "revision": uuid4().hex,
@@ -1052,6 +1226,292 @@ class SQLiteSearchBackend:
                     _LOG.exception("Catalog pointer committed; garbage collection deferred")
         return manifest
 
+    @staticmethod
+    def _disabled_generations(scope):
+        ids = _read_json(scope.directory / "delta-disabled.json", default=[])
+        if not isinstance(ids, list) or not all(_generation_id(i) for i in ids):
+            raise RuntimeError("Invalid delta generation quarantine")
+        return ids
+
+    def disable_delta_generation(self, generation=None, *, reason):
+        scope = self._scope()
+        if scope is None or not scope.directory.exists():
+            return
+        with _directory_lock(scope.directory, exclusive=True):
+            pointer = scope.pointer()
+            if pointer["active"] is not None and generation in (None, pointer["active"]):
+                # A proven mismatch applies to both candidates for rollback.
+                stale = set(self._disabled_generations(scope)) & scope.registry()
+                stale.update(i for i in (pointer["active"], pointer["previous"]) if i is not None)
+                _write_json(scope.directory / "delta-disabled.json", sorted(stale))
+                _LOG.warning("Catalog generation disabled following delta evidence: %s", reason)
+
+    @staticmethod
+    def _read_delta_checkpoint(lease):
+        if lease.connection is None or lease.manifest is None:
+            return {}
+        if not isinstance(lease, _ReadLease):
+            return {}
+        row = lease.connection.execute("SELECT checkpoint,updated_at,source_kind FROM ingest_checkpoint"
+                                       " WHERE source_kind IN ('db','api')").fetchone()
+        proof = lease.connection.execute("SELECT proof FROM build_state WHERE singleton=1").fetchone()
+        if row is None or proof is None:
+            return {}
+        return {**json.loads(row[0]), "updated_at": row[1], "source_kind": row[2],
+                "proof": json.loads(proof[0]),
+                "generation": lease.generation_id, "revision": lease.revision}
+
+    def delta_checkpoint(self):
+        with self.read_lease() as lease:
+            checkpoint = self._read_delta_checkpoint(lease)
+            if checkpoint:
+                queued = _read_json(lease.scope.directory / "delta-rebuild.json", default={})
+                if queued.get("revision") == lease.revision:
+                    checkpoint.update(queued)
+            return checkpoint
+
+    @staticmethod
+    def _queue_rebuild(lease, current, reason, *, disabled=False):
+        fields = {"full_rebuild_required": True, "reason": reason}
+        if disabled:
+            fields["disabled"] = True
+        scope = lease.scope
+        with _directory_lock(scope.directory, exclusive=True):
+            if scope.pointer()["revision"] == lease.revision:
+                _write_json(scope.directory / "delta-rebuild.json",
+                            {"revision": lease.revision, **fields})
+        return {**current, **fields}
+
+    @staticmethod
+    def _delta_closure(connection, refs, edges, cap):
+        from app.catalog_delta import ClosureLimit
+
+        original = sorted((ref.kind, ref.upstream_id) for ref in refs)
+        if len(original) > cap:
+            raise ClosureLimit("Delta entities exceed dependency limit")
+        originals = json.dumps(original)
+        rows = connection.execute("""WITH changed(kind,id) AS (
+            SELECT value->>0,value->>1 FROM json_each(?)
+        )
+        SELECT kind,id FROM changed
+        UNION ALL SELECT 'album',s.album_id FROM changed t
+            CROSS JOIN catalog_entity s ON s.kind=t.kind AND s.upstream_id=t.id
+            WHERE t.kind='song' AND s.album_id IS NOT NULL
+        UNION ALL SELECT s.kind,s.upstream_id FROM changed t
+            CROSS JOIN catalog_entity s INDEXED BY entity_album ON s.album_id=t.id AND s.kind='song'
+            WHERE t.kind='album'
+        UNION ALL SELECT p.entity_kind,p.entity_id FROM changed t
+            CROSS JOIN pending_edge p ON p.artist_id=t.id WHERE t.kind='artist'
+        UNION ALL SELECT 'artist',p.artist_id FROM changed t
+            CROSS JOIN pending_edge p INDEXED BY pending_entity ON p.entity_kind=t.kind
+            AND p.entity_id=t.id""", (originals,))
+        closure = {EntityRef("artist", edge.artist_id) for edge in edges}
+        with closing(rows):
+            for row in rows:
+                closure.add(EntityRef(*row))
+                if len(closure) > cap:
+                    raise ClosureLimit("Delta dependencies exceed closure limit")
+        return closure
+
+    def delta_changes(self, checkpoint, records, edges, max_closure):
+        from app.catalog_delta import GenerationConflict, projection_signatures, record_ref
+
+        with self.read_lease() as lease:
+            if (lease.generation_id != checkpoint.get("generation")
+                    or lease.revision != checkpoint.get("revision") or lease.connection is None):
+                raise GenerationConflict("Catalog changed during source scan")
+            connection = lease.connection
+            proposed = {}
+            for kind, identity, library, signature in projection_signatures(records, edges):
+                proposed.setdefault(EntityRef(kind, identity), {})[library] = signature
+            existing = {}
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE name='delta_projection'").fetchone():
+                keys = json.dumps([(ref.kind, ref.upstream_id) for ref in proposed])
+                for kind, identity, library, signature in connection.execute("""
+                    SELECT p.kind,p.id,p.library,p.signature FROM json_each(?) x
+                    CROSS JOIN delta_projection p ON p.kind=x.value->>0 AND p.id=x.value->>1""",
+                    (keys,),
+                ):
+                    existing.setdefault(EntityRef(kind, identity), {})[library] = signature
+            changed = {ref for ref, values in proposed.items() if existing.get(ref) != values}
+            edges = [e for e in edges if EntityRef(e.entity_kind, e.entity_id) in changed]
+            self._delta_closure(connection, changed, edges, max_closure)
+            orphans = tuple(edge for edge in edges if EntityRef("artist", edge.artist_id) not in changed
+                            and not connection.execute("SELECT 1 FROM catalog_entity "
+                                "WHERE kind='artist' AND upstream_id=?", (edge.artist_id,)).fetchone())
+            return [r for r in records if record_ref(r) in changed], edges, orphans
+
+    @contextmanager
+    def _delta_writer(self, scope):
+        lock = scope.directory / ".delta-writer"
+        lock.mkdir(mode=0o700, exist_ok=True)
+        with _directory_lock(lock, exclusive=True):
+            yield
+
+    def apply_catalog_delta(self, delta, expected_generation, *, on_phase=None):
+        from app.catalog_delta import (
+            DEFAULT_MAX_CLOSURE,
+            ClosureLimit,
+            GenerationConflict,
+            _hash,
+            alias_fingerprint,
+            confirmed_inventory,
+            manifest_difference,
+            record_ref,
+            stamp_time,
+        )
+
+        if not _generation_id(expected_generation):
+            raise GenerationConflict("Missing expected catalog generation")
+        scope = self._scope()
+        if scope is None or not scope.directory.exists() or self.source_identity != delta.source_identity:
+            raise GenerationConflict("Delta does not belong to this catalog source")
+        digest = _hash((delta.boundary_digest, [item.to_dict() for item in delta.upserts],
+                        [edge.to_dict() for edge in delta.edges],
+                        [ref.to_dict() for ref in delta.tombstones], delta.watermark.get("updated_at")))
+        phase = on_phase or (lambda _: None)
+        with self._delta_writer(scope), self.read_lease(allow_disabled=True) as lease:
+            current = self._read_delta_checkpoint(lease)
+            if not current or current["source_kind"] != delta.kind:
+                raise GenerationConflict("Active catalog has no proven delta checkpoint")
+            with _directory_lock(scope.directory, exclusive=False):
+                pointer = scope.pointer()
+                if pointer["revision"] != lease.revision or pointer["active"] != lease.generation_id:
+                    raise GenerationConflict("Catalog changed before preparing shadow")
+            if lease.generation_id != expected_generation:
+                raise GenerationConflict("Unexpected active catalog generation")
+            if current.get("delta_digest") == digest and (
+                delta.generation in (lease.generation_id, current.get("delta_base_generation"))
+            ):
+                return current
+            if (delta.generation != expected_generation
+                    or delta.watermark.get("revision") != lease.revision):
+                raise GenerationConflict("Delta has a stale catalog revision")
+            if not delta.complete:
+                return self._queue_rebuild(lease, current, delta.watermark.get("reason", "incomplete"),
+                                           disabled=delta.watermark.get("disabled") is True)
+            if pointer["active"] in self._disabled_generations(scope):
+                return self._queue_rebuild(lease, current, "manifest")
+            proof = delta.watermark.get("proof", current["proof"])
+            reason = manifest_difference(current["proof"], proof)
+            if reason is not None:
+                self.disable_delta_generation(lease.generation_id, reason=reason)
+                return self._queue_rebuild(lease, current, "manifest_" + reason)
+            if list(delta.library) != current["proof"]["libraries"]:
+                return self._queue_rebuild(lease, current, "library_evidence")
+            if delta.tombstones and not confirmed_inventory(delta, current):
+                return self._queue_rebuild(lease, current, "unstable_inventory")
+            alias_path = getattr(self, "_delta_alias_path", None)
+            alias_version = alias_fingerprint(alias_path)
+            if current.get("aliases") not in (None, alias_version):
+                return self._queue_rebuild(lease, current, "alias_dictionary_changed")
+            high = delta.watermark.get("updated_at") or current.get("updated_at", "")
+            old = current.get("updated_at")
+            if old and high and stamp_time(old) >= stamp_time(high):
+                high = old
+            if not delta.upserts and not delta.edges and not delta.tombstones and high == old:
+                return current
+            refs = set(map(record_ref, delta.upserts)) | set(delta.tombstones)
+            try:
+                closure = self._delta_closure(lease.connection, refs, delta.edges,
+                                              delta.watermark.get("max_closure", DEFAULT_MAX_CLOSURE))
+                closure.update(EntityRef("album", item.album_id) for item in delta.upserts
+                               if isinstance(item, SongProjection) and item.album_id is not None)
+                if len(closure) > delta.watermark.get("max_closure", DEFAULT_MAX_CLOSURE):
+                    raise ClosureLimit("New album dependencies exceed closure limit")
+            except ClosureLimit:
+                return self._queue_rebuild(lease, current, "closure_limit")
+            checkpoint = {
+                "updated_at": high, "delta_digest": digest, "aliases": alias_version,
+                "delta_base_generation": delta.generation,
+            }
+            if "last_full_inventory_at" in current:
+                checkpoint["last_full_inventory_at"] = current["last_full_inventory_at"]
+            missing_refs = {record_ref(record) for record in delta.upserts if record.missing}
+            with _directory_lock(scope.directory, exclusive=True):
+                if scope.pointer() != pointer:
+                    raise GenerationConflict("Catalog changed before copying shadow")
+                session = _SQLiteBuildSession(self, scope, scope.sequence(),
+                                              snapshot=scope.directory / lease.generation_id / _DATABASE)
+            try:
+                manifest = session.apply_delta(delta, checkpoint, alias_path=alias_path, phase=phase,
+                                               missing_refs=missing_refs)
+                if alias_fingerprint(alias_path) != alias_version:
+                    session.abort()
+                    return self._queue_rebuild(lease, current, "alias_dictionary_changed")
+                phase("before_pointer")
+                self.publish_generation(session, delta_manifest=manifest, expected_pointer=pointer,
+                                        delta_deletions=missing_refs)
+            except BaseException:
+                session.abort()
+                raise
+            return self.delta_checkpoint()
+
+    def recover_catalog_deltas(self):
+        scope = self._scope()
+        if scope is None or not scope.directory.exists():
+            return
+        with self._delta_writer(scope), _directory_lock(scope.directory, exclusive=True):
+            pointer = scope.pointer()
+            scope.collect(pointer, scope.registry())
+            for stage in scope.directory.glob(".delta-*"):
+                generation_id = stage.name.removeprefix(".delta-")
+                if _generation_id(generation_id):
+                    try:
+                        self._recover_delta_stage(scope, generation_id, stage)
+                    except (OSError, RuntimeError, sqlite3.DatabaseError):
+                        _LOG.exception("Catalog recovery retained an unverifiable shadow")
+
+    @staticmethod
+    def _recover_delta_stage(scope, generation_id, stage):
+        owned = _read_json(scope.directory / "objects.json", default={}).get(generation_id)
+        if not owned:
+            return
+        info = stage.lstat()
+        if not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != owned["directory"]:
+            return
+        journal = stage / (_DATABASE + "-journal")
+        files = set(os.listdir(stage))
+        if files - set(owned["files"]) == {journal.name}:
+            info = journal.lstat()
+            database = stage / _DATABASE
+            db_info = database.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                    or not stat.S_ISREG(db_info.st_mode)
+                    or [db_info.st_dev, db_info.st_ino] != owned["files"][_DATABASE]):
+                return
+            # SQLite rolls back a hot rollback journal before this identity
+            # query. Both the writer mutex and object registry pin the stage.
+            with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)) as connection:
+                _require_catalog(connection, scope, generation_id)
+        scope.remove_object(generation_id, stage)
+
+    @staticmethod
+    def _carry_delta_deletions(scope, generation, *, refs=None):
+        database = scope.directory / generation / _DATABASE
+        with closing(_readonly(database, scope, generation)) as catalog:
+            proof = catalog.execute("SELECT source_key,source_kind FROM ingest_checkpoint").fetchone()
+            if proof is None or proof[1] == "manual":
+                return
+            if refs is None:
+                recorded = catalog.execute("SELECT kind,entity_id,epoch FROM catalog_deletion").fetchall()
+            else:
+                # Visit only this delta's keys, even when the shadow has a long
+                # history of previously published deletions.
+                recorded = catalog.execute("""SELECT d.kind,d.entity_id,d.epoch
+                    FROM json_each(?) refs CROSS JOIN catalog_deletion d
+                    ON d.kind=json_extract(refs.value,'$[0]')
+                    AND d.entity_id=json_extract(refs.value,'$[1]')""",
+                    (json.dumps([(ref.kind, ref.upstream_id) for ref in refs]),)).fetchall()
+        if not recorded:
+            return
+        with closing(scope.deletion_connection()) as connection, connection:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.executemany("INSERT OR IGNORE INTO catalog_deletion VALUES(?,?,?,?)",
+                                   ((*row, proof[0]) for row in recorded))
+            connection.execute("UPDATE deletion_state SET epoch=max(epoch,?)",
+                               (max(row[2] for row in recorded),))
+
     def active_manifest(self) -> GenerationManifest | None:
         scope = self._scope()
         if scope is None or not scope.directory.exists():
@@ -1072,7 +1532,7 @@ class SQLiteSearchBackend:
             scope.sequence()
             pointer = scope.pointer()
             previous = pointer["previous"]
-            if previous is None:
+            if previous is None or previous in self._disabled_generations(scope):
                 raise RuntimeError("No previous catalog generation")
             manifest = scope.manifest(previous)
             database = scope.directory / previous / _DATABASE
@@ -1103,6 +1563,7 @@ class SQLiteSearchBackend:
                 raise RuntimeError("Catalog rollback target changed during verification")
             registered = scope.registry()
             scope.collect(pointer, registered)
+            self._carry_delta_deletions(scope, pointer["active"])
             updated = {
                 "active": previous, "previous": pointer["active"], "revision": uuid4().hex,
             }
@@ -1149,7 +1610,7 @@ class SQLiteSearchBackend:
                 scope.collect(scope.pointer(), scope.registry())
 
     @contextmanager
-    def read_lease(self, *, control=None):
+    def read_lease(self, *, control=None, allow_disabled=False):
         scope = self._scope()
         if scope is None or not scope.directory.exists():
             if control is None:
@@ -1160,10 +1621,13 @@ class SQLiteSearchBackend:
             yield _ReadLease(None, None, None)
             return
         with ExitStack() as resources:
+            disabled = False
             with _directory_lock(scope.directory, exclusive=False, wait=control is None):
                 pointer = scope.pointer()
                 active = pointer["active"]
-                if active is not None:
+                disabled = (active is not None and not allow_disabled
+                            and active in self._disabled_generations(scope))
+                if active is not None and not disabled:
                     manifest = scope.manifest(active)
                     directory = scope.directory / active
                     handle = resources.enter_context(os.fdopen(os.open(
@@ -1182,6 +1646,9 @@ class SQLiteSearchBackend:
                     deletions = scope.deletion_connection(readonly=True, **options)
                     resources.callback(_close_reader, deletions, control)
                     lease = _ReadLease(connection, manifest, scope, deletions, pointer["revision"])
+            if disabled:
+                yield _ReadLease(None, None, None)
+                return
             if active is not None:
                 yield lease
                 return
@@ -1274,7 +1741,8 @@ class _ReadLease:
     def search_candidates(self, request):
         if self.connection is None:
             return CandidateSet()
-        return CandidateSet(_search(self.connection, request, self.deletions), self.generation_id)
+        return CandidateSet(_search(self.connection, request, self.deletions),
+                            self.generation_id, self.revision)
 
 
 class _LegacyReadLease:

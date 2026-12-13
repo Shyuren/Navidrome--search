@@ -141,8 +141,36 @@ class Settings:
     search_backend: str = "sqlite"
     native_search_mode: str = "legacy"
     native_search_entity_allowlist: tuple[str, ...] = ()
+    subsonic_search_mode: str = "legacy"
+    subsonic_methods: tuple[str, ...] = ("search", "search2", "search3")
+    m3_library_ids: frozenset[int] | None = None
+    native_m3_methods: tuple[str, ...] = ("song", "album", "artist")
+    subsonic_batch_enabled: bool = False
+    m3_delta_enabled: bool = False
+    m3_ai_enabled: bool = False
+    m3_observe_bind: str = "127.0.0.1:0"
 
     def __post_init__(self):
+        if self.subsonic_search_mode not in {"legacy", "ids", "passthrough"}:
+            raise ValueError("SUBSONIC_SEARCH_MODE must be legacy, ids or passthrough")
+        for name, allowed in (("subsonic_methods", {"search", "search2", "search3"}),
+                              ("native_m3_methods", {"song", "album", "artist"})):
+            methods = getattr(self, name)
+            if len(set(methods)) != len(methods) or any(v not in allowed for v in methods):
+                raise ValueError(f"Invalid {name.upper()}")
+        if self.m3_library_ids is not None and any(
+                type(v) is not int or not 0 < v <= 2147483647 for v in self.m3_library_ids):
+            raise ValueError("M3_LIBRARY_IDS must contain positive library IDs")
+        for name in ("subsonic_batch_enabled", "m3_delta_enabled", "m3_ai_enabled"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"Invalid {name.upper()}")
+        observe = urlsplit("http://" + self.m3_observe_bind)
+        try:
+            valid_bind = observe.hostname in {"127.0.0.1", "::1", "localhost"} and observe.port is not None
+        except ValueError:
+            valid_bind = False
+        if not valid_bind or observe.path or observe.query or observe.fragment or observe.username:
+            raise ValueError("M3_OBSERVE_BIND must be a loopback host:port")
         _backend_factory(self.search_backend)
         if self.native_search_mode not in {"legacy", "ids", "passthrough"}:
             raise ValueError("NATIVE_SEARCH_MODE must be legacy, ids or passthrough")
@@ -234,6 +262,15 @@ class Settings:
             index_db_path=value("INDEX_DB_PATH", cls.index_db_path),
             search_backend=value("SEARCH_BACKEND", cls.search_backend),
             native_search_mode=value("NATIVE_SEARCH_MODE", cls.native_search_mode),
+            subsonic_search_mode=value("SUBSONIC_SEARCH_MODE", cls.subsonic_search_mode),
+            subsonic_methods=tuple(value("SUBSONIC_METHODS", "search,search2,search3").split(",")),
+            m3_library_ids=(None if value("M3_LIBRARY_IDS", "*") == "*" else
+                            frozenset(int(v) for v in value("M3_LIBRARY_IDS", "*").split(","))),
+            native_m3_methods=tuple(value("NATIVE_M3_METHODS", "song,album,artist").split(",")),
+            subsonic_batch_enabled=_boolean(value("SUBSONIC_BATCH_ENABLED", "false")),
+            m3_delta_enabled=_boolean(value("M3_DELTA_ENABLED", "false")),
+            m3_ai_enabled=_boolean(value("M3_AI_ENABLED", "false")),
+            m3_observe_bind=value("M3_OBSERVE_BIND", cls.m3_observe_bind),
             native_search_entity_allowlist=tuple(dict.fromkeys(
                 kind.strip() for kind in value("NATIVE_SEARCH_ENTITY_ALLOWLIST", "").split(",")
                 if kind.strip())),
