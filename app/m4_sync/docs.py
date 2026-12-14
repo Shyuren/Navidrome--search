@@ -48,11 +48,15 @@ class ProjectionRefused(ValueError):
 
 
 def encode(value):
+    if isinstance(value, dict) and "edges" in value:
+        value = canonical_doc(value)
+    elif isinstance(value, list) and value and isinstance(value[0], dict) and "edges" in value[0]:
+        value = [canonical_doc(row) for row in value]
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
 def part_sha256(rows):
-    return sha256(encode(rows)).hexdigest()
+    return sha256(encode(list(rows))).hexdigest()
 
 
 def chain_digest(hashes):
@@ -90,8 +94,24 @@ def valid_key(key):
     )
 
 
+def canonical_doc(doc):
+    if type(doc) is not dict:
+        raise ProjectionRefused("schema")
+    if tuple(doc) == PROPERTY_ORDER:
+        return doc
+    from app.m4_edge.wire import DEFS, canonical
+    from app.m4_edge.wire import validate as validate_wire
+
+    try:
+        validate_wire(doc, DEFS["Doc"])
+    except ValueError as exc:
+        raise ProjectionRefused("schema") from exc
+    return canonical(doc, DEFS["Doc"])
+
+
 def validate(doc):
-    if tuple(doc) != PROPERTY_ORDER or not valid_key(doc["key"]):
+    doc = canonical_doc(doc)
+    if not valid_key(doc["key"]):
         raise ProjectionRefused("schema")
     for field in ("library", "instance", "mbid", "isrc"):
         if field in ("mbid", "isrc") and doc[field] is None:
@@ -124,7 +144,17 @@ def validate(doc):
             raise ProjectionRefused("edges")
 
 
-def docs(records, edges=()):
+def project(rows, enrich):
+    if enrich is None:
+        return rows
+    expected = encode(rows)
+    result = [canonical_doc(row) for row in enrich(rows)]
+    if encode([{k: row[k] for k in PROPERTY_ORDER} for row in result]) != expected:
+        raise ProjectionRefused("projection")
+    return result
+
+
+def docs(records, edges=(), *, enrich=None):
     grouped = defaultdict(set)
     for edge in edges:
         if edge.role not in ROLES:
@@ -167,7 +197,7 @@ def docs(records, edges=()):
         key = KINDS.index(kind), row["library"], ident
         if result.setdefault(key, row) != row:
             raise ProjectionRefused("duplicate")
-    return [result[key] for key in sorted(result)]
+    return project([result[key] for key in sorted(result)], enrich)
 
 
 @dataclass(frozen=True)
@@ -182,6 +212,7 @@ def iter_parts(rows):
     size = 2
     index = 0
     for row in rows:
+        row = canonical_doc(row)
         validate(row)
         n = len(encode(row))
         # Reserve the standard 32 KiB control frame budget for envelope fields.
@@ -202,7 +233,7 @@ def parts(rows):
     return list(iter_parts(rows))
 
 
-async def source_parts(source):
+async def source_parts(source, *, enrich=None):
     """External sort. No page or WAL snapshot remains pinned during admin I/O."""
     import sqlite3
     from contextlib import ExitStack, aclosing, closing
@@ -245,7 +276,7 @@ async def source_parts(source):
                         db.execute("INSERT OR IGNORE INTO artists VALUES(?)", (record.artist_id,))
                     else:
                         page.append(record)
-                for doc in docs(page, batch.artist_edges):
+                for doc in docs(page, batch.artist_edges, enrich=enrich):
                     key = doc["key"]
                     params = KINDS.index(key["kind"]), doc["library"], key["id"], encode(doc)
                     if not db.execute(

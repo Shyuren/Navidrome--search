@@ -1,0 +1,143 @@
+{
+  "wire": {
+    "works": [
+      {
+        "work_id": "bangumi:subject:2",
+        "title": "作品",
+        "aliases": [
+          "Series"
+        ],
+        "media_type": "anime",
+        "relation": "op",
+        "source": "kb",
+        "confidence": 850
+      }
+    ],
+    "credits": [
+      {
+        "role": "composer",
+        "name": "作者",
+        "aliases": []
+      }
+    ]
+  },
+  "slots": [
+    [
+      "vgmdb:artist:1",
+      "composer",
+      850
+    ]
+  ],
+  "aliases": [
+    {
+      "form": "hans",
+      "norm": "series",
+      "kind": "work",
+      "entity_id": "bangumi:subject:2",
+      "priority": 1,
+      "locale": "en",
+      "raw": "Series",
+      "ambiguous": 0
+    },
+    {
+      "form": "hans",
+      "norm": "作品",
+      "kind": "work",
+      "entity_id": "bangumi:subject:2",
+      "priority": 0,
+      "locale": "zh",
+      "raw": "作品",
+      "ambiguous": 0
+    },
+    {
+      "form": "hans",
+      "norm": "作者",
+      "kind": "person",
+      "entity_id": "vgmdb:artist:1",
+      "priority": 0,
+      "locale": "zh",
+      "raw": "作者",
+      "ambiguous": 0
+    },
+    {
+      "form": "hant",
+      "norm": "series",
+      "kind": "work",
+      "entity_id": "bangumi:subject:2",
+      "priority": 1,
+      "locale": "en",
+      "raw": "Series",
+      "ambiguous": 0
+    },
+    {
+      "form": "hant",
+      "norm": "作品",
+      "kind": "work",
+      "entity_id": "bangumi:subject:2",
+      "priority": 0,
+      "locale": "zh",
+      "raw": "作品",
+      "ambiguous": 0
+    },
+    {
+      "form": "hant",
+      "norm": "作者",
+      "kind": "person",
+      "entity_id": "vgmdb:artist:1",
+      "priority": 0,
+      "locale": "zh",
+      "raw": "作者",
+      "ambiguous": 0
+    },
+    {
+      "form": "norm",
+      "norm": "series",
+      "kind": "work",
+      "entity_id": "bangumi:subject:2",
+      "priority": 1,
+      "locale": "en",
+      "raw": "Series",
+      "ambiguous": 0
+    },
+    {
+      "form": "norm",
+      "norm": "作品",
+      "kind": "work",
+      "entity_id": "bangumi:subject:2",
+      "priority": 0,
+      "locale": "zh",
+      "raw": "作品",
+      "ambiguous": 0
+    },
+    {
+      "form": "norm",
+      "norm": "作者",
+      "kind": "person",
+      "entity_id": "vgmdb:artist:1",
+      "priority": 0,
+      "locale": "zh",
+      "raw": "作者",
+      "ambiguous": 0
+    },
+    {
+      "form": "pinyin",
+      "norm": "zuopin",
+      "kind": "work",
+      "entity_id": "bangumi:subject:2",
+      "priority": 0,
+      "locale": "zh",
+      "raw": "作品",
+      "ambiguous": 0
+    },
+    {
+      "form": "pinyin",
+      "norm": "zuozhe",
+      "kind": "person",
+      "entity_id": "vgmdb:artist:1",
+      "priority": 0,
+      "locale": "zh",
+      "raw": "作者",
+      "ambiguous": 0
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "stage": "local_small_scale",
+  "scenarios": [
+    {
+      "fault": "power_loss",
+      "command_at_ms": 1000,
+      "last_old_ms": 2400,
+      "first_safe_ms": 3000
+    },
+    {
+      "fault": "bad_digest",
+      "command_at_ms": 2000,
+      "last_old_ms": 3500,
+      "first_safe_ms": 3800
+    },
+    {
+      "fault": "revoke",
+      "command_at_ms": 3000,
+      "last_old_ms": 4200,
+      "first_safe_ms": 5900
+    },
+    {
+      "fault": "delete",
+      "command_at_ms": 4000,
+      "last_old_ms": 6100,
+      "first_safe_ms": 6500
+    },
+    {
+      "fault": "latency",
+      "command_at_ms": 5000,
+      "last_old_ms": 7800,
+      "first_safe_ms": 7900
+    },
+    {
+      "fault": "restart",
+      "command_at_ms": 6000,
+      "last_old_ms": 8000,
+      "first_safe_ms": 9000
+    }
+  ]
+}

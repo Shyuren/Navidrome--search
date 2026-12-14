@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../work_kb/engine_checks.rs"]
+mod engine_checks;
 use crate::{
     analysis::{self as text, analyze, compact, short, Analysis, Span},
     index::{self, Record},
@@ -17,7 +20,7 @@ use std::{
 use tantivy::{
     query::{BooleanQuery, EnableScoring, Query, RangeQuery, TermQuery, TermSetQuery},
     schema::{IndexRecordOption, Value},
-    DocAddress, Index, Searcher, TantivyDocument, Term, TERMINATED,
+    DocAddress, DocSet, Index, Searcher, TantivyDocument, Term, TERMINATED,
 };
 pub const QUOTAS: [(usize, usize); 5] = [(100, 128), (80, 128), (60, 112), (40, 96), (30, 48)];
 const LANES: [Lane; 5] = [
@@ -27,9 +30,18 @@ const LANES: [Lane; 5] = [
     Lane::Typo,
     Lane::Longtail,
 ];
+fn quota(n: usize, kb: bool) -> (usize, usize) {
+    let (candidates, forms) = QUOTAS[n];
+    if kb && n >= 3 {
+        (candidates - 15, forms - 8)
+    } else {
+        (candidates, forms)
+    }
+}
 
 /// An immutable generation. T-18 owns lease issuance, expiry and calls release on disconnect.
 pub struct Engine {
+    work_kb: crate::work_kb::WorkKbHandle,
     searcher: Searcher,
     gen: String,
     rev: u64,
@@ -42,13 +54,14 @@ enum Slot {
     Ready(Context),
 }
 struct Clock<'a> {
+    now: &'a dyn Fn() -> Instant,
     cancel: &'a AtomicBool,
     end: Instant,
     soft: Instant,
 }
 impl Clock<'_> {
     fn check(&self) -> Result<(), Error> {
-        if self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.end {
+        if self.cancel.load(Ordering::Relaxed) || (self.now)() >= self.end {
             Err(Error::Deadline)
         } else {
             Ok(())
@@ -454,6 +467,7 @@ impl Engine {
         analyze("warm");
         rank::features("", Version::Unknown);
         Ok(Self {
+            work_kb: crate::work_kb::WorkKbHandle::disabled(),
             searcher: index.reader().map_err(|_| Error::Unready)?.searcher(),
             gen,
             rev,
@@ -466,9 +480,27 @@ impl Engine {
             c.remove(lease);
         }
     }
+    pub fn attach_work_kb(mut self, handle: crate::work_kb::WorkKbHandle) -> Result<Self, Error> {
+        if handle.identity().is_some_and(|i| {
+            i.generation != self.gen || i.revision != self.rev || i.sequence != self.seq
+        }) {
+            return Err(Error::Stale);
+        }
+        self.work_kb = handle;
+        Ok(self)
+    }
     pub fn search_cancel(&self, r: Search, cancel: &AtomicBool) -> Result<SearchReply, Error> {
-        let now = Instant::now();
+        self.search_at(r, cancel, &Instant::now)
+    }
+    fn search_at(
+        &self,
+        r: Search,
+        cancel: &AtomicBool,
+        time: &dyn Fn() -> Instant,
+    ) -> Result<SearchReply, Error> {
+        let now = time();
         let clock = Clock {
+            now: time,
             cancel,
             end: now + Duration::from_millis(100.min(r.budget_ms)),
             soft: now + Duration::from_millis(60),
@@ -525,6 +557,7 @@ impl Engine {
     pub fn rank_cancel(&self, r: Rank, cancel: &AtomicBool) -> Result<RankReply, Error> {
         let now = Instant::now();
         let clock = Clock {
+            now: &Instant::now,
             cancel,
             end: now + Duration::from_millis(20.min(r.budget_ms)),
             soft: now,
@@ -539,7 +572,7 @@ impl Engine {
                 _ => return Err(Error::Stale),
             }
         };
-        rank::run(ctx, r, || clock.check())
+        rank::run(ctx, r, &self.work_kb, || clock.check())
     }
     fn candidates(
         &self,
@@ -605,6 +638,84 @@ impl Engine {
             .map(|std::cmp::Reverse((_, std::cmp::Reverse(a)))| a)
             .collect())
     }
+    fn knowledge_row(
+        &self,
+        pk: &str,
+        request: &Search,
+        clock: &Clock,
+    ) -> Result<Option<Row>, Error> {
+        let schema = self.searcher.schema();
+        let term = Term::from_field_text(schema.get_field("pk").unwrap(), pk);
+        for (ordinal, segment) in self.searcher.segment_readers().iter().enumerate() {
+            clock.check()?;
+            let inverted = segment
+                .inverted_index(term.field())
+                .map_err(|_| Error::Corrupt)?;
+            let Some(mut postings) = inverted
+                .read_postings(&term, IndexRecordOption::Basic)
+                .map_err(|_| Error::Corrupt)?
+            else {
+                continue;
+            };
+            while postings.doc() != TERMINATED && segment.is_deleted(postings.doc()) {
+                clock.check()?;
+                postings.advance();
+            }
+            if postings.doc() == TERMINATED {
+                continue;
+            }
+            clock.check()?;
+            let stored: TantivyDocument = self
+                .searcher
+                .doc(DocAddress::new(ordinal as u32, postings.doc()))
+                .map_err(|_| Error::Corrupt)?;
+            let bytes = stored
+                .get_first(schema.get_field("record").unwrap())
+                .and_then(|value| value.as_bytes())
+                .ok_or(Error::Corrupt)?;
+            #[derive(serde::Deserialize)]
+            struct Base {
+                doc: Doc,
+                name: Name,
+            }
+            #[derive(serde::Deserialize)]
+            struct Name {
+                simple: String,
+            }
+            let Base { doc, name } = serde_json::from_slice(bytes).map_err(|_| Error::Corrupt)?;
+            let filters = &request.filters;
+            if (!filters.genres.is_empty()
+                && !doc
+                    .genres
+                    .iter()
+                    .any(|genre| filters.genres.contains(genre)))
+                || filters
+                    .year_min
+                    .is_some_and(|min| doc.year.is_none_or(|year| year < min))
+                || filters
+                    .year_max
+                    .is_some_and(|max| doc.year.is_none_or(|year| year > max))
+            {
+                return Ok(None);
+            }
+            let (base, versions) = rank::features(&name.simple, doc.version);
+            return Ok(Some(Row {
+                hit: Hit {
+                    key: doc.key.clone(),
+                    library: doc.library.clone(),
+                    score: 0,
+                    mask: 0,
+                    evidence: vec![],
+                },
+                doc,
+                base,
+                versions,
+                points: vec![],
+                kb: None,
+            }));
+        }
+        Ok(None)
+    }
     fn retrieve(&self, r: &Search, clock: &Clock) -> Result<(Context, Vec<Cut>), Error> {
         let mut ctx = Context {
             rows: vec![],
@@ -625,15 +736,122 @@ impl Engine {
         ctx.intent = plan.intent;
         let field = self.searcher.schema().get_field("record").unwrap();
         let mut total = 0;
-        let mut lookup = HashMap::new();
+        let mut lookup: HashMap<String, usize> = HashMap::new();
+        let mut kb_triggered = false;
         let mut run = || -> Result<(), Error> {
             for (n, lane) in LANES.into_iter().enumerate() {
                 clock.check()?;
-                if n >= 3 && Instant::now() >= clock.soft {
+                if n == 1
+                    && self.work_kb.identity().is_some()
+                    && r.kinds.contains(&Kind::Song)
+                    && (clock.now)() < clock.soft
+                {
+                    // One deadline covers intent resolution, table reads and base integration.
+                    let kb_clock = Clock {
+                        end: ((clock.now)() + Duration::from_millis(4))
+                            .min(clock.soft)
+                            .min(clock.end),
+                        ..*clock
+                    };
+                    let mut integrate = || -> Result<(), Error> {
+                        let filtered = !r.filters.genres.is_empty()
+                            || r.filters.year_min.is_some()
+                            || r.filters.year_max.is_some();
+                        let mut eligible = HashMap::new();
+                        let candidates = self.work_kb.lookup_filtered(
+                            &r.q,
+                            &r.libraries,
+                            &r.filters.ids,
+                            clock.cancel,
+                            || kb_clock.check(),
+                            |key| {
+                                if !filtered
+                                    || lookup.contains_key(key)
+                                    || eligible.contains_key(key)
+                                {
+                                    return Ok(true);
+                                }
+                                let Some(row) = self.knowledge_row(key, r, &kb_clock)? else {
+                                    return Ok(false);
+                                };
+                                eligible.insert(key.to_owned(), row);
+                                Ok(true)
+                            },
+                        )?;
+                        for candidate in candidates.into_iter().take(30) {
+                            kb_clock.check()?;
+                            let key = index::pk(&candidate.key, &candidate.library);
+                            let previous = lookup.get(&key).copied();
+                            let mut fresh = if filtered {
+                                eligible.remove(&key)
+                            } else if previous.is_none() {
+                                self.knowledge_row(&key, r, &kb_clock)?
+                            } else {
+                                None
+                            };
+                            let Some(row) =
+                                previous.map(|pos| &mut ctx.rows[pos]).or(fresh.as_mut())
+                            else {
+                                continue;
+                            };
+                            if row.doc.instance != candidate.instance {
+                                return Err(Error::Stale);
+                            }
+                            if row.doc.key != candidate.key || row.doc.library != candidate.library
+                            {
+                                return Err(Error::Corrupt);
+                            }
+                            row.hit.evidence.push(Evidence {
+                                lane: Lane::WorkKb,
+                                start: plan.whole.span.0 as u64,
+                                end: plan.whole.span.1 as u64,
+                                role: if candidate.code >= 16 {
+                                    Role::Writer
+                                } else {
+                                    Role::Title
+                                },
+                                related: None,
+                                relation: None,
+                                confidence: if candidate.confidence >= 950 { 3 } else { 2 },
+                            });
+                            row.points.push(None);
+                            row.hit.mask |= 32;
+                            row.kb = Some(candidate);
+                            if let Some(new_row) = fresh {
+                                lookup.insert(key.clone(), ctx.rows.len());
+                                ctx.rows.push(new_row);
+                            }
+                            if let Err(error) = kb_clock.check() {
+                                if let Some(pos) = previous {
+                                    let row = &mut ctx.rows[pos];
+                                    row.hit.evidence.pop();
+                                    row.points.pop();
+                                    row.hit.mask &= !32;
+                                    row.kb = None;
+                                } else {
+                                    ctx.rows.pop();
+                                    lookup.remove(&key);
+                                }
+                                return Err(error);
+                            }
+                            kb_triggered = true;
+                        }
+                        Ok(())
+                    };
+                    match integrate() {
+                        Ok(()) => (),
+                        Err(Error::Deadline) => clock.check()?,
+                        Err(error) => return Err(error),
+                    }
+                    if kb_triggered {
+                        total += 16;
+                    }
+                }
+                if n >= 3 && (clock.now)() >= clock.soft {
                     cuts.push(Cut::Soft);
                     break;
                 }
-                let (quota, forms) = QUOTAS[n];
+                let (quota, forms) = quota(n, kb_triggered);
                 let mut probes = plan.probes(lane);
                 let allowed = forms.min(512 - total);
                 if probes.len() > allowed {
@@ -692,6 +910,23 @@ impl Engine {
                         if proofs.is_empty() {
                             continue;
                         }
+                        // A KB row can predate this lane; attach ordinary relationship proofs
+                        // even when entry() below reuses that row.
+                        let kb_existing = lookup
+                            .get(&index::pk(&rec.doc.key, &rec.doc.library))
+                            .is_some_and(|&i| ctx.rows[i].kb.is_some());
+                        for (i, _, _) in rec.related.iter().filter(|_| kb_existing) {
+                            let e = &rec.doc.edges[*i];
+                            if matches!(e.role, EdgeRole::Primary | EdgeRole::Album)
+                                && !proofs.iter().any(|(p, _)| {
+                                    p.related.as_ref() == Some(&e.to)
+                                        && p.relation.as_ref() == Some(&e.relation)
+                                        && p.role == role(e)
+                                })
+                            {
+                                proofs.push(proof(lane, plan.whole.span, role(e), Some(e), None));
+                            }
+                        }
                         let key = index::pk(&rec.doc.key, &rec.doc.library);
                         let i = *lookup.entry(key).or_insert_with(|| {
                             let (base, versions) =
@@ -727,6 +962,7 @@ impl Engine {
                                 base,
                                 versions,
                                 points: vec![],
+                                kb: None,
                             });
                             ctx.rows.len() - 1
                         });
@@ -759,7 +995,7 @@ impl Engine {
             return Err(Error::Deadline);
         }
         match outcome {
-            Err(Error::Deadline) if Instant::now() < clock.end => cuts.push(Cut::Soft),
+            Err(Error::Deadline) if (clock.now)() < clock.end => cuts.push(Cut::Soft),
             Err(Error::Deadline) => {
                 cuts.push(Cut::Hard);
                 ctx.rows.retain(|row| rank::high(row, &ctx.required))
@@ -767,10 +1003,16 @@ impl Engine {
             other => other?,
         }
         // Prefer a complete multi-field proof before cutting to the requested page.
-        for row in &mut ctx.rows {
-            row.hit.score = rank::provisional(row, &ctx.required);
-        }
-        ctx.rows.sort_by(|a, b| {
+        let mut rows: Vec<_> = ctx
+            .rows
+            .drain(..)
+            .map(|mut row| {
+                let (score, high) = rank::provisional(&row, &ctx.required);
+                row.hit.score = score;
+                (high, row)
+            })
+            .collect();
+        rows.sort_by(|(_, a), (_, b)| {
             let key = |x: &Row| (std::cmp::Reverse(x.hit.score), x.hit.mask.trailing_zeros());
             key(a)
                 .cmp(&key(b))
@@ -782,22 +1024,46 @@ impl Engine {
         let floor = (r.limit as usize / r.kinds.len()).min(30);
         let mut reserved = vec![];
         let mut extra = vec![];
-        for row in ctx.rows.drain(..) {
+        for (high, row) in rows {
             let count = counts.entry(row.doc.key.kind).or_insert(0);
-            *count += 1;
-            if *count <= floor {
-                reserved.push(row)
+            if *count < floor && row.hit.mask != 32 {
+                *count += 1;
+                reserved.push((high, row))
             } else {
-                extra.push(row)
+                extra.push((high, row))
             }
         }
         reserved.extend(extra);
+        if kb_triggered {
+            let after_exact = reserved
+                .iter()
+                .rposition(|(high, _)| *high)
+                .map_or(0, |pos| pos + 1);
+            let mut protected = HashMap::new();
+            for (_, row) in &reserved[..after_exact] {
+                *protected.entry(row.doc.key.kind).or_insert(0usize) += 1;
+            }
+            let mut tail = reserved.split_off(after_exact);
+            tail.sort_by(|(_, left), (_, right)| match (&left.kb, &right.kb) {
+                (Some(first), Some(second)) => first.order().cmp(&second.order()),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            });
+            let (minimum, rest): (Vec<_>, Vec<_>) = tail.into_iter().partition(|(_, row)| {
+                let count = protected.entry(row.doc.key.kind).or_default();
+                *count += 1;
+                *count <= floor
+            });
+            reserved.extend(minimum);
+            reserved.extend(rest);
+        }
         let limit = r.limit.min(300) as usize;
         if reserved.len() > limit && !cuts.contains(&Cut::Quota) {
             cuts.push(Cut::Quota)
         }
         reserved.truncate(limit);
-        ctx.rows = reserved;
+        ctx.rows = reserved.into_iter().map(|(_, row)| row).collect();
         Ok((ctx, cuts))
     }
 }
@@ -814,6 +1080,32 @@ impl Retrieval for Engine {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn knowledge_borrows_only_weak_lane_budgets() {
+        for (lane, expected) in QUOTAS.into_iter().enumerate() {
+            assert_eq!(quota(lane, false), expected);
+        }
+        let on: Vec<_> = (0..5).map(|n| quota(n, true)).collect();
+        assert_eq!(on, [(100, 128), (80, 128), (60, 112), (25, 88), (15, 40)]);
+        assert_eq!(on.iter().map(|(_, forms)| forms).sum::<usize>() + 16, 512);
+        assert_eq!(on.iter().map(|(rows, _)| rows).sum::<usize>() + 30, 310);
+    }
+    #[test]
+    fn shared_clock_checks_cancellation_soft_and_hard_boundaries() {
+        let cancel = AtomicBool::new(false);
+        let now = Instant::now();
+        let clock = Clock {
+            now: &Instant::now,
+            cancel: &cancel,
+            end: now + Duration::from_secs(1),
+            soft: now,
+        };
+        assert!(clock.check().is_ok());
+        let expired = Clock { end: now, ..clock };
+        assert_eq!(expired.check(), Err(Error::Deadline));
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(clock.check(), Err(Error::Deadline));
+    }
 
     #[test]
     fn bounded_distance_counts_scalars() {

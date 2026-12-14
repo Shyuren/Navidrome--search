@@ -1,6 +1,13 @@
 //! Single writer. active.json is the commit record. Immutable parts and the
 //! source fence are durable before a pointer to either becomes reachable.
-use crate::{index, recall::Engine, wire::*, Store};
+use crate::{
+    index,
+    ingest::{BindingLookup, WorkKbConfig},
+    recall::Engine,
+    wire::*,
+    work_kb::{self, Alias, BindingRow, Identity, SeriesEdge, WorkKbHandle},
+    Store,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -55,6 +62,12 @@ fn node(p: &Path, dir: bool) -> R<Node> {
 }
 // Never replace an unregistered destination, even if it appears mid-move.
 fn move_new(src: &Path, dst: &Path) -> R<()> {
+    rename_with_flags(src, dst, 1)
+}
+fn exchange(src: &Path, dst: &Path) -> R<()> {
+    rename_with_flags(src, dst, 2)
+}
+fn rename_with_flags(src: &Path, dst: &Path, flags: u32) -> R<()> {
     use std::{
         ffi::{c_char, CString},
         os::unix::ffi::OsStrExt,
@@ -64,13 +77,416 @@ fn move_new(src: &Path, dst: &Path) -> R<()> {
     }
     let a = CString::new(src.as_os_str().as_bytes()).map_err(bad)?;
     let b = CString::new(dst.as_os_str().as_bytes()).map_err(bad)?;
-    // SAFETY: both absolute C paths live through renameat2(AT_FDCWD, RENAME_NOREPLACE).
-    require(unsafe { renameat2(-100, a.as_ptr(), -100, b.as_ptr(), 1) } == 0)
+    // SAFETY: both absolute C paths live through renameat2.
+    require(unsafe { renameat2(-100, a.as_ptr(), -100, b.as_ptr(), flags) } == 0)
 }
 fn safe(g: &str) -> bool {
     !matches!(g, "" | "." | "..")
         && g.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+/// Immutable local binding identity; never sent over Wire v1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbIdentity {
+    pub version: String,
+    pub source_instance: String,
+    pub bindings_digest: String,
+    pub dictionary_digest: String,
+    pub format: u32,
+}
+impl KbIdentity {
+    pub fn validate(&self) -> R<()> {
+        require(
+            self.format == 1
+                && !self.source_instance.is_empty()
+                && [
+                    &self.version,
+                    &self.bindings_digest,
+                    &self.dictionary_digest,
+                ]
+                .iter()
+                .all(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }),
+        )
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingProjection {
+    pub works: Vec<WorkRef>,
+    pub credits: Vec<CreditRef>,
+    pub slots: Vec<(String, CreditRole, u64)>,
+}
+impl BindingProjection {
+    pub fn validate(&self) -> R<()> {
+        require(
+            self.works.len() <= 32
+                && self.credits.len() <= 32
+                && self.slots.len() == self.credits.len()
+                && self
+                    .works
+                    .iter()
+                    .all(|w| (850..=1000).contains(&w.confidence) && w.aliases.len() <= 16)
+                && self
+                    .slots
+                    .iter()
+                    .zip(&self.credits)
+                    .all(|((id, role, score), c)| {
+                        !id.is_empty()
+                            && *role == c.role
+                            && (850..=1000).contains(score)
+                            && c.aliases.len() <= 8
+                    }),
+        )
+    }
+    pub fn apply(&self, row: &mut Doc) {
+        row.works.clone_from(&self.works);
+        row.credits.clone_from(&self.credits);
+    }
+}
+pub fn base_doc(row: &Doc) -> Doc {
+    let mut base = row.clone();
+    base.works.clear();
+    base.credits.clear();
+    base
+}
+/// T-22 adapter. Mount must return a reader fixed at the supplied revision.
+pub trait KbSnapshot: Send + Sync {
+    fn identity(&self) -> KbIdentity;
+    fn lookup(&self, base: &Doc) -> R<BindingProjection>;
+    fn mount(&self, gen: &str, rev: u64, seq: u64, rows: &[Doc]) -> R<Arc<dyn KbReader>>;
+    fn open_committed(
+        &self,
+        _index: &Index,
+        _identity: &Identity,
+        _changes: Option<KbChanges<'_>>,
+    ) -> R<Option<Arc<dyn KbReader>>> {
+        Ok(None)
+    }
+}
+pub trait KbReader: Send + Sync {
+    fn release(&self, _lease: &str) {}
+    fn search(
+        &self,
+        base: &Engine,
+        request: Search,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<SearchReply>;
+    fn rank(
+        &self,
+        base: &Engine,
+        request: Rank,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<RankReply>;
+}
+
+pub struct KbChanges<'a> {
+    previous: Identity,
+    added: &'a [Doc],
+    removed: &'a [String],
+}
+
+pub struct WorkKbSnapshot {
+    root: PathBuf,
+    identity: KbIdentity,
+    lookup: Mutex<BindingLookup>,
+    aliases: Vec<Alias>,
+    series: Vec<SeriesEdge>,
+    names: HashMap<(String, String), Option<String>>,
+    dictionary_hash: String,
+}
+
+pub struct WorkKbReader(Engine);
+
+impl KbReader for WorkKbReader {
+    fn release(&self, lease: &str) {
+        self.0.release(lease);
+    }
+    fn search(
+        &self,
+        _: &Engine,
+        request: Search,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<SearchReply> {
+        self.0.search_cancel(request, cancel)
+    }
+    fn rank(
+        &self,
+        _: &Engine,
+        request: Rank,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<RankReply> {
+        self.0.rank_cancel(request, cancel)
+    }
+}
+
+impl KbIdentity {
+    fn tuple(&self, gen: &str, revision: u64, sequence: u64) -> Identity {
+        Identity {
+            generation: gen.into(),
+            revision,
+            sequence,
+            instance: self.source_instance.clone(),
+            kb_version: self.version.clone(),
+            dictionary_version: self.dictionary_digest.clone(),
+        }
+    }
+}
+
+impl WorkKbSnapshot {
+    pub fn open(root: &Path, config: &WorkKbConfig) -> R<Self> {
+        use rusqlite::{Connection, OpenFlags};
+        let identity = config.identity.clone();
+        identity.validate()?;
+        let snapshot =
+            PathBuf::from(std::env::var_os("WORK_KB_SNAPSHOT_DIR").ok_or(Error::Invalid)?);
+        let pointer: serde_json::Value =
+            serde_json::from_slice(&fs::read(snapshot.join("CURRENT")).map_err(bad)?)
+                .map_err(bad)?;
+        let checksum = pointer["sha256"].as_str().ok_or(Error::Invalid)?;
+        require(
+            checksum.len() == 64
+                && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && pointer["kb_version"] == identity.version,
+        )?;
+        let directory = snapshot.join(checksum);
+        node(&directory, true)?;
+        let public = directory.join("work_kb.db");
+        node(&public, false)?;
+        node(&config.bindings, false)?;
+        require(!directory.join("work_kb.db-wal").try_exists().map_err(bad)?)?;
+        let db =
+            Connection::open_with_flags(&public, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(bad)?;
+        db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")
+            .map_err(bad)?;
+        for (key, expected) in [
+            ("kb_version", &identity.version),
+            ("norm_version", &identity.dictionary_digest),
+        ] {
+            let value: String = db
+                .query_row("SELECT value FROM meta WHERE key=?", [key], |row| {
+                    row.get(0)
+                })
+                .map_err(bad)?;
+            require(&value == expected)?;
+        }
+        require(hash(&fs::read(&public).map_err(bad)?) == checksum)?;
+        let mut aliases = db.prepare("SELECT form,norm,kind,entity_id,priority,locale,raw,ambiguous FROM alias WHERE kind IN ('person','work')").map_err(bad)?
+            .query_map([], |row| Ok(Alias { form: row.get(0)?, norm: row.get(1)?, kind: row.get(2)?, entity_id: row.get(3)?, priority: row.get(4)?, locale: row.get(5)?, raw: row.get(6)?, ambiguous: row.get(7)? })).map_err(bad)?
+            .collect::<Result<Vec<_>,_>>().map_err(bad)?;
+        aliases.sort_unstable();
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &aliases).map_err(bad)?;
+        let dictionary_hash = format!("{:x}", digest.finalize());
+        let mut names = HashMap::new();
+        for alias in &aliases {
+            require(
+                !alias.entity_id.is_empty()
+                    && !alias.norm.is_empty()
+                    && alias.ambiguous <= 1
+                    && matches!(
+                        alias.form.as_str(),
+                        "norm" | "hans" | "hant" | "pinyin" | "hepburn"
+                    )
+                    && (alias.form != "pinyin"
+                        || alias
+                            .locale
+                            .split('-')
+                            .next()
+                            .is_some_and(|lang| lang.eq_ignore_ascii_case("zh"))),
+            )?;
+            if alias.form == "norm" {
+                let name = work_kb::normalize(&alias.raw);
+                require(!name.is_empty() && name == work_kb::normalize(&alias.norm))?;
+                let id = (alias.ambiguous == 0).then(|| alias.entity_id.clone());
+                names
+                    .entry((alias.kind.clone(), name))
+                    .and_modify(|previous| {
+                        if *previous != id {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(id);
+            }
+        }
+        require(!names.is_empty())?;
+        let series = db.prepare("SELECT parent_wid,wid FROM work WHERE parent_wid IS NOT NULL ORDER BY parent_wid,wid").map_err(bad)?
+            .query_map([], |row| Ok(SeriesEdge { parent: row.get(0)?, child: row.get(1)? })).map_err(bad)?
+            .collect::<Result<Vec<_>,_>>().map_err(bad)?;
+        let lookup = BindingLookup::open(&config.bindings, identity.clone())?;
+        let probe:Doc = serde_json::from_value(serde_json::json!({"key":{"kind":"song","id":"probe"},"library":"probe","instance":"probe","name":"probe","aliases":[],"genres":[],"version":"unknown","edges":[]})).map_err(bad)?;
+        lookup.lookup(&probe)?;
+        require(hash(&fs::read(&config.bindings).map_err(bad)?) == identity.bindings_digest)?;
+        Ok(Self {
+            root: root.to_owned(),
+            identity,
+            lookup: Mutex::new(lookup),
+            aliases,
+            series,
+            names,
+            dictionary_hash,
+        })
+    }
+
+    fn path(&self, gen: &str) -> R<PathBuf> {
+        require(safe(gen))?;
+        let dir = self.root.join("generations").join(gen);
+        require(dir.canonicalize().map_err(bad)? == dir)?;
+        Ok(dir.join("work_kb"))
+    }
+
+    fn bindings(&self, rows: &[Doc]) -> R<Vec<BindingRow>> {
+        rows.iter()
+            .filter(|doc| doc.key.kind == Kind::Song)
+            .map(|doc| {
+                let projection = self.lookup(doc)?;
+                let mut bound = base_doc(doc);
+                projection.apply(&mut bound);
+                let slots = projection
+                    .slots
+                    .into_iter()
+                    .map(|(pid, role, confidence)| (pid, role, confidence as u16))
+                    .collect::<Vec<_>>();
+                BindingRow::from_projection(&bound, &slots)
+            })
+            .collect()
+    }
+
+    fn reader(&self, index: &Index, path: &Path, tuple: &Identity) -> R<Arc<dyn KbReader>> {
+        #[derive(Deserialize)]
+        struct Metadata {
+            dictionary_hash: String,
+            series: Vec<SeriesEdge>,
+        }
+        node(path, true)?;
+        let handle = WorkKbHandle::open_readonly(path, tuple)?;
+        let metadata: Metadata =
+            serde_json::from_slice(&fs::read(path.join("work-kb.json")).map_err(bad)?)
+                .map_err(bad)?;
+        require(
+            metadata.dictionary_hash == self.dictionary_hash && metadata.series == self.series,
+        )?;
+        let engine = Engine::open(
+            index,
+            tuple.generation.clone(),
+            tuple.revision,
+            tuple.sequence,
+        )?
+        .attach_work_kb(handle)?;
+        Ok(Arc::new(WorkKbReader(engine)))
+    }
+}
+
+impl KbSnapshot for WorkKbSnapshot {
+    fn identity(&self) -> KbIdentity {
+        self.identity.clone()
+    }
+    fn lookup(&self, row: &Doc) -> R<BindingProjection> {
+        let projection = self.lookup.lock().map_err(bad)?.lookup(row)?;
+        let verify = |kind: &str, id: &str, primary: &str, aliases: &[String]| {
+            std::iter::once(primary)
+                .chain(aliases.iter().map(String::as_str))
+                .all(|name| {
+                    self.names
+                        .get(&(kind.into(), work_kb::normalize(name)))
+                        .and_then(Option::as_deref)
+                        == Some(id)
+                })
+        };
+        for work in &projection.works {
+            require(verify("work", &work.work_id, &work.title, &work.aliases))?;
+        }
+        for (credit, (pid, _, _)) in projection.credits.iter().zip(&projection.slots) {
+            require(verify("person", pid, &credit.name, &credit.aliases))?;
+        }
+        Ok(projection)
+    }
+    fn mount(&self, gen: &str, rev: u64, seq: u64, rows: &[Doc]) -> R<Arc<dyn KbReader>> {
+        let tuple = self.identity.tuple(gen, rev, seq);
+        let path = self.path(gen)?;
+        let parent = path.parent().ok_or(Error::Corrupt)?;
+        let index = index::open_mmap(&parent.join("tantivy"))?;
+        if !path.try_exists().map_err(bad)? {
+            let stage = parent.join(nonce()?);
+            work_kb::build_with_series(
+                &stage,
+                &tuple,
+                &self.bindings(rows)?,
+                &self.aliases,
+                &self.series,
+            )?;
+            move_new(&stage, &path)?;
+            File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(bad)?;
+        }
+        self.reader(&index, &path, &tuple)
+    }
+
+    fn open_committed(
+        &self,
+        index: &Index,
+        tuple: &Identity,
+        changes: Option<KbChanges<'_>>,
+    ) -> R<Option<Arc<dyn KbReader>>> {
+        let path = self.path(&tuple.generation)?;
+        node(&path, true)?;
+        if let Some(KbChanges {
+            previous,
+            added,
+            removed,
+        }) = changes
+        {
+            let head = if path.join("head.json").try_exists().map_err(bad)? {
+                "head.json"
+            } else {
+                "work-kb.json"
+            };
+            node(&path.join(head), false)?;
+            let old: KbHead =
+                serde_json::from_slice(&fs::read(path.join(head)).map_err(bad)?).map_err(bad)?;
+            if old.identity != *tuple {
+                require(old.identity == previous)?;
+                require(path.join("head.pending").symlink_metadata().is_err())?;
+                if old.segments.len() == 32 {
+                    let parent = path.parent().ok_or(Error::Corrupt)?;
+                    let stage = parent.join(nonce()?);
+                    let retired = KbDisk::capture(&path)?;
+                    work_kb::compact(&path, &stage, &old.identity, &self.aliases)?;
+                    exchange(&stage, &path)?;
+                    File::open(parent)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(bad)?;
+                    retired.remove(&stage)?;
+                }
+                let puts = self.bindings(added)?;
+                let retained: HashSet<_> = puts
+                    .iter()
+                    .map(|row| index::pk(&row.key, &row.library))
+                    .collect();
+                let mut deletes = Vec::new();
+                for primary in removed.iter().filter(|key| !retained.contains(*key)) {
+                    if let Some(rest) = primary.strip_prefix("4:song") {
+                        let (length, body) = rest.split_once(':').ok_or(Error::Corrupt)?;
+                        let (id, suffix) = body
+                            .split_at_checked(length.parse().map_err(bad)?)
+                            .ok_or(Error::Corrupt)?;
+                        let (_, library) = suffix.split_once(':').ok_or(Error::Corrupt)?;
+                        let key = Key {
+                            kind: Kind::Song,
+                            id: id.into(),
+                        };
+                        require(index::pk(&key, library) == *primary)?;
+                        deletes.push((key, library.into()));
+                    }
+                }
+                work_kb::append_delta(&path, &old.identity, tuple, &puts, &deletes, &self.aliases)?;
+            }
+        }
+        self.reader(index, &path, tuple).map(Some)
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Part {
@@ -78,6 +494,10 @@ struct Part {
     stage: String,
     inode: Node,
     sha: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_sha: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refs: Vec<Vec<String>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Generation {
@@ -89,6 +509,18 @@ struct Generation {
     intent: Option<Publish>,
     retired: bool,
     disk: Option<Disk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kb: Option<KbIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kb_disk: Option<KbDisk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detached_from: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dictionary: BTreeMap<String, BindingProjection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wire_deltas: BTreeMap<u64, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    delta_refs: BTreeMap<u64, Vec<Vec<Vec<String>>>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Disk {
@@ -151,12 +583,85 @@ struct Manifest {
     fence: String,
     checksum: String,
 }
+#[derive(Deserialize)]
+struct KbHead {
+    identity: Identity,
+    #[serde(default)]
+    segments: Vec<(String, Identity)>,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct KbDisk {
+    inode: Node,
+    files: BTreeMap<String, Node>,
+    segments: BTreeMap<String, KbDisk>,
+}
+impl KbDisk {
+    fn leaf(path: &Path) -> R<Self> {
+        #[derive(Deserialize)]
+        struct Leaf {
+            files: BTreeMap<String, String>,
+        }
+        let inode = node(path, true)?;
+        let manifest = path.join("work-kb.json");
+        let mut files = BTreeMap::from([("work-kb.json".to_owned(), node(&manifest, false)?)]);
+        let leaf: Leaf = serde_json::from_slice(&fs::read(manifest).map_err(bad)?).map_err(bad)?;
+        for name in leaf.files.into_keys() {
+            require(safe(&name))?;
+            files.insert(name.clone(), node(&path.join(name), false)?);
+        }
+        Ok(Self {
+            inode,
+            files,
+            segments: BTreeMap::new(),
+        })
+    }
+    fn capture(path: &Path) -> R<Self> {
+        let mut disk = Self::leaf(path)?;
+        let head = path.join("head.json");
+        if head.try_exists().map_err(bad)? {
+            disk.files.insert("head.json".into(), node(&head, false)?);
+            let header: KbHead =
+                serde_json::from_slice(&fs::read(head).map_err(bad)?).map_err(bad)?;
+            for (name, id) in header.segments {
+                require(name == format!("delta-{}-{}", id.revision, id.sequence))?;
+                disk.segments
+                    .insert(name.clone(), Self::leaf(&path.join(name))?);
+            }
+        }
+        Ok(disk)
+    }
+    fn remove(self, path: &Path) -> R<()> {
+        require(node(path, true)? == self.inode)?;
+        for (name, segment) in self.segments {
+            require(safe(&name))?;
+            segment.remove(&path.join(name))?;
+        }
+        for (name, inode) in self.files {
+            require(safe(&name))?;
+            let moved = path.join(nonce()?);
+            move_new(&path.join(name), &moved)?;
+            require(node(&moved, false)? == inode)?;
+            fs::remove_file(moved).map_err(bad)?;
+        }
+        fs::remove_dir(path).map_err(bad)
+    }
+}
 struct Lease {
     searched: bool,
     ranked: bool,
     start: Instant,
     rev: u64,
     engine: Arc<Engine>,
+    enhanced: bool,
+    kb: Option<Arc<dyn KbReader>>,
+}
+impl Lease {
+    fn release(&self, id: &str) {
+        self.engine.release(id);
+        if let Some(reader) = &self.kb {
+            reader.release(id);
+        }
+    }
 }
 struct Inner {
     m: Manifest,
@@ -168,6 +673,7 @@ struct Inner {
     engine: Option<Arc<Engine>>,
     leases: HashMap<String, Lease>,
     pins: Vec<(String, Weak<Engine>)>,
+    kb: Option<Arc<dyn KbReader>>,
 }
 pub struct Catalog {
     root: PathBuf,
@@ -175,9 +681,22 @@ pub struct Catalog {
     inner: Mutex<Inner>,
     fail: AtomicUsize,
     building: Mutex<()>,
+    hook: Mutex<Option<Arc<dyn KbSnapshot>>>,
+    snapshots: Mutex<Vec<Arc<dyn KbSnapshot>>>,
 }
 impl Catalog {
     pub fn open(root: &Path, owner: &str, schema: &str) -> R<Self> {
+        Self::open_with_kb(root, owner, schema, None)
+    }
+    pub fn open_with_kb(
+        root: &Path,
+        owner: &str,
+        schema: &str,
+        hook: Option<Arc<dyn KbSnapshot>>,
+    ) -> R<Self> {
+        if let Some(h) = &hook {
+            h.identity().validate()?;
+        }
         for h in [owner, schema] {
             if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(Error::Denied);
@@ -234,6 +753,8 @@ impl Catalog {
             _lock: lock,
             fail: AtomicUsize::new(0),
             building: Mutex::new(()),
+            snapshots: Mutex::new(hook.iter().cloned().collect()),
+            hook: Mutex::new(hook),
             inner: Mutex::new(Inner {
                 m,
                 stamp,
@@ -244,6 +765,7 @@ impl Catalog {
                 engine: None,
                 leases: HashMap::new(),
                 pins: vec![],
+                kb: None,
             }),
         };
         {
@@ -254,6 +776,7 @@ impl Catalog {
                 c.commit(&mut s, m)?
             }
             s.deleted = serde_json::from_slice(&c.validate(&s)?).map_err(bad)?;
+            c.verify_companions(&s.m)?;
             if let Some(g) = &s.m.active {
                 let tx = s.m.gens.get(g).ok_or(Error::Corrupt)?;
                 if tx.state != State::Published || tx.retired {
@@ -268,7 +791,7 @@ impl Catalog {
                 if s.m.pending.is_some() {
                     c.finish_delta(&mut s)?
                 } else {
-                    Self::reload(&mut s)?
+                    c.reload(&mut s)?
                 }
             }
         }
@@ -305,7 +828,7 @@ impl Catalog {
         }
         s.leases.retain(|k, l| {
             if l.start.elapsed() >= Duration::from_secs(2) {
-                l.engine.release(k);
+                l.release(k);
                 false
             } else {
                 true
@@ -416,10 +939,28 @@ impl Catalog {
                 return Err(Error::Corrupt);
             }
             let bytes = fs::read(path).map_err(bad)?;
-            if Sha256::digest(&bytes)[..] != p.sha {
+            if Sha256::digest(&bytes)[..] != p.base_sha.unwrap_or(p.sha) {
                 return Err(Error::Corrupt);
             }
-            visit(serde_json::from_slice::<Vec<Doc>>(&bytes).map_err(bad)?)
+            let mut rows = serde_json::from_slice::<Vec<Doc>>(&bytes).map_err(bad)?;
+            if p.base_sha.is_some() {
+                require(rows.len() == p.refs.len())?;
+                for (row, refs) in rows.iter_mut().zip(&p.refs) {
+                    let projection = Self::restore_projection(t, refs)?;
+                    if self
+                        .snapshots
+                        .lock()
+                        .map_err(bad)?
+                        .iter()
+                        .any(|h| t.kb.as_ref() == Some(&h.identity()))
+                    {
+                        require(self.projection(t, row, false)? == projection)?;
+                    }
+                    projection.apply(row);
+                }
+                require(batch_hash(&rows)? == p.sha)?;
+            }
+            visit(rows)
         }
         Ok(())
     }
@@ -435,14 +976,21 @@ impl Catalog {
             }
         }
         docs.retain(|d| !blocked(deleted, d));
+        if t.kb.is_some() {
+            for row in &mut docs {
+                *row = base_doc(row);
+                self.projection(t, row, false)?.apply(row);
+            }
+        }
         Ok(docs)
     }
-    fn reload(s: &mut Inner) -> R<()> {
+    fn reload(&self, s: &mut Inner) -> R<()> {
         let g = s.m.active.clone().ok_or(Error::Unready)?;
         let idx = s.index.as_ref().ok_or(Error::Unready)?;
         let e = Arc::new(Engine::open(idx, g.clone(), s.m.rev, s.m.seq)?);
         s.pins.retain(|(_, w)| w.strong_count() > 0);
-        s.pins.push((g, Arc::downgrade(&e)));
+        s.pins.push((g.clone(), Arc::downgrade(&e)));
+        s.kb = self.mount(&s.m, &g, idx, None)?;
         s.engine = Some(e);
         Ok(())
     }
@@ -477,6 +1025,237 @@ impl Catalog {
     pub fn tombstone_path(&self) -> R<PathBuf> {
         Ok(self.root.join(&self.lock()?.m.fence))
     }
+    fn projection(&self, t: &Generation, row: &Doc, verify: bool) -> R<BindingProjection> {
+        let hook = self
+            .snapshots
+            .lock()
+            .map_err(bad)?
+            .iter()
+            .find(|h| t.kb.as_ref() == Some(&h.identity()))
+            .cloned()
+            .ok_or(Error::Unready)?;
+        // The snapshot pins the source. Doc.instance belongs to the entity.
+        require(t.kb.as_ref() == Some(&hook.identity()))?;
+        let p = hook.lookup(&base_doc(row))?;
+        p.validate()?;
+        if verify {
+            require(row.works == p.works && row.credits == p.credits)?;
+        }
+        Ok(p)
+    }
+    fn save_projection(t: &mut Generation, p: BindingProjection) -> R<Vec<String>> {
+        let mut refs = Vec::new();
+        let entries =
+            p.works
+                .into_iter()
+                .map(|work| BindingProjection {
+                    works: vec![work],
+                    ..BindingProjection::default()
+                })
+                .chain(p.credits.into_iter().zip(p.slots).map(|(credit, slot)| {
+                    BindingProjection {
+                        credits: vec![credit],
+                        slots: vec![slot],
+                        ..BindingProjection::default()
+                    }
+                }));
+        for entry in entries {
+            let id = hash(&serde_json::to_vec(&entry).map_err(bad)?);
+            t.dictionary.entry(id.clone()).or_insert(entry);
+            refs.push(id);
+        }
+        Ok(refs)
+    }
+    fn restore_projection(t: &Generation, refs: &[String]) -> R<BindingProjection> {
+        let mut p = BindingProjection::default();
+        for id in refs {
+            let entry = t.dictionary.get(id).ok_or(Error::Corrupt)?;
+            p.works.extend(entry.works.clone());
+            p.credits.extend(entry.credits.clone());
+            p.slots.extend(entry.slots.clone());
+        }
+        p.validate()?;
+        Ok(p)
+    }
+    fn verify_companions(&self, m: &Manifest) -> R<()> {
+        for t in m.gens.values() {
+            if let Some(identity) = &t.kb {
+                identity.validate()?;
+                for (id, p) in &t.dictionary {
+                    p.validate()?;
+                    require(*id == hash(&serde_json::to_vec(p).map_err(bad)?))?;
+                }
+                let verify_binding = self
+                    .snapshots
+                    .lock()
+                    .map_err(bad)?
+                    .iter()
+                    .any(|h| h.identity() == *identity);
+                if verify_binding {
+                    self.visit_parts(t, |_| {})?;
+                }
+                for d in m
+                    .log
+                    .iter()
+                    .chain(m.pending.iter().map(|p| &p.delta))
+                    .filter(|d| d.gen == t.begin.gen)
+                {
+                    let mut events = d.events.clone();
+                    let verify_binding =
+                        verify_binding && t.detached_from.is_none_or(|seq| d.from < seq);
+                    let refs = t.delta_refs.get(&d.from).ok_or(Error::Corrupt)?;
+                    require(refs.len() == events.len())?;
+                    for (event, slots) in events.iter_mut().zip(refs) {
+                        require(event.doc.as_ref().map_or(0, Vec::len) == slots.len())?;
+                        for (row, refs) in event.doc.iter_mut().flatten().zip(slots) {
+                            let p = Self::restore_projection(t, refs)?;
+                            if verify_binding {
+                                require(self.projection(t, row, false)? == p)?;
+                            }
+                            p.apply(row);
+                        }
+                    }
+                    require(
+                        t.wire_deltas.get(&d.from)
+                            == Some(&hash(&serde_json::to_vec(&events).map_err(bad)?)),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn mount(
+        &self,
+        m: &Manifest,
+        gen: &str,
+        idx: &Index,
+        changes: Option<KbChanges<'_>>,
+    ) -> R<Option<Arc<dyn KbReader>>> {
+        let t = m.gens.get(gen).ok_or(Error::Corrupt)?;
+        if t.kb.is_none() || t.detached_from.is_some() {
+            return Ok(None);
+        }
+        let Some(hook) = self
+            .snapshots
+            .lock()
+            .map_err(bad)?
+            .iter()
+            .find(|h| t.kb.as_ref() == Some(&h.identity()))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        require(t.kb.as_ref() == Some(&hook.identity()))?;
+        if t.state == State::Published {
+            let tuple = hook.identity().tuple(gen, m.rev, m.seq);
+            if changes.is_none() {
+                if let Some(disk) = &t.kb_disk {
+                    require(&KbDisk::capture(&self.dir(t)?.join("work_kb"))? == disk)?;
+                }
+            }
+            if let Some(reader) = hook.open_committed(idx, &tuple, changes)? {
+                return Ok(Some(reader));
+            }
+        }
+        let mut rows = index::documents(idx)?;
+        for row in &mut rows {
+            self.projection(t, row, false)?.apply(row);
+        }
+        hook.mount(gen, m.rev, m.seq, &rows).map(Some)
+    }
+    pub fn kb_version(&self) -> R<Option<String>> {
+        let s = self.lock()?;
+        Ok(if s.kb.is_some() {
+            s.m.active
+                .as_ref()
+                .and_then(|g| s.m.gens[g].kb.as_ref().map(|i| i.version.clone()))
+        } else {
+            None
+        })
+    }
+    pub fn disable_kb(&self) -> R<()> {
+        let mut s = self.lock()?;
+        s.kb = None;
+        *self.hook.lock().map_err(bad)? = None;
+        self.snapshots.lock().map_err(bad)?.clear();
+        Ok(())
+    }
+    /// Select bindings for future begins; the active generation keeps its own snapshot.
+    pub fn stage_kb(&self, hook: Arc<dyn KbSnapshot>) -> R<()> {
+        hook.identity().validate()?;
+        let _s = self.lock()?;
+        let mut snapshots = self.snapshots.lock().map_err(bad)?;
+        require(!snapshots.iter().any(|h| h.identity() == hook.identity()))?;
+        snapshots.push(hook.clone());
+        *self.hook.lock().map_err(bad)? = Some(hook);
+        Ok(())
+    }
+    /// Release expired fixed readers even when no requests arrive after a hot close.
+    pub fn reap_kb_leases(&self) -> R<()> {
+        drop(self.lock()?);
+        Ok(())
+    }
+    pub fn acquire_endpoint(&self, r: Acquire, enhanced: bool) -> R<AcquireReply> {
+        let reply = self.acquire(r)?;
+        let mut s = self.lock()?;
+        let kb = s.kb.clone();
+        require(s.leases.get(&reply.lease).ok_or(Error::Stale)?.rev == s.m.rev)?;
+        if enhanced && kb.is_none() {
+            s.leases.remove(&reply.lease);
+            return Err(Error::Unready);
+        }
+        let l = s.leases.get_mut(&reply.lease).ok_or(Error::Stale)?;
+        l.enhanced = enhanced;
+        l.kb = if enhanced { kb } else { None };
+        Ok(reply)
+    }
+    pub fn search_endpoint(
+        &self,
+        r: Search,
+        enhanced: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<SearchReply> {
+        let kb = self.lease_kb(&r.lease, enhanced)?;
+        let e = self.claim(&r.lease, false)?;
+        if let Some(kb) = kb {
+            kb.search(&e, r, cancel)
+        } else {
+            e.search_cancel(r, cancel)
+        }
+    }
+    pub fn rank_endpoint(
+        &self,
+        r: Rank,
+        enhanced: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<RankReply> {
+        let kb = self.lease_kb(&r.lease, enhanced)?;
+        let e = self.claim(&r.lease, true)?;
+        if let Some(kb) = kb {
+            kb.rank(&e, r, cancel)
+        } else {
+            e.rank_cancel(r, cancel)
+        }
+    }
+    fn lease_kb(&self, id: &str, enhanced: bool) -> R<Option<Arc<dyn KbReader>>> {
+        let s = self.lock()?;
+        let l = s.leases.get(id).ok_or(Error::Stale)?;
+        require(l.enhanced == enhanced)?;
+        Ok(l.kb.clone())
+    }
+    pub fn check_endpoint(&self, r: Check, enhanced: bool) -> R<CheckReply> {
+        self.lease_kb(&r.lease, enhanced)?;
+        self.check(r)
+    }
+    pub fn release_endpoint(&self, r: Release, enhanced: bool) -> R<ReleaseReply> {
+        {
+            let s = self.lock()?;
+            if let Some(l) = s.leases.get(&r.lease) {
+                require(l.enhanced == enhanced)?;
+            }
+        }
+        self.release(r)
+    }
     pub fn seal_due(count: usize, elapsed: Duration) -> bool {
         count >= 512 || (count > 0 && elapsed >= Duration::from_millis(250))
     }
@@ -510,6 +1289,38 @@ impl Catalog {
     }
     fn apply(&self, s: &mut Inner, d: Delta) -> R<()> {
         let mut m = s.m.clone();
+        let mut d = d;
+        let t = m.gens.get_mut(&d.gen).ok_or(Error::Corrupt)?;
+        if t.kb.is_some() {
+            let digest = hash(&serde_json::to_vec(&d.events).map_err(bad)?);
+            let enabled = t.detached_from.is_none()
+                && self
+                    .snapshots
+                    .lock()
+                    .map_err(bad)?
+                    .iter()
+                    .any(|hook| Some(&hook.identity()) == t.kb.as_ref());
+            if !enabled {
+                t.detached_from.get_or_insert(d.from);
+            }
+            let mut refs = vec![];
+            for event in &mut d.events {
+                let mut slots = vec![];
+                for row in event.doc.iter_mut().flatten() {
+                    let p = if enabled {
+                        self.projection(t, row, true)?
+                    } else {
+                        require(row.works.is_empty() && row.credits.is_empty())?;
+                        BindingProjection::default()
+                    };
+                    slots.push(Self::save_projection(t, p)?);
+                    *row = base_doc(row);
+                }
+                refs.push(slots);
+            }
+            t.wire_deltas.insert(d.from, digest);
+            t.delta_refs.insert(d.from, refs);
+        }
         let mut deleted = s.deleted.clone();
         let targets: HashSet<_> = d
             .events
@@ -586,27 +1397,45 @@ impl Catalog {
     fn finish_delta(&self, s: &mut Inner) -> R<()> {
         s.dead = true;
         let mut m = s.m.clone();
-        let p = m.pending.take().ok_or(Error::Corrupt)?;
+        let mut p = m.pending.take().ok_or(Error::Corrupt)?;
         let idx = s.index.as_ref().ok_or(Error::Corrupt)?;
         let t = m.gens.get_mut(&p.delta.gen).ok_or(Error::Corrupt)?;
         let path = self.disk(t)?;
         let tag = hash(&serde_json::to_vec(&p.delta).map_err(bad)?);
         if idx.load_metas().map_err(bad)?.payload.as_deref() != Some(&tag) {
             verify_meta(t, &path)?;
-            index::update(idx, p.add, &p.context, &p.remove, Some(&tag))?;
+            let rows = if t.kb.is_some() {
+                p.add.clone()
+            } else {
+                std::mem::take(&mut p.add)
+            };
+            index::update(idx, rows, &p.context, &p.remove, Some(&tag))?;
         }
         index::sync_index(&path)?;
         if idx.reader().map_err(bad)?.searcher().num_docs() != p.count {
             return Err(Error::Corrupt);
         }
         t.disk = Some(Disk::capture(&path, nonce()?)?);
+        let gen = p.delta.gen.clone();
+        let changes = t.kb.as_ref().map(|identity| KbChanges {
+            previous: identity.tuple(&gen, m.rev, m.seq),
+            added: &p.add,
+            removed: &p.remove,
+        });
         m.seq = p.delta.events.last().ok_or(Error::Corrupt)?.seq;
         m.log.push(p.delta);
         m.rev += 1;
+        let engine = Arc::new(Engine::open(idx, gen.clone(), m.rev, m.seq)?);
+        let reader = self.mount(&m, &gen, idx, changes)?;
+        let generation = m.gens.get_mut(&gen).ok_or(Error::Corrupt)?;
+        if reader.is_some() && generation.kb_disk.is_some() {
+            generation.kb_disk = Some(KbDisk::capture(&self.dir(generation)?.join("work_kb"))?);
+        }
         self.commit(s, m)?;
-        s.dead = true;
-        Self::reload(s)?;
-        s.dead = false;
+        s.pins.retain(|(_, pin)| pin.strong_count() > 0);
+        s.pins.push((gen, Arc::downgrade(&engine)));
+        s.engine = Some(engine);
+        s.kb = reader;
         Ok(())
     }
     pub fn rollback(&self, old: &str, new: &str, rev: u64) -> R<PublishReply> {
@@ -693,6 +1522,9 @@ impl Catalog {
                     require(node(&moved, false)? == p.inode)?;
                     fs::remove_file(moved).map_err(bad)?
                 }
+            }
+            if let Some(disk) = t.kb_disk {
+                disk.remove(&dir.join("work_kb"))?;
             }
             if let Some(disk) = t.disk {
                 let path = dir.join("tantivy");
@@ -802,6 +1634,17 @@ impl Store for Catalog {
                 intent: None,
                 retired: false,
                 disk: None,
+                kb_disk: None,
+                detached_from: None,
+                kb: self
+                    .hook
+                    .lock()
+                    .map_err(bad)?
+                    .as_ref()
+                    .map(|h| h.identity()),
+                dictionary: BTreeMap::new(),
+                wire_deltas: BTreeMap::new(),
+                delta_refs: BTreeMap::new(),
             },
         );
         self.commit(&mut s, m)?;
@@ -815,6 +1658,15 @@ impl Store for Catalog {
         let sha = batch_hash(&r.rows)?;
         require(hex(&sha) == r.sha256)?;
         Message::Batch(r.clone()).encode()?;
+        let mut r = r;
+        let mut refs = vec![];
+        if t.kb.is_some() {
+            for row in &mut r.rows {
+                let p = self.projection(t, row, true)?;
+                refs.push(Self::save_projection(t, p)?);
+                *row = base_doc(row);
+            }
+        }
         let dir = self.dir(t)?;
         if let Some(part) = t.parts.get(r.part as usize) {
             require(part.sha == sha && t.state != State::Aborted)?;
@@ -825,7 +1677,9 @@ impl Store for Catalog {
                 part.inode,
                 false,
             )?;
-            require(Sha256::digest(fs::read(path).map_err(bad)?)[..] == sha)?
+            require(
+                Sha256::digest(fs::read(path).map_err(bad)?)[..] == part.base_sha.unwrap_or(sha),
+            )?
         } else {
             require(t.state == State::Building && r.part == t.parts.len() as u64)?;
             let stage = nonce()?;
@@ -837,6 +1691,8 @@ impl Store for Catalog {
                 stage: stage.clone(),
                 inode,
                 sha,
+                base_sha: t.kb.as_ref().map(|_| batch_hash(&r.rows)).transpose()?,
+                refs,
             });
             self.commit(&mut s, m)?;
             self.finish_move(&dir, &stage, &name, inode, false)?;
@@ -889,7 +1745,14 @@ impl Store for Catalog {
         } else {
             let stage = nonce()?;
             let path = dir.join(&stage);
-            drop(index::build_on_disk(&path, docs)?);
+            drop(index::build_on_disk(
+                &path,
+                if t.kb.is_some() {
+                    docs.iter().map(base_doc).collect()
+                } else {
+                    docs
+                },
+            )?);
             self.sync(&File::open(&dir).map_err(bad)?)?;
             Disk::capture(&path, stage)?
         };
@@ -906,18 +1769,24 @@ impl Store for Catalog {
         verify_meta(t, &path)?;
         let idx = index::open_mmap(&path)?;
         let engine = Arc::new(Engine::open(&idx, r.tx.clone(), m.rev + 1, m.seq)?);
+        m.rev += 1;
+        let kb_reader = self.mount(&m, &r.tx, &idx, None)?;
+        let kb_path = dir.join("work_kb");
+        if kb_reader.is_some() && kb_path.try_exists().map_err(bad)? {
+            m.gens.get_mut(&r.tx).ok_or(Error::Corrupt)?.kb_disk = Some(KbDisk::capture(&kb_path)?);
+        }
         self.validate(&s)?;
         if let Some(g) = &m.active {
             m.gens.get_mut(g).ok_or(Error::Corrupt)?.retired = true
         }
         m.previous = m.active.replace(r.tx.clone());
-        m.rev += 1;
         m.gens.get_mut(&r.tx).ok_or(Error::Corrupt)?.state = State::Published;
         self.commit(&mut s, m)?;
         s.index = Some(idx);
         s.pins.retain(|(_, w)| w.strong_count() > 0);
         s.pins.push((r.tx, Arc::downgrade(&engine)));
         s.engine = Some(engine);
+        s.kb = kb_reader;
         Ok(reply)
     }
     fn delta(&self, r: Delta) -> R<DeltaReply> {
@@ -937,7 +1806,17 @@ impl Store for Catalog {
             visible: r.events.last().ok_or(Error::Invalid)?.seq,
         };
         if let Some(d) = s.m.log.iter().find(|d| d.from == r.from) {
-            require(d.gen == r.gen && d.rev == r.rev && d.events == r.events)?;
+            let t = s.m.gens.get(&r.gen).ok_or(Error::Conflict)?;
+            require(
+                d.gen == r.gen
+                    && d.rev == r.rev
+                    && if t.kb.is_some() {
+                        t.wire_deltas.get(&r.from)
+                            == Some(&hash(&serde_json::to_vec(&r.events).map_err(bad)?))
+                    } else {
+                        d.events == r.events
+                    },
+            )?;
             return Ok(reply);
         }
         require(s.m.active.as_ref() == Some(&r.gen) && s.m.rev == r.rev && s.m.seq + 1 == r.from)?;
@@ -963,6 +1842,8 @@ impl Store for Catalog {
                 ranked: false,
                 rev,
                 engine,
+                enhanced: false,
+                kb: None,
             },
         );
         Ok(AcquireReply {
@@ -992,7 +1873,7 @@ impl Store for Catalog {
         let mut s = self.lock()?;
         let l = s.leases.remove(&r.lease);
         if let Some(l) = &l {
-            l.engine.release(&r.lease)
+            l.release(&r.lease)
         }
         Ok(ReleaseReply {
             v: 1,

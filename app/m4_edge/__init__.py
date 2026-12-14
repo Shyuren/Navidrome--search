@@ -111,7 +111,7 @@ def decode_hit(item, q):
 
 
 class TantivySidecarBackend(Catalog):
-    def __init__(self, settings, *, clock=time.monotonic):
+    def __init__(self, settings, *, clock=time.monotonic, select_entry=None, kb_version=None):
         local = (
             str(Path(settings.navidrome_db_path).resolve()) if settings.navidrome_db_path else ""
         )
@@ -119,7 +119,9 @@ class TantivySidecarBackend(Catalog):
         self.source_identity = SourceIdentity(
             hashlib.sha256(json.dumps(source).encode()).hexdigest()
         )
-        self.query = Pool(settings.search_sidecar_socket)
+        path = settings.search_sidecar_socket
+        self.query = Pool(select_entry(path) if select_entry else path)
+        self.kb_version = kb_version
         self.admin = Pool(settings.search_sidecar_socket, True)
         self.directory = Path(self.query.path).parent
         self.journal = Path(str(settings.index_db_path) + ".m4")
@@ -170,9 +172,15 @@ class TantivySidecarBackend(Catalog):
         self.admin.close()
         self.pending.clear()
 
+    def verify_ready(self, ready):
+        if self.kb_version is not None:
+            validate(self.kb_version, DEFS["Hex"])
+            require(ready["ready"] and ready.get("kb_version") == self.kb_version)
+
     def status(self):
         try:
             ready = self.query.call("readyz")
+            self.verify_ready(ready)
             gen, seq = self.route()
             if gen != "active":
                 from .schema import SCHEMA
@@ -258,6 +266,10 @@ class TantivySidecarBackend(Catalog):
         lease = a["lease"]
         end = min(end, start + a["ttl_ms"] / 1000)
         try:
+            if self.kb_version is not None:
+                ready = self.query.call("readyz", end=end)
+                self.verify_ready(ready)
+                require(ready["gen"] == a["gen"] and ready["seq"] == a["seq"])
             require(expected is None or expected == a["gen"])
             require((gen == "active" or gen == a["gen"]) and a["seq"] >= seq)
             found = self.query.call(

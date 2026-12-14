@@ -43,7 +43,7 @@ async def scan(source, checkpoint, deadline, **options):
     return delta
 
 
-def events_for(delta, current, start):
+def events_for(delta, current, start, *, enrich=None):
     """Convert an M3 closure to complete, deterministic per-key replacements."""
     from app.catalog_delta import record_ref
 
@@ -61,7 +61,7 @@ def events_for(delta, current, start):
     if any(r.missing or record_ref(r) in approved for r in delta.upserts):
         raise ProjectionRefused("full_rebuild_required")
     grouped = {}
-    for row in docs(delta.upserts, delta.edges):
+    for row in docs(delta.upserts, delta.edges, enrich=enrich):
         grouped.setdefault((row["key"]["kind"], row["key"]["id"]), []).append(row)
     for ref in approved:
         grouped[ref.kind, ref.upstream_id] = None

@@ -42,9 +42,16 @@ def validate(value, spec):
     kind = spec["type"]
     if kind == "object":
         props = spec["properties"]
-        require(type(value) is dict and value.keys() == props.keys())
+        require(type(value) is dict and set(spec["required"]) <= value.keys() <= props.keys())
         for key, rule in props.items():
-            validate(value[key], rule)
+            if key in value:
+                validate(value[key], rule)
+        if "mask" in value:
+            lanes = {e["lane"] for e in value["evidence"]}
+            for bit, lane in ((32, "work_kb"), (64, "semantic")):
+                require(bool(value["mask"] & bit) == (lane in lanes))
+        if value.get("lane") == "work_kb":
+            require(value["role"] in ("title", "writer") and value["related"] is None)
         if "libraries" in value:
             require(
                 value["libraries"] == sorted(value["libraries"]) and "*" not in value["libraries"]
@@ -95,7 +102,36 @@ def validate(value, spec):
         require(kind == "null" and value is None)
 
 
+def canonical(value, spec):
+    """Reorder a validated DTO recursively, omitting only declared defaults."""
+    if "$ref" in spec:
+        spec = DEFS[spec["$ref"].split("/")[-1]]
+    if "anyOf" in spec:
+        return canonical(value, spec["anyOf"][int(value is None)])
+    if "properties" in spec:
+        return {
+            key: canonical(value[key], rule)
+            for key, rule in spec["properties"].items()
+            if key in value and ("default" not in rule or value[key] != rule["default"])
+        }
+    if "items" in spec:
+        return [canonical(v, spec["items"]) for v in value]
+    return value
+
+
 def encode(value):
+    if isinstance(value, dict):
+        for marker, name in (
+            ("ready", "Ready"),
+            ("semantic_mode", "Search"),
+            ("edges", "Doc"),
+            ("rows", "Batch"),
+            ("events", "Delta"),
+        ):
+            if marker in value and set(DEFS[name]["required"]) <= value.keys():
+                validate(value, DEFS[name])
+                value = canonical(value, DEFS[name])
+                break
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 

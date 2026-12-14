@@ -7,6 +7,7 @@ use std::{
     sync::LazyLock,
 };
 pub(crate) struct Row {
+    pub kb: Option<crate::work_kb::Candidate>,
     pub hit: Hit,
     pub doc: Doc,
     pub points: Vec<Option<i32>>,
@@ -74,6 +75,10 @@ fn alignment(row: &Row, proof: &[u64], required: &[Span]) -> Alignment {
     let ev = &row.hit.evidence;
     for &i in proof {
         let i = i as usize;
+        // Knowledge proofs never contribute literal coverage or literal points.
+        if ev[i].lane == Lane::WorkKb {
+            continue;
+        }
         let Some(p) = row.points[i] else { continue };
         let e = &ev[i];
         let key = (p, e.related.is_none(), e.confidence, Reverse(i));
@@ -127,13 +132,13 @@ fn alignment(row: &Row, proof: &[u64], required: &[Span]) -> Alignment {
     }
     opt.pop().unwrap()
 }
-pub(crate) fn provisional(row: &Row, required: &[Span]) -> i32 {
+pub(crate) fn provisional(row: &Row, required: &[Span]) -> (i32, bool) {
     let a = alignment(
         row,
         &(0..row.points.len() as u64).collect::<Vec<_>>(),
         required,
     );
-    a.tier * 10000 + a.points
+    (a.tier * 10000 + a.points, a.tier == 3)
 }
 pub(crate) fn high(row: &Row, required: &[Span]) -> bool {
     alignment(
@@ -152,6 +157,7 @@ struct Family {
     instance: String,
 }
 struct Score<'a> {
+    kb: bool,
     index: u64,
     row: &'a Row,
     intent: bool,
@@ -193,7 +199,11 @@ impl Score<'_> {
         shared
     }
 }
-fn score<'a>(ctx: &'a Context, a: &Accepted) -> Result<Option<Score<'a>>, Error> {
+fn score<'a>(
+    ctx: &'a Context,
+    a: &Accepted,
+    handle: &crate::work_kb::WorkKbHandle,
+) -> Result<Option<Score<'a>>, Error> {
     let row = ctx.rows.get(a.hit as usize).ok_or(Error::Invalid)?;
     let doc = &row.doc;
     let ev = &row.hit.evidence;
@@ -205,7 +215,36 @@ fn score<'a>(ctx: &'a Context, a: &Accepted) -> Result<Option<Score<'a>>, Error>
     {
         return Err(Error::Invalid);
     }
-    let align = alignment(row, &a.proof, &ctx.required);
+    let mut align = alignment(row, &a.proof, &ctx.required);
+    // The private candidate came from the attached generation's entity/role table.
+    // A caller authorizes an evidence index, never a writer display name or a role.
+    let kb = row.kb.as_ref().is_some_and(|c| {
+        c.key == doc.key
+            && c.library == doc.library
+            && c.instance == doc.instance
+            && !c.entity_id.is_empty()
+            && (850..=1000).contains(&c.confidence)
+            && a.proof.iter().any(|&i| {
+                let e = &ev[i as usize];
+                e.lane == Lane::WorkKb
+                    && e.related.is_none()
+                    && e.relation.is_none()
+                    && e.role
+                        == if c.code >= 16 {
+                            Role::Writer
+                        } else {
+                            Role::Title
+                        }
+                    && e.confidence == if c.confidence >= 950 { 3 } else { 2 }
+            })
+    });
+    if kb {
+        handle.verify(row.kb.as_ref().ok_or(Error::Corrupt)?)?;
+        if align.tier < 3 {
+            align.tier = 2;
+            align.points = 0;
+        }
+    }
     if align.tier < 0 {
         return Ok(None);
     }
@@ -298,6 +337,7 @@ fn score<'a>(ctx: &'a Context, a: &Accepted) -> Result<Option<Score<'a>>, Error>
         0
     };
     Ok(Some(Score {
+        kb,
         index: a.hit,
         row,
         intent,
@@ -312,6 +352,7 @@ fn score<'a>(ctx: &'a Context, a: &Accepted) -> Result<Option<Score<'a>>, Error>
 pub(crate) fn run(
     ctx: Context,
     req: Rank,
+    handle: &crate::work_kb::WorkKbHandle,
     check: impl Fn() -> Result<(), Error>,
 ) -> Result<RankReply, Error> {
     let mut scores = vec![];
@@ -321,11 +362,38 @@ pub(crate) fn run(
         if !seen.insert(a.hit) {
             return Err(Error::Invalid);
         }
-        if let Some(s) = score(&ctx, a)? {
+        if let Some(s) = score(&ctx, a, handle)? {
             scores.push(s)
         }
     }
-    scores.sort_by(|a, b| a.key().cmp(&b.key()));
+    let enhanced = scores.iter().any(|s| s.kb);
+    let compare = |a: &Score<'_>, b: &Score<'_>| {
+        if !enhanced {
+            return a.key().cmp(&b.key());
+        }
+        let tier = |s: &Score<'_>| {
+            if s.tier == 3 {
+                0
+            } else if s.kb && s.tier == 2 {
+                1
+            } else {
+                2
+            }
+        };
+        tier(a).cmp(&tier(b)).then_with(|| {
+            if tier(a) == 1 && tier(b) == 1 {
+                a.row
+                    .kb
+                    .as_ref()
+                    .unwrap()
+                    .order()
+                    .cmp(&b.row.kb.as_ref().unwrap().order())
+            } else {
+                a.key().cmp(&b.key())
+            }
+        })
+    };
+    scores.sort_by(compare);
     let mut unique = HashSet::new();
     scores.retain(|s| unique.insert((s.row.doc.key.kind, &s.row.doc.key.id)));
     let mut groups: HashMap<Family, Vec<Vec<usize>>> = HashMap::new();
@@ -360,7 +428,7 @@ pub(crate) fn run(
         }
         order.push(i);
     }
-    order.sort_by(|&a, &b| scores[a].key().cmp(&scores[b].key()));
+    order.sort_by(|&a, &b| compare(&scores[a], &scores[b]));
     check()?;
     Ok(RankReply {
         v: 1,

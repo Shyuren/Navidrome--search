@@ -15,6 +15,208 @@ use std::{
     path::{Path, PathBuf},
 };
 type R<T> = Result<T, Error>;
+pub struct WorkKbConfig {
+    pub identity: crate::store::KbIdentity,
+    pub bindings: PathBuf,
+    pub base_socket: PathBuf,
+    pub enhanced_socket: PathBuf,
+}
+impl WorkKbConfig {
+    pub fn from_env() -> R<Option<Self>> {
+        let enabled = std::env::var("WORK_KB_ENABLED").unwrap_or_default();
+        match enabled.trim().to_ascii_lowercase().as_str() {
+            "" | "false" | "0" => return Ok(None),
+            "true" | "1" => {}
+            _ => return Err(Error::Invalid),
+        }
+        let get = |key: &str| -> R<String> {
+            std::env::var(key)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(Error::Invalid)
+        };
+        let snapshot = PathBuf::from(get("WORK_KB_SNAPSHOT_DIR")?);
+        use sha2::{Digest, Sha256};
+        let (_, version, dictionary_digest) = Self::open_snapshot(&snapshot)?;
+        let bindings: PathBuf = get("WORK_KB_BINDINGS")?.into();
+        let identity = crate::store::KbIdentity {
+            version,
+            source_instance: get("WORK_KB_SOURCE_INSTANCE")?,
+            bindings_digest: format!("{:x}", Sha256::digest(fs::read(&bindings).map_err(db)?)),
+            dictionary_digest,
+            format: 1,
+        };
+        identity.validate()?;
+        if identity.version != get("WORK_KB_VERSION")? {
+            return Err(Error::Conflict);
+        }
+        let config = Self {
+            identity,
+            bindings,
+            base_socket: get("WORK_KB_BASE_SOCKET")?.into(),
+            enhanced_socket: get("WORK_KB_ENHANCED_SOCKET")?.into(),
+        };
+        if !config.bindings.is_absolute()
+            || !config.base_socket.is_absolute()
+            || !config.enhanced_socket.is_absolute()
+            || config.base_socket == config.enhanced_socket
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Some(config))
+    }
+    fn open_snapshot(snapshot: &Path) -> R<(Connection, String, String)> {
+        use sha2::{Digest, Sha256};
+        if !snapshot.is_absolute() {
+            return Err(Error::Invalid);
+        }
+        let pointer: serde_json::Value =
+            serde_json::from_slice(&fs::read(snapshot.join("CURRENT")).map_err(db)?).map_err(db)?;
+        let key = pointer["sha256"].as_str().ok_or(Error::Invalid)?;
+        if key.len() != 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::Invalid);
+        }
+        let public = snapshot.join(key).join("work_kb.db");
+        if format!("{:x}", Sha256::digest(fs::read(&public).map_err(db)?)) != key {
+            return Err(Error::Corrupt);
+        }
+        let conn =
+            Connection::open_with_flags(&public, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db)?;
+        conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")
+            .map_err(db)?;
+        let meta = |key: &str| -> R<String> {
+            conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+                .map_err(db)
+        };
+        let version = meta("kb_version")?;
+        let dictionary = meta("norm_version")?;
+        if pointer["kb_version"].as_str() != Some(&version) {
+            return Err(Error::Conflict);
+        }
+        Ok((conn, version, dictionary))
+    }
+}
+pub fn projection_digest(row: &Doc) -> R<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = canonical(&[crate::store::base_doc(row)])?;
+    Ok(format!("{:x}", Sha256::digest(&bytes[1..bytes.len() - 1])))
+}
+/// Exact T-21 private lookup. No matcher or network is used in this process.
+pub struct BindingLookup {
+    conn: Connection,
+    kb: Connection,
+    pub identity: crate::store::KbIdentity,
+}
+impl BindingLookup {
+    pub fn open(path: &Path, identity: crate::store::KbIdentity) -> R<Self> {
+        identity.validate()?;
+        use sha2::{Digest, Sha256};
+        let bytes = fs::read(path).map_err(db)?;
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        if wal.exists() && fs::metadata(wal).map_err(db)?.len() != 0 {
+            return Err(Error::Conflict);
+        }
+        if format!("{:x}", Sha256::digest(bytes)) != identity.bindings_digest {
+            return Err(Error::Corrupt);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(db)?;
+        conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")
+            .map_err(db)?;
+        let root = std::env::var_os("WORK_KB_SNAPSHOT_DIR").ok_or(Error::Invalid)?;
+        let (kb, version, dictionary) = WorkKbConfig::open_snapshot(Path::new(&root))?;
+        if version != identity.version || dictionary != identity.dictionary_digest {
+            return Err(Error::Conflict);
+        }
+        Ok(Self { conn, kb, identity })
+    }
+    fn check_credit(&self, pid: &str, credit: &CreditRef) -> R<()> {
+        let name: String = self
+            .kb
+            .prepare_cached("SELECT name FROM person WHERE pid=?1")
+            .map_err(db)?
+            .query_row([pid], |r| r.get(0))
+            .map_err(db)?;
+        if credit.name != name {
+            return Err(Error::Corrupt);
+        }
+        // T-21 display() keeps the first occurrence of each raw name in this order.
+        let mut query = self
+            .kb
+            .prepare_cached(
+                "SELECT raw FROM alias WHERE entity_id=?1 AND form='norm' AND raw<>?2
+                 ORDER BY priority,locale,raw",
+            )
+            .map_err(db)?;
+        let mut rows = query.query([pid, &name]).map_err(db)?;
+        let mut aliases = Vec::new();
+        while let Some(row) = rows.next().map_err(db)? {
+            let raw: String = row.get(0).map_err(db)?;
+            if !aliases.contains(&raw) {
+                aliases.push(raw);
+                if aliases.len() == 8 {
+                    break;
+                }
+            }
+        }
+        if aliases != credit.aliases {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+    pub fn lookup(&self, row: &Doc) -> R<crate::store::BindingProjection> {
+        use crate::store::BindingProjection;
+        if row.key.kind != Kind::Song {
+            return Ok(BindingProjection::default());
+        }
+        let mut query = self.conn.prepare("SELECT refs,slots FROM binding WHERE instance=?1 AND library=?2 AND song=?3 AND projection=?4 AND kb_version=?5").map_err(db)?;
+        let mut found = query
+            .query(rusqlite::params![
+                self.identity.source_instance,
+                row.library,
+                row.key.id,
+                projection_digest(row)?,
+                self.identity.version
+            ])
+            .map_err(db)?;
+        let Some(record) = found.next().map_err(db)? else {
+            return Ok(BindingProjection::default());
+        };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Refs {
+            #[serde(default)]
+            works: Vec<WorkRef>,
+            #[serde(default)]
+            credits: Vec<CreditRef>,
+        }
+        let refs: Refs =
+            serde_json::from_str(&record.get::<_, String>(0).map_err(db)?).map_err(db)?;
+        let p = BindingProjection {
+            works: refs.works,
+            credits: refs.credits,
+            slots: serde_json::from_str(&record.get::<_, String>(1).map_err(db)?).map_err(db)?,
+        };
+        p.validate()?;
+        for ((pid, _, _), credit) in p.slots.iter().zip(&p.credits) {
+            self.check_credit(pid, credit)?;
+        }
+        if found.next().map_err(db)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        let mut check = crate::store::base_doc(row);
+        p.apply(&mut check);
+        batch_hash(&[check])?;
+        Ok(p)
+    }
+}
 fn db<T>(_: T) -> Error {
     Error::Unready
 }
@@ -164,10 +366,35 @@ impl Importer {
         tx: &str,
         instance: &str,
         size: usize,
+        emit: impl FnMut(Batch) -> R<()>,
+    ) -> R<String> {
+        self.scan_with_bindings(tx, instance, size, None, emit)
+    }
+    pub fn scan_with_bindings(
+        &self,
+        tx: &str,
+        instance: &str,
+        size: usize,
+        bindings: Option<&BindingLookup>,
+        emit: impl FnMut(Batch) -> R<()>,
+    ) -> R<String> {
+        self.scan_with_isolation(tx, instance, size, bindings, emit, |_| Err(Error::Size))
+    }
+    /// Isolated single rows are reported explicitly; callers decide whether to publish.
+    pub fn scan_with_isolation(
+        &self,
+        tx: &str,
+        instance: &str,
+        size: usize,
+        bindings: Option<&BindingLookup>,
         mut emit: impl FnMut(Batch) -> R<()>,
+        mut isolate: impl FnMut(&Doc) -> R<()>,
     ) -> R<String> {
         if !(1..=2048).contains(&size) {
             return Err(Error::Size);
+        }
+        if bindings.is_some_and(|b| b.identity.source_instance != instance) {
+            return Err(Error::Conflict);
         }
         let version = self.version()?;
         let libraries = {
@@ -191,16 +418,26 @@ impl Importer {
         let memberships = self.permits("SELECT artist_id,library_id FROM library_artist");
         let mut hashes = vec![];
         let mut buffer = Vec::new();
-        let mut flush = |rows: Vec<Doc>| -> R<()> {
+        // The empty rows array already accounts for both brackets. The part
+        // number is the only variable-width field across frames in this scan.
+        let mut envelope = Batch {
+            v: 1,
+            rid: "0".repeat(32),
+            budget_ms: 5000,
+            tx: tx.into(),
+            part: 0,
+            sha256: "0".repeat(64),
+            rows: Vec::new(),
+        };
+        let envelope_len = |b: &Batch| serde_json::to_vec(b).map(|v| v.len()).map_err(db);
+        let mut buffer_bytes = envelope_len(&envelope)?;
+        let mut flush = |rows: Vec<Doc>| -> R<usize> {
             let h = batch_hash(&rows)?;
             let b = Batch {
-                v: 1,
                 rid: request_id()?,
-                budget_ms: 5000,
-                tx: tx.into(),
-                part: hashes.len() as u64,
                 sha256: hex(&h),
                 rows,
+                ..envelope.clone()
             };
             Message::Batch(b.clone()).encode()?;
             emit(b)?;
@@ -208,7 +445,8 @@ impl Importer {
             if self.version()? != version {
                 return Err(Error::Stale);
             }
-            Ok(())
+            envelope.part += 1;
+            envelope_len(&envelope)
         };
         for (kind, t) in [
             (Kind::Song, "media_file"),
@@ -225,7 +463,7 @@ impl Importer {
                     let mut rows = stmt.query(rusqlite::params![last, size]).map_err(db)?;
                     let mut page = vec![];
                     while let Some(row) = rows.next().map_err(db)? {
-                        let mut d = project(row, kind, instance)?;
+                        let mut d = project(row, kind)?;
                         if d.key.id <= last {
                             return Err(Error::Schema);
                         }
@@ -268,16 +506,30 @@ impl Importer {
                 if previous == last {
                     break;
                 }
-                for d in page {
+                for mut d in page {
+                    if let Some(bindings) = bindings {
+                        bindings.lookup(&d)?.apply(&mut d);
+                    }
+                    let row_bytes = canonical(std::slice::from_ref(&d))?.len() - 2;
+                    if !buffer.is_empty()
+                        && Size::Write.check(buffer_bytes + row_bytes + 1).is_err()
+                    {
+                        buffer_bytes = flush(std::mem::take(&mut buffer))?;
+                    }
+                    if buffer.is_empty() && Size::Write.check(buffer_bytes + row_bytes).is_err() {
+                        isolate(&d)?;
+                        continue;
+                    }
+                    buffer_bytes += row_bytes + usize::from(!buffer.is_empty());
                     buffer.push(d);
                     if buffer.len() == size {
-                        flush(std::mem::take(&mut buffer))?
+                        buffer_bytes = flush(std::mem::take(&mut buffer))?;
                     }
                 }
             }
         }
         if !buffer.is_empty() {
-            flush(buffer)?
+            flush(buffer)?;
         }
         if self.version()? != version {
             return Err(Error::Stale);
@@ -294,19 +546,20 @@ fn value(r: &rusqlite::Row<'_>, col: &str) -> R<String> {
         _ => return Err(Error::Schema),
     })
 }
-fn project(r: &rusqlite::Row<'_>, kind: Kind, instance: &str) -> R<Doc> {
+fn project(r: &rusqlite::Row<'_>, kind: Kind) -> R<Doc> {
     let get = |c: &str| value(r, c);
     let opt = |c: &str| -> R<Option<String>> {
         let v = get(c)?;
         Ok((!v.is_empty()).then_some(v))
     };
+    let id = get("id")?;
     let mut d = Doc {
         key: Key {
             kind,
-            id: get("id")?,
+            id: id.clone(),
         },
         library: get("library_id")?,
-        instance: instance.into(),
+        instance: id,
         name: get(if kind == Kind::Song { "title" } else { "name" })?,
         aliases: vec![],
         genres: vec![],

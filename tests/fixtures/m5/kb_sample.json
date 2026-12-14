@@ -1,0 +1,107 @@
+{
+  "stage": "local_small_scale",
+  "production_million_licensed": false,
+  "works": [
+    {
+      "id": "bangumi:subject:1",
+      "title": "你的名字",
+      "media_type": "anime"
+    },
+    {
+      "id": "bangumi:subject:2",
+      "title": "进击的巨人",
+      "media_type": "anime"
+    },
+    {
+      "id": "bangumi:subject:3",
+      "title": "原神",
+      "media_type": "game"
+    },
+    {
+      "id": "tmdb:movie:4",
+      "title": "千与千寻",
+      "media_type": "movie"
+    },
+    {
+      "id": "bangumi:subject:5",
+      "title": "鬼灭之刃",
+      "media_type": "anime"
+    }
+  ],
+  "persons": [
+    {
+      "id": "musicbrainz:artist:1",
+      "name": "泽野弘之"
+    },
+    {
+      "id": "musicbrainz:artist:2",
+      "name": "久石让"
+    },
+    {
+      "id": "musicbrainz:artist:3",
+      "name": "方文山"
+    },
+    {
+      "id": "musicbrainz:artist:4",
+      "name": "周杰伦"
+    },
+    {
+      "id": "musicbrainz:artist:5",
+      "name": "林夕"
+    }
+  ],
+  "credits": [
+    {
+      "rid": "mb:recording:1",
+      "pid": "musicbrainz:artist:1",
+      "role": "composer"
+    },
+    {
+      "rid": "mb:recording:2",
+      "pid": "musicbrainz:artist:2",
+      "role": "composer"
+    },
+    {
+      "rid": "mb:recording:3",
+      "pid": "musicbrainz:artist:3",
+      "role": "lyricist"
+    },
+    {
+      "rid": "mb:recording:4",
+      "pid": "musicbrainz:artist:4",
+      "role": "composer"
+    },
+    {
+      "rid": "mb:recording:5",
+      "pid": "musicbrainz:artist:5",
+      "role": "lyricist"
+    }
+  ],
+  "edges": [
+    {
+      "rid": "mb:recording:1",
+      "wid": "bangumi:subject:2",
+      "relation": "op"
+    },
+    {
+      "rid": "mb:recording:2",
+      "wid": "tmdb:movie:4",
+      "relation": "ost"
+    },
+    {
+      "rid": "mb:recording:3",
+      "wid": "bangumi:subject:1",
+      "relation": "theme"
+    },
+    {
+      "rid": "mb:recording:4",
+      "wid": "bangumi:subject:5",
+      "relation": "ed"
+    },
+    {
+      "rid": "mb:recording:5",
+      "wid": "bangumi:subject:3",
+      "relation": "insert"
+    }
+  ]
+}

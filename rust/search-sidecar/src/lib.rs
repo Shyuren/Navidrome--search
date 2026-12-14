@@ -5,6 +5,7 @@ pub mod rank;
 pub mod recall;
 pub mod store;
 pub mod wire;
+pub mod work_kb;
 use wire::*;
 
 pub trait Retrieval {

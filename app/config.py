@@ -95,10 +95,10 @@ def _extra_headers(raw):
 DEFAULT_STRIPPED_AUTH_HEADERS = ("remote-user", "x-forwarded-user", "x-auth-request-user")
 
 
-def _boolean(raw):
+def _boolean(raw, name="READYZ_EXPOSE_DETAILS"):
     value = raw.strip().lower()
     if value not in {"true", "false", "1", "0", "yes", "no"}:
-        raise ValueError("READYZ_EXPOSE_DETAILS must be true/false/1/0/yes/no")
+        raise ValueError(f"{name} must be true/false/1/0/yes/no")
     return value in {"true", "1", "yes"}
 
 
@@ -150,8 +150,31 @@ class Settings:
     m3_delta_enabled: bool = False
     m3_ai_enabled: bool = False
     m3_observe_bind: str = "127.0.0.1:0"
+    work_kb_enabled: bool = False
+    work_kb_snapshot_dir: str = ""
+    work_kb_bindings: str = ""
+    work_kb_source_instance: str = ""
+    work_kb_version: str = ""
+    work_kb_base_socket: str = ""
+    work_kb_enhanced_socket: str = ""
 
     def __post_init__(self):
+        if type(self.work_kb_enabled) is not bool:
+            raise ValueError("WORK_KB_ENABLED must be boolean")
+        if self.work_kb_enabled:
+            for name in ("snapshot_dir", "bindings", "base_socket", "enhanced_socket"):
+                path = Path(getattr(self, "work_kb_" + name))
+                if not path.is_absolute() or ".." in path.parts:
+                    raise ValueError("Invalid WORK_KB_" + name.upper())
+            if self.work_kb_base_socket == self.work_kb_enhanced_socket:
+                raise ValueError("WORK_KB sockets must differ")
+            if not re.fullmatch("[a-f0-9]{64}", self.work_kb_version):
+                raise ValueError("Invalid WORK_KB_VERSION")
+            from app.m4_edge.wire import DEFS, validate
+            try:
+                validate(self.work_kb_source_instance, DEFS["Id"])
+            except ValueError:
+                raise ValueError("Invalid WORK_KB_SOURCE_INSTANCE") from None
         if self.subsonic_search_mode not in {"legacy", "ids", "passthrough"}:
             raise ValueError("SUBSONIC_SEARCH_MODE must be legacy, ids or passthrough")
         for name, allowed in (("subsonic_methods", {"search", "search2", "search3"}),
@@ -256,6 +279,13 @@ class Settings:
             if name.strip())) or DEFAULT_STRIPPED_AUTH_HEADERS
         return cls(
             strip_auth_headers=strip_headers,
+            work_kb_enabled=_boolean(value("WORK_KB_ENABLED", "false"), "WORK_KB_ENABLED"),
+            work_kb_snapshot_dir=value("WORK_KB_SNAPSHOT_DIR", ""),
+            work_kb_bindings=value("WORK_KB_BINDINGS", ""),
+            work_kb_source_instance=value("WORK_KB_SOURCE_INSTANCE", ""),
+            work_kb_version=value("WORK_KB_VERSION", ""),
+            work_kb_base_socket=value("WORK_KB_BASE_SOCKET", ""),
+            work_kb_enhanced_socket=value("WORK_KB_ENHANCED_SOCKET", ""),
             readyz_expose_details=_boolean(value("READYZ_EXPOSE_DETAILS", "false")),
             navidrome_url=value("NAVIDROME_URL", cls.navidrome_url),
             navidrome_user=value("NAVIDROME_USER", cls.navidrome_user),

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from app.m4_edge.schema import SCHEMA
 from app.m4_edge.wire import Pool
-from app.m4_sync.admin import hex64
+from app.m4_sync.admin import hex64, wire_seq
 from app.m4_sync.coordinator import Coordinator
 from app.m4_sync.docs import chain_digest, unsigned
 from app.m4_sync.wal import DeletionKeeper
@@ -48,6 +48,7 @@ class Catalog:
             self.sqlite.source_identity,
             index_identity=self.scope.index_identity,
             uid=self.query.uid,
+            query_path=self.query.path,
             bootstrap=bootstrap,
         )
         return self.sync
@@ -106,11 +107,17 @@ class Catalog:
                 or reply["gen"] != gen
             ):
                 raise ControlUnavailable
-        if ready["seq"] != max(0, sync.log.through):
+        if ready["seq"] != wire_seq(sync.log.through):
             raise ControlUnavailable
         lease = self.query.call("acquire", gen=gen)
         try:
-            if lease["gen"] != gen or lease["seq"] != ready["seq"]:
+            if (
+                lease["gen"] != gen
+                or lease["seq"] != ready["seq"]
+                or not sync.log.versioned(gen)
+                or sync._build(gen).physical != lease["rev"]
+                or sync.log.binding(gen)[2] != lease["seq"]
+            ):
                 raise ControlUnavailable
             self.deletion_epoch = sync.log.store.epoch
             self.last = (gen, lease["rev"], lease["seq"], self.deletion_epoch)
@@ -143,7 +150,7 @@ class Catalog:
                     not self.sync.ready
                     or self.last != tuple(stamp)
                     or self.sync.log.store.epoch != stamp[3]
-                    or max(0, self.sync.log.through) != stamp[2]
+                    or wire_seq(self.sync.log.through) != stamp[2]
                 )
                 or self.shadow_required
                 and not self.keeper.check(refs, stamp[3])["valid"]
@@ -169,11 +176,13 @@ class Catalog:
                 if (
                     not sync.ready
                     or tip != (a["generation"],)
+                    or not sync.log.versioned(a["generation"])
+                    or sync._build(a["generation"]).physical != a["revision"]
                     or not all(
                         unsigned(item[k]) for item in (a, b) for k in ("seq", "deletion_epoch")
                     )
                     or not unsigned(a["revision"])
-                    or a["seq"] != max(0, sync.log.through)
+                    or a["seq"] != wire_seq(sync.log.through)
                     or (
                         self.last and self.last != (a["generation"], a["revision"], a["seq"], epoch)
                     )

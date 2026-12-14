@@ -1,0 +1,189 @@
+{
+  "name": "m5a-t24b-synthetic-2c3g",
+  "stage": "local_small_scale",
+  "production_million_licensed": false,
+  "queries": [
+    "你的名字",
+    "Kimi no Na wa",
+    "进击的巨人",
+    "原神",
+    "千与千寻",
+    "鬼灭之刃",
+    "泽野弘之",
+    "久石让",
+    "方文山 作词",
+    "周杰伦 作曲",
+    "林夕",
+    "晴天",
+    "夜曲",
+    "崩坏星穹铁道",
+    "塞尔达传说 旷野之息",
+    "权力的游戏",
+    "泰坦尼克号",
+    "天气之子",
+    "铃芽之旅",
+    "咒术回战"
+  ],
+  "records": [
+    {
+      "id": "song:synthetic:000",
+      "title": "你的名字",
+      "aliases": [
+        "你的名字 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:001",
+      "title": "进击的巨人",
+      "aliases": [
+        "进击的巨人 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:002",
+      "title": "原神",
+      "aliases": [
+        "原神 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:003",
+      "title": "千与千寻",
+      "aliases": [
+        "千与千寻 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:004",
+      "title": "鬼灭之刃",
+      "aliases": [
+        "鬼灭之刃 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:005",
+      "title": "天气之子",
+      "aliases": [
+        "天气之子 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:006",
+      "title": "铃芽之旅",
+      "aliases": [
+        "铃芽之旅 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:007",
+      "title": "咒术回战",
+      "aliases": [
+        "咒术回战 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:008",
+      "title": "崩坏星穹铁道",
+      "aliases": [
+        "崩坏星穹铁道 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:009",
+      "title": "塞尔达传说 旷野之息",
+      "aliases": [
+        "塞尔达传说 旷野之息 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:010",
+      "title": "权力的游戏",
+      "aliases": [
+        "权力的游戏 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:011",
+      "title": "泰坦尼克号",
+      "aliases": [
+        "泰坦尼克号 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:012",
+      "title": "夜曲",
+      "aliases": [
+        "夜曲 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:013",
+      "title": "晴天",
+      "aliases": [
+        "晴天 别名"
+      ],
+      "family": "work"
+    },
+    {
+      "id": "song:synthetic:014",
+      "title": "泽野弘之",
+      "aliases": [
+        "泽野弘之 别名"
+      ],
+      "family": "credit"
+    },
+    {
+      "id": "song:synthetic:015",
+      "title": "久石让",
+      "aliases": [
+        "久石让 别名"
+      ],
+      "family": "credit"
+    },
+    {
+      "id": "song:synthetic:016",
+      "title": "方文山 作词",
+      "aliases": [
+        "方文山 作词 别名"
+      ],
+      "family": "credit"
+    },
+    {
+      "id": "song:synthetic:017",
+      "title": "周杰伦 作曲",
+      "aliases": [
+        "周杰伦 作曲 别名"
+      ],
+      "family": "credit"
+    },
+    {
+      "id": "song:synthetic:018",
+      "title": "林夕",
+      "aliases": [
+        "林夕 别名"
+      ],
+      "family": "credit"
+    },
+    {
+      "id": "song:synthetic:019",
+      "title": "Kimi no Na wa",
+      "aliases": [
+        "Kimi no Na wa 别名"
+      ],
+      "family": "work"
+    }
+  ]
+}

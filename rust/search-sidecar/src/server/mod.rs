@@ -27,6 +27,10 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 static STOP: AtomicBool = AtomicBool::new(false);
+static DISABLE_KB: AtomicBool = AtomicBool::new(false);
+extern "C" fn disable_kb(_: i32) {
+    DISABLE_KB.store(true, Ordering::Release);
+}
 extern "C" fn stop(_: i32) {
     STOP.store(true, Ordering::Relaxed);
 }
@@ -77,6 +81,37 @@ async fn probe(path: &str) -> R<()> {
     }
 }
 pub async fn run(mode: &str, opts: HashMap<String, String>) -> R<()> {
+    run_with_kb(mode, opts, None).await
+}
+/// Embedders supply a snapshot matching the configured identity.
+pub async fn run_with_kb(
+    mode: &str,
+    opts: HashMap<String, String>,
+    hook: Option<Arc<dyn crate::store::KbSnapshot>>,
+) -> R<()> {
+    run_with_kb_control(mode, opts, hook, Arc::new(AtomicBool::new(false))).await
+}
+/// The coordinator sets disable once after switching its route epoch to base.
+pub async fn run_with_kb_control(
+    mode: &str,
+    opts: HashMap<String, String>,
+    hook: Option<Arc<dyn crate::store::KbSnapshot>>,
+    disable: Arc<AtomicBool>,
+) -> R<()> {
+    let kb = if mode == "probe" {
+        None
+    } else {
+        crate::ingest::WorkKbConfig::from_env()?
+    };
+    run_configured(mode, opts, kb, hook, disable).await
+}
+pub async fn run_configured(
+    mode: &str,
+    opts: HashMap<String, String>,
+    kb: Option<crate::ingest::WorkKbConfig>,
+    hook: Option<Arc<dyn crate::store::KbSnapshot>>,
+    disable: Arc<AtomicBool>,
+) -> R<()> {
     let get = |k: &str| opts.get(k).filter(|v| !v.is_empty()).ok_or(Error::Invalid);
     if mode == "probe" {
         let limit = opts
@@ -119,21 +154,54 @@ pub async fn run(mode: &str, opts: HashMap<String, String>) -> R<()> {
             return Err(Error::Unready);
         }
     }
-    let catalog = Catalog::open(get("data-dir")?.as_ref(), owner, &schema)?;
+    if kb.is_some() != hook.is_some() {
+        return Err(Error::Unready);
+    }
+    if let (Some(config), Some(hook)) = (&kb, &hook) {
+        if config.identity != hook.identity() {
+            return Err(Error::Conflict);
+        }
+        if unsafe { signal(10, disable_kb) } == usize::MAX {
+            return Err(Error::Unready);
+        }
+    }
+    let catalog = Catalog::open_with_kb(get("data-dir")?.as_ref(), owner, &schema, hook)?;
     let state = Arc::new(StateData {
         catalog,
         schema,
         pool: Pool::new(),
         metrics: Mutex::default(),
+        disable: disable.clone(),
     });
-    let q = Bound::bind(get("query-sock")?.into())?;
+    let q = Bound::bind(
+        kb.as_ref()
+            .map(|k| k.base_socket.clone())
+            .unwrap_or(get("query-sock")?.into()),
+    )?;
+    let enhanced = kb
+        .as_ref()
+        .map(|k| Bound::bind(k.enhanced_socket.clone()))
+        .transpose()?;
     let a = Bound::bind(get("admin-sock")?.into())?;
     let connections = Arc::new(Semaphore::new(64));
     let mut tasks = JoinSet::new();
+    let mut disabled = false;
     while !STOP.load(Ordering::Relaxed) {
-        let (mut stream, sock) = tokio::select! {
-        r=q.listener.accept()=>(r.map_err(io)?.0,Socket::Query),
-        r=a.listener.accept()=>(r.map_err(io)?.0,Socket::Admin),
+        if !disabled
+            && enhanced.is_some()
+            && (disable.load(Ordering::Acquire) || DISABLE_KB.load(Ordering::Acquire))
+        {
+            disable.store(true, Ordering::Release);
+            state.catalog.disable_kb()?;
+            disabled = true;
+        }
+        if disabled {
+            state.catalog.reap_kb_leases()?;
+        }
+        let (mut stream, sock, enhanced_endpoint) = tokio::select! {
+        r=q.listener.accept()=>(r.map_err(io)?.0,Socket::Query,false),
+        r=async { match &enhanced { Some(e) => e.listener.accept().await, None => std::future::pending().await } } => (r.map_err(io)?.0,Socket::Query,true),
+        r=a.listener.accept()=>(r.map_err(io)?.0,Socket::Admin,false),
         _=sleep(ms(25))=>continue,
         _=tasks.join_next(),if !tasks.is_empty()=>continue,
         };
@@ -150,10 +218,10 @@ pub async fn run(mode: &str, opts: HashMap<String, String>) -> R<()> {
         let state = state.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            connection(BufReader::new(stream), sock, state).await;
+            connection(BufReader::new(stream), sock, state, enhanced_endpoint).await;
         });
     }
-    drop((q, a));
+    drop((q, a, enhanced));
     let _ = timeout(ms(5100), async {
         while tasks.join_next().await.is_some() {}
     })
@@ -189,6 +257,7 @@ impl Pool {
     }
 }
 struct StateData {
+    disable: Arc<AtomicBool>,
     catalog: Catalog,
     schema: String,
     pool: Pool,
@@ -213,6 +282,7 @@ impl StateData {
         route: &Route,
         cancel: &AtomicBool,
         start: Instant,
+        enhanced: bool,
     ) -> R<Message> {
         let c = &self.catalog;
         let remaining = |budget: u64| budget.saturating_sub(start.elapsed().as_millis() as u64);
@@ -220,20 +290,24 @@ impl StateData {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Deadline);
         }
+        if enhanced
+            && self.disable.load(Ordering::Acquire)
+            && matches!(request, Some(Acquire(_) | Search(_) | Rank(_)))
+        {
+            return Err(Error::Unready);
+        }
         Ok(match request {
-            Some(Acquire(r)) => AcquireReply(c.acquire(r)?),
+            Some(Acquire(r)) => AcquireReply(c.acquire_endpoint(r, enhanced)?),
             Some(Search(mut r)) => {
-                let e = c.claim(&r.lease, false)?;
                 r.budget_ms = remaining(r.budget_ms.min(100));
-                SearchReply(e.search_cancel(r, cancel)?)
+                SearchReply(c.search_endpoint(r, enhanced, cancel)?)
             }
             Some(Rank(mut r)) => {
-                let e = c.claim(&r.lease, true)?;
                 r.budget_ms = remaining(r.budget_ms.min(100));
-                RankReply(e.rank_cancel(r, cancel)?)
+                RankReply(c.rank_endpoint(r, enhanced, cancel)?)
             }
-            Some(Check(r)) => CheckReply(c.check(r)?),
-            Some(Release(r)) => ReleaseReply(c.release(r)?),
+            Some(Check(r)) => CheckReply(c.check_endpoint(r, enhanced)?),
+            Some(Release(r)) => ReleaseReply(c.release_endpoint(r, enhanced)?),
             Some(Begin(r)) => BeginReply(c.begin(r)?),
             Some(Batch(r)) => BatchReply(c.batch(r)?),
             Some(Delta(r)) => DeltaReply(c.delta(r)?),
@@ -243,7 +317,8 @@ impl StateData {
             None if route.reply == "Metrics" => Metrics(self.render_metrics()?),
             None => {
                 let current = c.current();
-                let ready = current.is_ok();
+                let kb_version = if enhanced { c.kb_version()? } else { None };
+                let ready = current.is_ok() && (!enhanced || kb_version.is_some());
                 let (gen, seq) = current.map(|(g, s)| (Some(g), s)).unwrap_or_default();
                 Ready(crate::wire::Ready {
                     v: 1,
@@ -253,7 +328,7 @@ impl StateData {
                     lag_ms: 0,
                     schema: self.schema.clone(),
                     reason: if ready { Reason::Ok } else { Reason::Unready },
-                    kb_version: None,
+                    kb_version,
                     embedding_model: None,
                 })
             }
@@ -400,7 +475,7 @@ async fn disconnected(u: &Client) {
         sleep(ms(2)).await;
     }
 }
-async fn connection(mut u: Client, sock: Socket, state: Arc<StateData>) {
+async fn connection(mut u: Client, sock: Socket, state: Arc<StateData>, enhanced: bool) {
     while !STOP.load(Ordering::Relaxed) {
         match timeout(ms(250), u.fill_buf()).await {
             Err(_) => continue,
@@ -445,7 +520,13 @@ async fn connection(mut u: Client, sock: Socket, state: Arc<StateData>) {
             if start.elapsed() >= deadline {
                 return Err(Error::Deadline);
             }
-            let message = worker.execute(req, &h.route, &flag, start)?;
+            let message = worker.execute(req, &h.route, &flag, start, enhanced)?;
+            if enhanced
+                && worker.disable.load(Ordering::Acquire)
+                && matches!(message, Message::SearchReply(_) | Message::RankReply(_))
+            {
+                return Err(Error::Unready);
+            }
             let acquired = if let Message::AcquireReply(r) = &message {
                 Some(r.lease.clone())
             } else {

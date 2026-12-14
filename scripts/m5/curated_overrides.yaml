@@ -1,0 +1,86 @@
+{
+  "rules": [],
+  "examples": [
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000001",
+      "version": "studio",
+      "target": "bangumi:subject:900000001",
+      "action": "pin",
+      "relation": "theme",
+      "reason": "你的名字（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000001"
+    },
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000002",
+      "version": "studio",
+      "target": "bangumi:subject:900000002",
+      "action": "pin",
+      "relation": "op",
+      "reason": "进击的巨人（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000002"
+    },
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000003",
+      "version": "studio",
+      "target": "bangumi:subject:900000003",
+      "action": "pin",
+      "relation": "ost",
+      "reason": "原神（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000003"
+    },
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000004",
+      "version": "studio",
+      "target": "bangumi:subject:900000004",
+      "action": "pin",
+      "relation": "ost",
+      "reason": "千与千寻（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000004"
+    },
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000005",
+      "version": "studio",
+      "target": "bangumi:subject:900000005",
+      "action": "pin",
+      "relation": "ed",
+      "reason": "鬼灭之刃（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000005"
+    },
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000006",
+      "version": "studio",
+      "target": "vgmdb:artist:900000006",
+      "action": "pin",
+      "relation": "composer",
+      "reason": "泽野弘之（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000006"
+    },
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000007",
+      "version": "studio",
+      "target": "vgmdb:artist:900000007",
+      "action": "pin",
+      "relation": "composer",
+      "reason": "久石让（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000007"
+    },
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000008",
+      "version": "studio",
+      "target": "vgmdb:artist:900000008",
+      "action": "pin",
+      "relation": "lyricist",
+      "reason": "方文山（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000008"
+    },
+    {
+      "selector": "mb:recording:00000000-0000-4000-8000-000000000009",
+      "version": "studio",
+      "target": "vgmdb:artist:900000009",
+      "action": "pin",
+      "relation": "composer",
+      "reason": "周杰伦（仅格式示例，合成 ID）",
+      "citation": "vgmdb:album:900000009"
+    }
+  ]
+}

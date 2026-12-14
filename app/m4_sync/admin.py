@@ -109,3 +109,34 @@ class Admin:
                     return validate_reply(op, data)
         except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
             raise CoordinatorUnready from exc
+
+
+def wire_seq(local):
+    if type(local) is not int or not -1 <= local < 2**63 - 1:
+        raise SequenceGap
+    return local + 1
+
+
+def local_seq(wire):
+    if not unsigned(wire):
+        raise SequenceGap
+    return wire - 1
+
+
+def active_revision(path, uid, generation, visible):
+    from app.m4_edge.wire import Pool
+
+    pool = Pool(path)
+    pool.uid = uid
+    try:
+        lease = pool.call("acquire", gen=generation)
+        try:
+            if lease["gen"] != generation or lease["seq"] != visible:
+                raise CoordinatorConflict
+            return lease["rev"]
+        finally:
+            pool.call("release", lease=lease["lease"])
+    except (OSError, ValueError, TimeoutError) as exc:
+        raise CoordinatorUnready from exc
+    finally:
+        pool.close()

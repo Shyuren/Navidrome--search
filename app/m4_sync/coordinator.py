@@ -3,12 +3,25 @@
 import json
 import secrets
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
-from .admin import Admin, CoordinatorConflict, CoordinatorUnready, SequenceGap, hex64
+from app.m4_edge.schema import SCHEMA
+
+from .admin import (
+    Admin,
+    CoordinatorConflict,
+    CoordinatorUnready,
+    SequenceGap,
+    active_revision,
+    hex64,
+    local_seq,
+    wire_seq,
+)
 from .docs import (
     MAX_PART_BYTES,
     ProjectionRefused,
+    canonical_doc,
     chain_digest,
     encode,
     iter_parts,
@@ -78,6 +91,13 @@ class EventLog:
                 from app.sqlite_backend import _write_json
 
                 _write_json(self.path, token)
+            self.store.run(
+                lambda db, e: db.execute("""
+                CREATE TABLE IF NOT EXISTS wire_v1(
+                    gen TEXT PRIMARY KEY, logical INTEGER, physical INTEGER, visible INTEGER)
+            """),
+                write=True,
+            )
             token = json.loads(self.path.read_bytes())
             if not hex64(token) or self.store.run(
                 lambda db, e: db.execute("SELECT token,instance,owner FROM journal").fetchall()
@@ -114,6 +134,7 @@ class EventLog:
     def _append(self, db, epoch, events):
         start = db.execute("SELECT coalesce(max(seq),-1)+1 FROM events").fetchone()[0]
         check_events(events, start)
+        wire_seq(events[-1]["seq"])
         for item in events:
             key = item["key"]
             if item["op"] == "delete":
@@ -163,7 +184,7 @@ class EventLog:
             ]
         )
 
-    def record(self, gen, op, key, body):
+    def record(self, gen, op, key, body, forward=None):
         def prepare(db, e):
             row = db.execute(
                 "SELECT body,reply FROM writes WHERE gen=? AND op=? AND k=?", (gen, op, key)
@@ -178,12 +199,55 @@ class EventLog:
                 "INSERT INTO writes(gen,op,k,body) VALUES(?,?,?,?)", (gen, op, key, encode(body))
             )
 
+            if forward:
+                # Persist the child-to-parent batch key with the RPC intent.
+                child, revision = forward
+                db.execute(
+                    "INSERT INTO writes(gen,op,k,body,reply) VALUES(?,'forward',?,?,?)",
+                    (
+                        child,
+                        str(revision),
+                        encode(sha256(encode(body)).hexdigest()),
+                        encode(int(key)),
+                    ),
+                )
+
         return self.store.run(prepare, write=True)
 
-    def finish(self, reply, events=None):
+    def binding(self, gen):
+        return self.store.run(
+            lambda db, e: db.execute(
+                "SELECT logical,physical,visible FROM wire_v1 WHERE gen=?", (gen,)
+            ).fetchone()
+        )
+
+    def legacy(self, gen):
+        return self.store.run(
+            lambda db, e: db.execute(
+                "SELECT k FROM writes WHERE gen=? AND op='begin'", (gen,)
+            ).fetchone()
+        ) == ("legacy-local",)
+
+    def versioned(self, gen):
+        return self.store.run(
+            lambda db, e: db.execute(
+                "SELECT k FROM writes WHERE gen=? AND op='begin'", (gen,)
+            ).fetchone()
+        ) == ("wire-v1",)
+
+    def finish(self, reply, events=None, physical=None):
         def save(db, e):
             if events:
                 self._append(db, e, events)
+            if physical is not None:
+                db.execute(
+                    """INSERT OR REPLACE INTO wire_v1
+                    SELECT gen,CASE WHEN op='publish' THEN COALESCE(
+                        (SELECT MAX(CAST(f.k AS INTEGER)) FROM writes f
+                         WHERE f.gen=w.gen AND f.op='forward'), 0)
+                        ELSE CAST(k AS INTEGER) END,?,? FROM writes w WHERE reply IS NULL""",
+                    (physical, reply["visible"]),
+                )
             # After commit only the part hash and index are needed to verify resume.
             if "next_part" in reply:
                 db.execute("""UPDATE writes SET body=json_remove(CAST(body AS TEXT),'$.rows')
@@ -206,6 +270,8 @@ class Build:
     base_seq: int
     tx: str
     revision: int = 0
+    physical: int | None = None
+    wire: bool = False
 
 
 class Coordinator:
@@ -213,14 +279,25 @@ class Coordinator:
     CoordinatorConflict = CoordinatorConflict
     SequenceGap = SequenceGap
 
-    def __init__(self, socket_path, *, log, uid=None):
+    def __init__(self, socket_path, *, log, uid=None, query_path=None, enrich=None):
+        self.query_path = query_path or Path(socket_path).with_name("query.sock")
+        self.enrich = enrich
         self.admin = Admin(socket_path, uid)
         self.log = log
         self._ready = not log.pending()
 
     @classmethod
     def for_source(
-        cls, socket_path, directory, identity, *, index_identity, bootstrap=False, uid=None
+        cls,
+        socket_path,
+        directory,
+        identity,
+        *,
+        index_identity,
+        bootstrap=False,
+        uid=None,
+        query_path=None,
+        enrich=None,
     ):
         """Bind only a fresh source directory or a previously provisioned one."""
         from .owner import OwnerStore
@@ -250,13 +327,22 @@ class Coordinator:
             owner=binding.owner,
             instance_key=binding.instance_key,
         )
-        return cls(socket_path, log=log, uid=uid)
+        return cls(socket_path, log=log, uid=uid, query_path=query_path, enrich=enrich)
 
     @property
     def ready(self):
         try:
-            return self._ready and not self.log.pending() and self.log.recovering() is None
-        except TombstoneUnavailable:
+            self._guard()
+            gen = self._active()
+            if gen is None:
+                return self.log.through == -1 and not self.log.store.run(
+                    lambda db, e: db.execute(
+                        "SELECT 1 FROM writes WHERE op='begin' AND k='wire-v1' LIMIT 1"
+                    ).fetchone()
+                )
+            build = self._build(gen)
+            return not build.wire or self.log.binding(gen)[2] == wire_seq(self.log.through)
+        except (TombstoneUnavailable, CoordinatorUnready, CoordinatorConflict, ValueError):
             return False
 
     @ready.setter
@@ -264,7 +350,7 @@ class Coordinator:
         self._ready = value
 
     def _guard(self):
-        if not self.ready:
+        if not self._ready or self.log.pending() or self.log.recovering() is not None:
             raise CoordinatorUnready
 
     def _build(self, gen):
@@ -272,18 +358,45 @@ class Coordinator:
         if not receipts:
             raise CoordinatorConflict
         body, result = receipts[0]
+        wire = self.log.versioned(gen)
+        if not wire and (body["schema"] == SCHEMA or not self.log.legacy(gen)):
+            raise CoordinatorUnready
+        binding = self.log.binding(gen)
+        if wire and bool(binding) != bool(self.log.receipts(gen, "publish")):
+            raise CoordinatorUnready
+        last = self.log.store.run(
+            lambda db, e: db.execute(
+                "SELECT k FROM writes WHERE gen=? AND op IN ('delta','forward') AND reply IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (gen,),
+            ).fetchone()
+        )
+        logical = int(last[0]) if last else 0
+        if binding and binding[0] != logical:
+            raise CoordinatorUnready
+        if wire and not binding and not body["parent"]:
+            queued = self.log.receipts(gen, "queue", latest=True)
+            if queued:
+                logical = queued[0][0]["revision"]
         return Build(
             gen,
             body["parent"],
-            body["base_seq"],
+            local_seq(body["base_seq"]) if wire else body["base_seq"],
             result["tx"],
-            self.log.store.run(
-                lambda db, e: db.execute(
-                    "SELECT count(*) FROM writes WHERE gen=? AND op='delta' AND reply IS NOT NULL",
-                    (gen,),
-                ).fetchone()[0]
-            ),
+            logical,
+            binding[1] if binding else None,
+            wire,
         )
+
+    def _lease(self, gen, visible):
+        return active_revision(self.query_path, self.admin.uid, gen, visible)
+
+    def _active(self):
+        row = self.log.store.run(
+            lambda db, e: db.execute(
+                "SELECT gen FROM writes WHERE op='publish' AND reply IS NOT NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        )
+        return row[0] if row else None
 
     def _check(self, build):
         self._guard()
@@ -298,18 +411,30 @@ class Coordinator:
             raise CoordinatorUnready
         if op == "publish" and reply != {"gen": gen, "visible": body["through"]}:
             raise CoordinatorUnready
-        if op == "delta" and (
-            reply["applied"] != len(body["events"])
-            or reply["visible"] not in (body["events"][-1]["seq"], body["events"][-1]["seq"] + 1)
-        ):
-            raise CoordinatorUnready
-        self.log.finish(
-            reply, body["events"] if op == "delta" and body["from"] == self.log.next_seq else None
-        )
+        wire = self.log.versioned(gen)
+        physical = None
+        events = None
+        if op == "delta":
+            events = body["events"]
+            if reply["applied"] != len(events) or reply["visible"] != events[-1]["seq"] + int(
+                not wire
+            ):
+                raise CoordinatorUnready
+            if wire:
+                events = [dict(e, seq=local_seq(e["seq"])) for e in events]
+            if events[0]["seq"] != self.log.next_seq:
+                if self.log.replay(events[0]["seq"], len(events)) != events:
+                    raise SequenceGap
+                events = None
+        if wire and op in ("publish", "delta"):
+            physical = self._lease(gen, reply["visible"])
+            if op == "delta" and physical != body["rev"] + 1:
+                raise CoordinatorUnready
+        self.log.finish(reply, events, physical)
         self.ready = True
         return reply
 
-    def _write(self, gen, op, key, body):
+    def _write(self, gen, op, key, body, forward=None):
         if (
             op == "delta"
             and self.log.receipts(gen, "abort")
@@ -331,16 +456,20 @@ class Coordinator:
             )
             if latest != (gen,):
                 raise CoordinatorConflict
-        cached = self.log.record(gen, op, str(key), body)
+        cached = self.log.record(gen, op, str(key), body, forward)
         if cached is not None:
             return cached
         self.ready = False
         try:
             reply = self.admin.call(op, body)
         except CoordinatorConflict:
-            self.log.store.run(
-                lambda db, e: db.execute("DELETE FROM writes WHERE reply IS NULL"), write=True
-            )
+
+            def discard(db, epoch):
+                db.execute("DELETE FROM writes WHERE reply IS NULL")
+                if forward:
+                    db.execute("DELETE FROM writes WHERE gen=? AND op='forward' AND k=?", forward)
+
+            self.log.store.run(discard, write=True)
             self.ready = True
             raise
         except CoordinatorUnready:
@@ -352,6 +481,19 @@ class Coordinator:
     def begin(self, generation, *, parent, base_seq, schema, owner):
         with PublishLock(self.log.directory):
             self._guard()
+            # Only unbound, non-v1 admin journals support the original local
+            # staging protocol. Never negotiate an offset after a failed RPC.
+            wire = schema == SCHEMA
+            if self.log.owner and not wire:
+                raise CoordinatorConflict
+            if wire:
+                if (
+                    type(base_seq) is int
+                    and base_seq == 0
+                    and (parent is None or self.log.through == -1)
+                ):
+                    base_seq = -1
+                base_seq = wire_seq(base_seq)
             if (
                 not valid_text(generation)
                 or (parent is not None and not valid_text(parent))
@@ -374,17 +516,25 @@ class Coordinator:
                 "schema": schema,
                 "owner": owner,
             }
-            if not self.log.receipts(generation, "begin"):
-                last = self.log.store.run(
-                    lambda db, e: db.execute(
-                        "SELECT gen FROM writes WHERE op='publish' AND reply IS NOT NULL ORDER BY id DESC LIMIT 1"
-                    ).fetchone()
-                )
-                if last and last[0] != parent:
+            if self.log.receipts(generation, "begin"):
+                old = self._build(generation)
+                if old.wire != wire:
                     raise CoordinatorConflict
-            if not self.log.receipts(generation, "begin") and base_seq > max(0, self.log.through):
+            elif self._active() != parent:
+                raise CoordinatorConflict
+            elif wire:
+                if parent is None:
+                    if base_seq != 0:
+                        raise SequenceGap
+                elif base_seq != wire_seq(self.log.through):
+                    raise SequenceGap
+                else:
+                    active = self._build(parent)
+                    if not active.wire or self._flush(active) != base_seq:
+                        raise CoordinatorUnready
+            elif base_seq > max(0, self.log.through):
                 raise SequenceGap
-            self._write(generation, "begin", 0, body)
+            self._write(generation, "begin", "wire-v1" if wire else "legacy-local", body)
             return self._build(generation)
 
     def batch(self, build, rows):
@@ -417,6 +567,60 @@ class Coordinator:
                 raise ProjectionRefused("events")
             start = events[0]["seq"]
             check_events(events, start)
+            if build.wire:
+                events = [
+                    dict(e, doc=[canonical_doc(row) for row in e["doc"]] if e["doc"] else None)
+                    for e in events
+                ]
+                if self._active() != gen:
+                    if (
+                        build.physical is not None
+                        or build.parent != self._active()
+                        or self.log.receipts(gen, "abort")
+                    ):
+                        raise CoordinatorConflict
+                    if build.parent:
+                        active = self._build(build.parent)
+                        if revision <= build.revision:
+                            if (
+                                self._lease(active.generation, self.log.binding(build.parent)[2])
+                                != active.physical
+                            ):
+                                raise CoordinatorConflict
+                            return self._forward_reply(build, events, revision)
+                        reply = self._send(active, events, active.revision + 1, (gen, revision))
+                        build.revision = revision
+                        return reply
+                    wire_seq(events[-1]["seq"])
+                    if len(encode(events)) > MAX_PART_BYTES - 2048:
+                        raise ProjectionRefused("full_rebuild_required")
+                    receipt = {"queued": len(events), "visible": 0}
+
+                    def enqueue(db, epoch):
+                        if revision <= build.revision:
+                            prior = db.execute(
+                                "SELECT body FROM writes WHERE gen=? AND op='queue' AND k=?",
+                                (gen, str(revision)),
+                            ).fetchone()
+                            if not prior or json.loads(prior[0]) != intent:
+                                raise CoordinatorConflict
+                            return
+                        self.log._append(db, epoch, events)
+                        db.execute(
+                            "INSERT INTO writes(gen,op,k,body,reply) VALUES(?,'queue',?,?,?)",
+                            (gen, str(revision), encode(intent), encode(receipt)),
+                        )
+
+                    intent = {
+                        "revision": revision,
+                        "start": start,
+                        "count": len(events),
+                        "digest": sha256(encode(events)).hexdigest(),
+                    }
+                    self.log.store.run(enqueue, write=True)
+                    build.revision = max(build.revision, revision)
+                    return receipt
+                return self._send(build, events, revision)
             body = {"gen": gen, "rev": revision, "from": start, "events": events}
             if len(encode(body)) > MAX_PART_BYTES - 256:
                 raise ProjectionRefused("full_rebuild_required")
@@ -444,10 +648,151 @@ class Coordinator:
             build.revision = max(build.revision, revision)
             return result
 
+    def _forward_reply(self, build, events, revision):
+        # Resolve only a committed parent receipt. Never turn a retry into a new RPC.
+        row = self.log.store.run(
+            lambda db, e: db.execute(
+                """SELECT f.body,d.body,d.reply FROM writes f JOIN writes d
+                   ON d.gen=? AND d.op='delta' AND d.k=CAST(f.reply AS TEXT)
+                   WHERE f.gen=? AND f.op='forward' AND f.k=? AND d.reply IS NOT NULL""",
+                (build.parent, build.generation, str(revision)),
+            ).fetchone()
+        )
+        converted = [dict(event, seq=wire_seq(event["seq"])) for event in events]
+        if (
+            not row
+            or json.loads(row[0]) != sha256(row[1]).hexdigest()
+            or encode(json.loads(row[1])["events"]) != encode(converted)
+        ):
+            raise CoordinatorConflict
+        return json.loads(row[2])
+
+    def _send(self, build, events, revision, forward=None):
+        gen = build.generation
+        start = events[0]["seq"]
+        check_events(events, start)
+        logical, physical, visible = self.log.binding(gen)
+        if (
+            physical >= 2**63 - 1
+            or build.physical != physical
+            or self._lease(gen, visible) != physical
+        ):
+            raise CoordinatorConflict
+        if revision <= logical:
+            stored = self.log.store.run(
+                lambda db, e: db.execute(
+                    "SELECT body FROM writes WHERE gen=? AND op='delta' AND k=?",
+                    (gen, str(revision)),
+                ).fetchone()
+            )
+            if not stored:
+                return self._forward_reply(build, events, revision)
+            physical = json.loads(stored[0])["rev"]
+        else:
+            if revision != logical + 1 or wire_seq(start) != visible + 1:
+                raise SequenceGap
+            if start != self.log.next_seq:
+                if self.log.replay(start, len(events)) != events:
+                    raise SequenceGap
+            else:
+                deleted = set()
+                for item in events:
+                    key = item["key"]["kind"], item["key"]["id"]
+                    if item["op"] == "delete":
+                        deleted.add(key)
+                    elif key in deleted or not self.log.store.allow_reappearance(
+                        *key, self.log.instance
+                    ):
+                        raise CoordinatorConflict
+        converted = [
+            dict(
+                e,
+                seq=wire_seq(e["seq"]),
+                doc=[canonical_doc(row) for row in e["doc"]] if e["doc"] else None,
+            )
+            for e in events
+        ]
+        body = {"gen": gen, "rev": physical, "from": wire_seq(start), "events": converted}
+        if len(encode(body)) > MAX_PART_BYTES - 256:
+            raise ProjectionRefused("full_rebuild_required")
+        reply = self._write(gen, "delta", revision, body, forward)
+        build.revision, build.physical, _ = self.log.binding(gen)
+        return reply
+
+    def _flush(self, active):
+        """Called under the publication lock, including during crash recovery."""
+        gen = active.generation
+        _, rev, visible = self.log.binding(gen)
+        target = wire_seq(self.log.through)
+        if visible > target or self._lease(gen, visible) != rev:
+            raise CoordinatorConflict
+        while visible < target:
+            queued = self.log.store.run(
+                lambda db, e: db.execute(
+                    "SELECT body FROM writes WHERE gen=? AND op='queue' AND k=?",
+                    (gen, str(active.revision + 1)),
+                ).fetchone()
+            )
+            limit = min(512, target - visible)
+            if queued:
+                intent = json.loads(queued[0])
+                if intent["start"] == visible:
+                    limit = intent["count"]
+            events = self.log.replay(visible, limit)
+            while len(events) > 1 and len(encode(events)) > MAX_PART_BYTES - 2048:
+                events = events[: len(events) // 2]
+            if (
+                queued
+                and intent["start"] == visible
+                and sha256(encode(events)).hexdigest() != intent["digest"]
+            ):
+                raise CoordinatorUnready
+            if not events or events[0]["seq"] != visible:
+                raise SequenceGap
+            visible = self._send(active, events, active.revision + 1)["visible"]
+        return visible
+
+    def _publish_wire(self, build, through, counts):
+        gen = build.generation
+        target = wire_seq(self.log.through)
+        if type(through) is int and through == 0 and target == 0:
+            through = -1
+        if wire_seq(through) != target:
+            raise SequenceGap
+        active = self._active()
+        if build.physical is not None:
+            if active != gen:
+                raise CoordinatorConflict
+            prior = self.log.receipts(gen, "publish")[0][0]
+            if prior["counts"] != counts:
+                raise CoordinatorConflict
+        else:
+            if active != build.parent:
+                raise CoordinatorConflict
+            visible = self._flush(self._build(active)) if active else 0
+            self._write(
+                gen,
+                "publish",
+                0,
+                {
+                    "tx": build.tx,
+                    "parent": active,
+                    "through": visible,
+                    "counts": counts,
+                    "digest": chain_digest(self._hashes(gen)),
+                },
+            )
+            build.revision, build.physical, _ = self.log.binding(gen)
+        return {"gen": gen, "visible": self._flush(build)}
+
     def publish(self, build, *, through, counts):
         with PublishLock(self.log.directory):
             self._check(build)
             gen = build.generation
+            if build.wire:
+                if len(counts) != 3 or not all(map(unsigned, counts)):
+                    raise ValueError("counts")
+                return self._publish_wire(build, through, counts)
             deltas = self.log.receipts(gen, "delta", latest=True)
             covered = deltas[-1][0]["events"][-1]["seq"] if deltas else build.base_seq
             last = self.log.store.run(
@@ -484,6 +829,14 @@ class Coordinator:
 
     def _resolve(self, gen, op, body):
         if op in ("begin", "delta"):
+            if op == "delta" and self.log.versioned(gen):
+                binding = self.log.binding(gen)
+                if (
+                    not binding
+                    or self._active() != gen
+                    or binding[1:] != (body["rev"], local_seq(body["from"]))
+                ):
+                    raise CoordinatorUnready
             reply = self.admin.call(op, body)
         else:
             state = self.admin.call("status", {"tx": body["tx"]})
@@ -510,14 +863,36 @@ class Coordinator:
 
     def recover(self, build=None):
         with PublishLock(self.log.directory):
+            pending = self.log.pending()
+            isolated = self.log.recovering()
+            active = self._active()
+            # A retired target has no authority to fence the current publisher.
+            # Never clear a pending RPC, even when its generation looks stale.
+            if active and not pending:
+
+                def retired(gen):
+                    return gen != active and (
+                        self.log.receipts(gen, "publish")
+                        or not (self.log.versioned(gen) or self.log.legacy(gen))
+                    )
+
+                if isolated and retired(isolated):
+                    self.log.isolate(None)
+                    isolated = None
+                if build and retired(build.generation):
+                    raise CoordinatorUnready
             self.ready = False
             try:
-                pending = self.log.pending()
-                isolated = self.log.recovering()
-                gen = pending[0] if pending else isolated or (build and build.generation)
+                gen = (
+                    pending[0]
+                    if pending
+                    else isolated or (build and build.generation) or self._active()
+                )
                 if not gen or (isolated and gen != isolated) or (build and build.generation != gen):
                     raise CoordinatorUnready
                 self.log.isolate(gen)
+                if not self.log.versioned(gen) and not self.log.legacy(gen):
+                    raise CoordinatorUnready
                 if pending:
                     gen, op, _, raw = pending
                     if build and build.generation != gen:
@@ -535,7 +910,12 @@ class Coordinator:
                     status["state"] == "aborted"
                 ) != bool(self.log.receipts(gen, "abort")):
                     raise CoordinatorUnready
+                if actual.wire and status["state"] == "published":
+                    if gen != self._active():
+                        raise CoordinatorUnready
+                    self._flush(actual)
                 if build:
+                    build.physical = actual.physical
                     build.revision = actual.revision
                 self.log.isolate(None)
                 self.ready = True
@@ -545,6 +925,15 @@ class Coordinator:
 
     def catch_up(self, build):
         """Replay only committed events since the pinned snapshot."""
+        if build.wire:
+            with PublishLock(self.log.directory):
+                self._check(build)
+                active = self._active()
+                if active not in (build.generation, build.parent):
+                    raise CoordinatorConflict
+                if active:
+                    self._flush(build if active == build.generation else self._build(active))
+                return self.log.through
         prior = self.log.receipts(build.generation, "delta", latest=True)
         start = (
             prior[0][0]["events"][-1]["seq"] + 1
@@ -579,7 +968,7 @@ class Coordinator:
                 raise OwnerChanged
         previous = self._hashes(build.generation)
         sent = 0
-        async for part in source_parts(source):
+        async for part in source_parts(source, enrich=self.enrich):
             if part.part < len(previous):
                 if previous[part.part] != part.sha256:
                     raise CoordinatorConflict
