@@ -397,6 +397,8 @@ impl Importer {
             return Err(Error::Conflict);
         }
         let version = self.version()?;
+        let approvals = verified_names()?;
+        let mut hidden_albums = std::collections::HashSet::new();
         let libraries = {
             let mut q = self
                 .conn
@@ -416,6 +418,22 @@ impl Importer {
             libs
         };
         let memberships = self.permits("SELECT artist_id,library_id FROM library_artist");
+        {
+            let sql = format!("SELECT {} FROM album", self.projection("album")?);
+            let mut statement = self.conn.prepare(&sql).map_err(db)?;
+            let mut rows = statement.query([]).map_err(db)?;
+            while let Some(row) = rows.next().map_err(db)? {
+                let mut album = project(row, Kind::Album)?;
+                if album.library.is_empty() && libraries.len() == 1 {
+                    album
+                        .library
+                        .clone_from(libraries.iter().next().ok_or(Error::Denied)?);
+                }
+                if !project_name(&mut album, instance, &approvals)? {
+                    hidden_albums.insert((album.library, album.key.id));
+                }
+            }
+        }
         let mut hashes = vec![];
         let mut buffer = Vec::new();
         // The empty rows array already accounts for both brackets. The part
@@ -507,6 +525,13 @@ impl Importer {
                     break;
                 }
                 for mut d in page {
+                    if !project_name(&mut d, instance, &approvals)? {
+                        continue;
+                    }
+                    d.edges.retain(|edge| {
+                        edge.to.kind != Kind::Album
+                            || !hidden_albums.contains(&(d.library.clone(), edge.to.id.clone()))
+                    });
                     if let Some(bindings) = bindings {
                         bindings.lookup(&d)?.apply(&mut d);
                     }
@@ -531,11 +556,104 @@ impl Importer {
         if !buffer.is_empty() {
             flush(buffer)?;
         }
-        if self.version()? != version {
+        if self.version()? != version || verified_names()? != approvals {
             return Err(Error::Stale);
         }
         Ok(digest(&hashes))
     }
+}
+fn verified_names() -> R<Vec<serde_json::Value>> {
+    let Some(path) = std::env::var_os("VERIFIED_NAMES_PATH") else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_slice(&fs::read(path).map_err(db)?).map_err(db)
+}
+
+fn project_name(doc: &mut Doc, owner: &str, records: &[serde_json::Value]) -> R<bool> {
+    use std::sync::LazyLock;
+    static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^[^\p{Cc}:=]+ (?:token|password):[^\s:=;&]+$").unwrap()
+    });
+    let raw = &doc.name;
+    if raw.len() > 4096 || raw.trim().is_empty() {
+        return Err(Error::Invalid);
+    }
+    let private = PRIVATE.is_match(raw);
+    let (shape, display, aliases) = if private && doc.key.kind == Kind::Song {
+        ("private", String::new(), vec![])
+    } else if raw.starts_with('\u{92}') && doc.key.kind == Kind::Song {
+        ("lead92", raw['\u{92}'.len_utf8()..].to_owned(), vec![])
+    } else if let Some((token, shape, _)) = [
+        ("\x10\x10\x10", "inner10x3", Kind::Song),
+        ("\u{8d} ", "inner8d-space", Kind::Song),
+        ("\u{92}", "inner92", Kind::Song),
+        (" \u{90}", "space-90", Kind::Album),
+    ]
+    .into_iter()
+    .find(|(token, _, kind)| *kind == doc.key.kind && raw.contains(token))
+    {
+        let (left, right) = raw.split_once(token).ok_or(Error::Invalid)?;
+        if left.is_empty()
+            || right.is_empty()
+            || left.ends_with(char::is_whitespace)
+            || right.starts_with(char::is_whitespace)
+        {
+            return Err(Error::Invalid);
+        }
+        (
+            shape,
+            format!("{left} {right}"),
+            vec![format!("{left}{right}")],
+        )
+    } else {
+        return Ok(true);
+    };
+    let kind = if doc.key.kind == Kind::Song {
+        "song"
+    } else {
+        "album"
+    };
+    let mut matched = records.iter().filter(|record| {
+        record["source_key"] == owner
+            && record["kind"] == kind
+            && record["library"]
+                .as_u64()
+                .is_some_and(|id| id.to_string() == doc.library)
+            && record["id"] == doc.key.id
+            && record["instance"] == doc.instance
+    });
+    let evidence = matched.next();
+    if matched.next().is_some() {
+        return Err(Error::Conflict);
+    }
+    if !private {
+        doc.name = display;
+        doc.aliases = aliases;
+        if doc.name.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
+        canonical(std::slice::from_ref(doc))?;
+    }
+    let Some(record) = evidence.filter(|record| record["shape"] == shape) else {
+        return Ok(false);
+    };
+    if private {
+        let Some(display) = record["display"].as_str() else {
+            return Ok(false);
+        };
+        let Ok(aliases) = serde_json::from_value::<Vec<String>>(record["aliases"].clone()) else {
+            return Ok(false);
+        };
+        doc.name = display.to_owned();
+        doc.aliases = aliases;
+        if display.trim().is_empty()
+            || doc.aliases.iter().any(|item| item.trim().is_empty())
+            || canonical(std::slice::from_ref(doc)).is_err()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 fn value(r: &rusqlite::Row<'_>, col: &str) -> R<String> {
     Ok(match r.get_ref(col).map_err(db)? {

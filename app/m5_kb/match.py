@@ -241,6 +241,15 @@ def edges(db, rid, confidence):
     return tuple(sorted(works)), tuple(sorted(credits))
 
 
+def album_version_eligible(song):
+    """Album works may inherit only into studio/unknown, non-derivative recordings."""
+    return (
+        song.authorized and not song.deleted
+        and song.version in ("studio", "unknown")
+        and not versions(song.title, song.version)
+    )
+
+
 def prepare(db, s):
     if s.deleted or not s.authorized:
         return Match(reason="excluded")
@@ -254,7 +263,7 @@ def prepare(db, s):
     return rid, pid, bucket
 
 
-def match_batch(db, songs):
+def match_batch(db, songs, *, album=False):
     """Prefetch release context once per bounded batch, sharing tracks across songs."""
     prepared = [(s, prepare(db, s)) for s in songs]
     ids = sorted({rid for _, part in prepared if not isinstance(part, Match) for rid in part[2]})
@@ -268,7 +277,7 @@ def match_batch(db, songs):
         ):
             tracks[row[0]].append(row[1:])
     return [
-        part if isinstance(part, Match) else resolve(db, s, *part, tracks) for s, part in prepared
+        part if isinstance(part, Match) else resolve(db, s, *part, tracks, album=album) for s, part in prepared
     ]
 
 
@@ -276,7 +285,7 @@ def match(db, s):
     return match_batch(db, [s])[0]
 
 
-def resolve(db, s, rid, pid, bucket, tracks):
+def resolve(db, s, rid, pid, bucket, tracks, *, album=False):
     ranked = []
     conflicts = set()
     for candidate in bucket:
@@ -298,6 +307,13 @@ def resolve(db, s, rid, pid, bucket, tracks):
         confidence = 0
     works, credits = edges(db, chosen, confidence) if confidence or rid else ((), ())
     if not works and not credits:
+        # E1 discards the chosen RID on an empty projection. Keep denied
+        # or conflicting edges from being restored by album inheritance.
+        if album and db.execute(
+            "SELECT 1 FROM override_rule WHERE selector=? UNION ALL "
+            "SELECT 1 FROM work_recording WHERE rid=? LIMIT 1", (chosen, chosen)
+        ).fetchone():
+            return Match(scores=scores, reason="recording-rule")
         return Match(
             scores=scores,
             reason="review"

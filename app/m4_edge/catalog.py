@@ -384,7 +384,11 @@ class Session:
                 )
 
     def prepare(self, proof):
+        from app.sync_sources import CatalogDigest
+
         require(not self.manifest and proof.get("libraries"))
+        self.scan = proof.get("scan")
+        self.ingestion = CatalogDigest()
         self.save(proof=proof)
 
     def record_proof(self, proof, source_kind, capabilities, *, delta_checkpoint=None):
@@ -522,7 +526,13 @@ class Session:
             self.edges(db, edges)
 
     def apply_batch(self, batch):
+        from app.sync_sources import batch_digest
+
         require(not self.closed and not self.manifest)
+        if getattr(self, "scan", None):
+            batch_digest(batch, self.ingestion)
+            if batch.complete:
+                require(self.scan == self.ingestion.hexdigest())
         with self.backend.db(True) as db:
             for kind in KINDS:
                 for _ in self.store(db, kind, getattr(batch, kind + "s")):

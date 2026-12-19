@@ -223,6 +223,8 @@ class TombstoneStore:
         ).fetchone()
         if prior and prior[0] > item.seq:
             raise TombstoneUnavailable("sequence")
+        if prior and prior[0] == item.seq:
+            return
         db.execute("INSERT OR REPLACE INTO deletion_seq VALUES(?,?,?,?)", (*key, item.seq))
         db.execute(
             "INSERT OR REPLACE INTO catalog_deletion VALUES(?,?,?,?)",

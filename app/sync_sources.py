@@ -10,7 +10,7 @@ import tempfile
 import time
 import zlib
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -65,6 +65,34 @@ def batch_digest(batch, digest):
                           ("artist", batch.artists), ("edge", batch.artist_edges)):
         for record in records:
             digest.update(json.dumps((kind, asdict(record)), sort_keys=True).encode())
+
+
+class Inventory:
+    """Disk-backed distinct source identities, including non-public rows."""
+
+    def __init__(self, db):
+        self.db = db
+        db.execute("CREATE TABLE inventory(kind TEXT, id TEXT, library INTEGER, "
+                   "PRIMARY KEY(kind,id,library)) WITHOUT ROWID")
+
+    def add(self, kind, ident, library):
+        # Preserve unscoped records separately from any authorized library.
+        self.db.execute("INSERT OR IGNORE INTO inventory VALUES(?,?,?)",
+                        (kind, ident, library if library is not None else -1))
+
+    def summary(self, source_key, libraries):
+        counts = dict.fromkeys(("song", "album", "artist"), 0)
+        digest = CatalogDigest()
+        digest.update(json.dumps([source_key, sorted(libraries)]).encode())
+        previous = None
+        for kind, ident, library in self.db.execute(
+            "SELECT kind,id,library FROM inventory ORDER BY kind,id,library"
+        ):
+            if previous != (kind, ident):
+                counts[kind] += 1
+                previous = kind, ident
+            digest.update(json.dumps([kind, ident, library]).encode())
+        return counts, digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -387,27 +415,26 @@ class NavidromeApiSyncSource:
     async def refresh_proof(self, *, reprobe_libraries=False):
         # Hashes detect drift; only an authoritative total proves coverage.
         digest = CatalogDigest()
-        counts = dict.fromkeys(("song", "album", "artist"), 0)
         libraries = set()
-        last_ids = dict.fromkeys(counts)
         high = ""
         self._coverage_totals.clear()
-        async for batch in self.iter_full_batches():
-            batch_digest(batch, digest)
-            high = batch.checkpoint.get("updated_at", high)
-            for kind, records in (("song", batch.songs), ("album", batch.albums),
-                                  ("artist", batch.artists)):
-                for record in records:
-                    entity_id = getattr(record, kind + "_id")
-                    if entity_id != last_ids[kind]:
-                        counts[kind] += 1
-                        last_ids[kind] = entity_id
-                    if record.library_id is not None:
-                        libraries.add(record.library_id)
-        if reprobe_libraries:
-            self.authorized_libraries = await self._music_folders()
-        _, identity = self.delta_identity()
+        with closing(sqlite3.connect("")) as db:
+            inventory = Inventory(db)
+            async for batch in self.iter_full_batches():
+                batch_digest(batch, digest)
+                high = batch.checkpoint.get("updated_at", high)
+                for kind, records in (("song", batch.songs), ("album", batch.albums),
+                                      ("artist", batch.artists)):
+                    for record in records:
+                        inventory.add(kind, getattr(record, kind + "_id"), record.library_id)
+                        if record.library_id is not None:
+                            libraries.add(record.library_id)
+            if reprobe_libraries:
+                self.authorized_libraries = await self._music_folders()
+            _, identity = self.delta_identity()
+            counts, ids = inventory.summary(identity["source_key"], identity["libraries"])
         self._proof = {**identity,
+                       "inventory_digest": ids,
                        "observed_libraries": sorted(libraries),
                        "authoritative_counts": dict(self._coverage_totals),
                        "scan": digest.hexdigest(), "normalizer": NORMALIZER_VERSION,

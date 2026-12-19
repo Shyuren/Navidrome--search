@@ -10,6 +10,8 @@ KINDS = ("artists", "albums", "songs")
 
 
 def load_groups(paths):
+    from app.m4_sync.isolation import safe
+
     groups = {kind: {} for kind in (*KINDS, "song_queries")}
     for path in paths:
         with path.open(encoding="utf-8") as source:
@@ -25,6 +27,8 @@ def load_groups(paths):
                         or any(not isinstance(name, str) or not name.strip()
                                for name in alternatives)):
                     raise ValueError("Invalid alias entry")
+                if not safe(canonical) or not all(map(safe, alternatives)):
+                    continue
                 if kind == "song_queries":
                     if (len(canonical) > 256 or not 1 <= len(alternatives) <= 3
                             or any(len(name) > 256 for name in alternatives)):
@@ -59,7 +63,7 @@ def _lookup(groups):
     return lookup
 
 
-def bind_catalog_aliases(connection, catalog_version, custom_path=None):
+def bind_catalog_aliases(connection, catalog_version, custom_path=None, verified=()):
     """Bind dictionary proposals only after reconciling actual catalog names.
 
     Ambiguous same-name IDs stay pending. Work/meme entries remain directional;
@@ -120,6 +124,8 @@ def bind_catalog_aliases(connection, catalog_version, custom_path=None):
     for trigger, names in groups["song_queries"].items():
         for name in names:
             bind("song", (trigger,), targets("song", (name,)))
+    for kind, ident, aliases in verified:
+        bind(kind, aliases, {ident})
 
 
 class QueryAliases:

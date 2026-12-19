@@ -206,22 +206,26 @@ pub(super) fn validate(reader: &Reader) -> Result<(), Error> {
     {
         return Err(Error::Corrupt);
     }
-    let mut offsets = BTreeSet::new();
+    let offsets = crate::store::scratch()?;
+    sql(offsets.execute_batch("CREATE TABLE offsets(pos INTEGER PRIMARY KEY)"))?;
+    let mut insert = sql(offsets.prepare("INSERT INTO offsets VALUES(?)"))?;
+    let mut select = sql(offsets.prepare("SELECT 1 FROM offsets WHERE pos=?"))?;
+    let mut valid = |offset: u32| sql(select.exists([offset]));
     let mut p = 0;
     while p < reader.strings.len() {
         let header = u32_at(&reader.strings, p)?;
         if p >= PREFIX_REF as usize
             || header == 0
-            || (header & PREFIX_REF != 0 && !offsets.contains(&(header & !PREFIX_REF)))
+            || (header & PREFIX_REF != 0 && !valid(header & !PREFIX_REF)?)
         {
             return Err(Error::Corrupt);
         }
-        offsets.insert(p as u32);
+        sql(insert.execute([p as u32]))?;
         let (_, tail) = reader.string_parts(p)?;
         p += 4 + tail.len();
     }
     for p in (0..reader.keys.len()).step_by(4) {
-        if !offsets.contains(&u32_at(&reader.keys, p)?) {
+        if !valid(u32_at(&reader.keys, p)?)? {
             return Err(Error::Corrupt);
         }
     }
@@ -236,14 +240,14 @@ pub(super) fn validate(reader: &Reader) -> Result<(), Error> {
         }
     }
     for p in (0..reader.edges.len()).step_by(12) {
-        if !offsets.contains(&u32_at(&reader.edges, p + 4)?) {
+        if !valid(u32_at(&reader.edges, p + 4)?)? {
             return Err(Error::Corrupt);
         }
         candidate(reader, p)?;
     }
     for p in (0..reader.ambiguity.len()).step_by(4) {
         let id = u32_at(&reader.ambiguity, p)?;
-        if id < CONTEXT_ONLY && !offsets.contains(&id) {
+        if id < CONTEXT_ONLY && !valid(id)? {
             return Err(Error::Corrupt);
         }
     }

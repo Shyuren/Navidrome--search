@@ -262,37 +262,107 @@ const FORMAT: u8 = 4;
 const PREFIX_REF: u32 = 1 << 31;
 const SUFFIX: usize = 8;
 
-#[derive(Default)]
-struct StringTable {
-    bytes: Vec<u8>,
-    ids: BTreeMap<String, u32>,
-    anchors: BTreeMap<String, u32>,
+use rusqlite::{params, Connection, OptionalExtension};
+use std::io::{BufWriter, Write};
+fn sql<T>(result: rusqlite::Result<T>) -> Result<T, Error> {
+    result.map_err(|_| Error::Corrupt)
 }
-impl StringTable {
+fn output(path: &Path, name: &str) -> Result<BufWriter<fs::File>, Error> {
+    Ok(BufWriter::new(io(fs::File::create(path.join(name)))?))
+}
+struct StringTable<'db> {
+    db: &'db Connection,
+    bytes: BufWriter<fs::File>,
+    length: u32,
+}
+impl StringTable<'_> {
     fn intern(&mut self, value: &str) -> Result<u32, Error> {
-        if let Some(&offset) = self.ids.get(value) {
+        let mut select = sql(self
+            .db
+            .prepare_cached("SELECT pos FROM strings WHERE value=?"))?;
+        if let Some(offset) = sql(select.query_row([value], |row| row.get(0)).optional())? {
             return Ok(offset);
         }
-        if self.bytes.len() >= PREFIX_REF as usize || value.len() >= PREFIX_REF as usize {
+        let offset = self.length;
+        if offset >= PREFIX_REF || value.len() >= PREFIX_REF as usize {
             return Err(Error::Invalid);
         }
-        let offset = self.bytes.len() as u32;
         let mut header = value.len() as u32;
         let mut payload = value.as_bytes();
         if value.len() >= 24 && value.is_char_boundary(value.len() - SUFFIX) {
             let (prefix, suffix) = value.split_at(value.len() - SUFFIX);
-            if let Some(&anchor) = self.anchors.get(prefix) {
-                header = PREFIX_REF | anchor;
+            let mut anchor = sql(self
+                .db
+                .prepare_cached("SELECT pos FROM anchors WHERE prefix=?"))?;
+            if let Some(pos) = sql(anchor
+                .query_row([prefix], |row| row.get::<_, u32>(0))
+                .optional())?
+            {
+                header = PREFIX_REF | pos;
                 payload = suffix.as_bytes();
             } else {
-                self.anchors.insert(prefix.to_owned(), offset);
+                sql(
+                    sql(self.db.prepare_cached("INSERT INTO anchors VALUES(?,?)"))?
+                        .execute(params![prefix, offset]),
+                )?;
             }
         }
-        self.bytes.extend(header.to_le_bytes());
-        self.bytes.extend(payload);
-        self.ids.insert(value.to_owned(), offset);
+        io(self.bytes.write_all(&header.to_le_bytes()))?;
+        io(self.bytes.write_all(payload))?;
+        self.length = offset
+            .checked_add(4 + payload.len() as u32)
+            .ok_or(Error::Invalid)?;
+        sql(
+            sql(self.db.prepare_cached("INSERT INTO strings VALUES(?,?)"))?
+                .execute(params![value, offset]),
+        )?;
         Ok(offset)
     }
+}
+fn write_postings(db: &Connection, path: &Path) -> Result<(), Error> {
+    let mut touched = io(TermDictionaryBuilder::create(output(path, "touched.fst")?))?;
+    let mut select = sql(db.prepare("SELECT pk FROM touched ORDER BY pk"))?;
+    let mut cursor = sql(select.query([]))?;
+    while let Some(row) = sql(cursor.next())? {
+        io(touched.insert(sql(row.get::<_, String>(0))?, &TermInfo::default()))?;
+    }
+    io(io(touched.finish())?.flush())?;
+    let mut edges = output(path, "edges.bin")?;
+    let mut groups = io(TermDictionaryBuilder::create(output(path, "groups.fst")?))?;
+    let mut select=sql(db.prepare("SELECT label,confidence,ord,entity,code FROM postings ORDER BY label,confidence DESC,id,ord"))?;
+    let mut cursor = sql(select.query([]))?;
+    let mut current = String::new();
+    let mut start = 0;
+    let mut end = 0;
+    let mut emit = |key: &str, start: usize, end: usize| {
+        if start != end {
+            io(groups.insert(
+                key,
+                &TermInfo {
+                    doc_freq: u32::try_from(end - start).map_err(|_| Error::Invalid)?,
+                    postings_range: start..end,
+                    positions_range: 0..0,
+                },
+            ))?;
+        }
+        Ok::<_, Error>(())
+    };
+    while let Some(row) = sql(cursor.next())? {
+        let label: String = sql(row.get(0))?;
+        if current != label {
+            emit(&current, start, end)?;
+            current = label;
+            start = end;
+        }
+        io(edges.write_all(&sql(row.get::<_, u32>(2))?.to_le_bytes()))?;
+        io(edges.write_all(&sql(row.get::<_, u32>(3))?.to_le_bytes()))?;
+        io(edges.write_all(&[sql(row.get(4))?, 0]))?;
+        io(edges.write_all(&sql(row.get::<_, u16>(1))?.to_le_bytes()))?;
+        end += 12;
+    }
+    emit(&current, start, end)?;
+    io(io(groups.finish())?.flush())?;
+    io(edges.flush())
 }
 fn term(entity: u32, library: &str) -> String {
     format!("{entity:08x}:{library}")
@@ -338,23 +408,43 @@ fn build_segment(
     series: &[SeriesEdge],
     delta: bool,
 ) -> Result<(), Error> {
-    let families = families(aliases, series)?;
     if path.exists() {
         return Err(Error::Conflict);
     }
     io(fs::create_dir_all(path))?;
+    build_stream(path, identity, aliases, series, delta, |visit| {
+        rows.iter().try_for_each(visit)
+    })
+}
+pub(crate) fn build_stream(
+    path: &Path,
+    identity: &Identity,
+    aliases: &[Alias],
+    series: &[SeriesEdge],
+    delta: bool,
+    stream: impl FnOnce(&mut dyn FnMut(&BindingRow) -> Result<(), Error>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let families = families(aliases, series)?;
     let index = Index::create_in_dir(path, schema()).map_err(|_| Error::Corrupt)?;
     let s = index.schema();
     let f = |n| s.get_field(n).unwrap();
     let mut writer = index
         .writer_with_num_threads(1, 15_000_000)
         .map_err(|_| Error::Corrupt)?;
-    let mut strings = StringTable::default();
-    let mut keys = vec![];
-    type QualityRow = (u8, u16, String, u32, u32, u8);
-    let mut groups: BTreeMap<String, Vec<QualityRow>> = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    let mut touched = BTreeMap::new();
+    let db = crate::store::scratch()?;
+    sql(db.execute_batch("CREATE TABLE strings(value TEXT PRIMARY KEY,pos INTEGER) WITHOUT ROWID;
+        CREATE TABLE anchors(prefix TEXT PRIMARY KEY,pos INTEGER) WITHOUT ROWID;
+        CREATE TABLE touched(pk TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE postings(label TEXT,confidence INTEGER,id TEXT,ord INTEGER,entity INTEGER,code INTEGER,PRIMARY KEY(label,confidence DESC,id,ord)) WITHOUT ROWID;"))?;
+    let mut strings = StringTable {
+        db: &db,
+        bytes: output(path, "strings.bin")?,
+        length: 0,
+    };
+    let mut keys = output(path, "keys.bin")?;
+    let mut next_ord = 0u32;
+    let mut touch = sql(db.prepare("INSERT OR IGNORE INTO touched VALUES(?)"))?;
+    let mut post = sql(db.prepare("INSERT INTO postings VALUES(?,?,?,?,?,?)"))?;
     let mut entity_kinds: BTreeMap<String, String> = BTreeMap::new();
     for alias in aliases {
         if let Some(previous) = entity_kinds.insert(alias.entity_id.clone(), alias.kind.clone()) {
@@ -363,29 +453,29 @@ fn build_segment(
             }
         }
     }
-    for row in rows {
+    stream(&mut |row| {
         if row.edges.is_empty() && !delta {
-            continue;
+            return Ok(());
         }
         if (row.instance != identity.instance && row.instance != row.key.id)
             || row.key.kind != Kind::Song
             || row.key.id.is_empty()
             || row.library.is_empty()
-            || !seen.insert((&row.key.id, &row.library))
+            || sql(touch.execute([crate::index::pk(&row.key, &row.library)]))? != 1
         {
             return Err(Error::Invalid);
         }
-        touched.insert(crate::index::pk(&row.key, &row.library), (0, 0));
         if row.edges.is_empty() {
-            continue;
+            return Ok(());
         }
-        let ord = u32::try_from(keys.len() / 12).map_err(|_| Error::Invalid)?;
+        let ord = next_ord;
+        next_ord = next_ord.checked_add(1).ok_or(Error::Invalid)?;
         let mut d = TantivyDocument::default();
         d.add_text(f("pk"), crate::index::pk(&row.key, &row.library));
         d.add_text(f("lib"), &row.library);
         d.add_u64(f("ord"), ord as u64);
         for value in [&row.key.id, &row.library, &row.instance] {
-            keys.extend(strings.intern(value)?.to_le_bytes());
+            io(keys.write_all(&strings.intern(value)?.to_le_bytes()))?;
         }
         let mut unique = BTreeSet::new();
         for edge in &row.edges {
@@ -407,40 +497,22 @@ fn build_segment(
             let entity = strings.intern(&edge.entity_id)?;
             let c = code(edge);
             d.add_text(f("entity"), format!("{c}:{}", edge.entity_id));
-            groups
-                .entry(format!("{}:{c:02}", term(entity, &row.library)))
-                .or_default()
-                .push((
-                    layer(c),
-                    edge.confidence,
-                    row.key.id.clone(),
-                    ord,
-                    entity,
-                    c,
-                ));
+            sql(post.execute(params![
+                format!("{}:{c:02}", term(entity, &row.library)),
+                edge.confidence,
+                row.key.id,
+                ord,
+                entity,
+                c
+            ]))?;
         }
         writer.add_document(d).map_err(|_| Error::Corrupt)?;
-    }
+        Ok(())
+    })?;
+    io(keys.flush())?;
     writer.commit().map_err(|_| Error::Corrupt)?;
     writer.wait_merging_threads().map_err(|_| Error::Corrupt)?;
-    let mut entries = vec![];
-    let mut ranges = BTreeMap::new();
-    for (key, mut group) in groups {
-        group.sort_by(|a, b| {
-            (a.0, std::cmp::Reverse(a.1), &a.2, a.5).cmp(&(b.0, std::cmp::Reverse(b.1), &b.2, b.5))
-        });
-        let start = entries.len();
-        for (_, conf, _, ord, entity, c) in group {
-            entries.extend(ord.to_le_bytes());
-            entries.extend(entity.to_le_bytes());
-            entries.push(c);
-            entries.push(0);
-            entries.extend(conf.to_le_bytes());
-        }
-        ranges.insert(key, (start, entries.len()));
-    }
-    dictionary(&path.join("groups.fst"), ranges)?;
-    dictionary(&path.join("touched.fst"), touched)?;
+    write_postings(&db, path)?;
     let mut names: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     let mut reviewed = BTreeMap::new();
     let mut contextual = BTreeSet::new();
@@ -501,14 +573,8 @@ fn build_segment(
         ranges.insert(name, (start, ambiguity.len()));
     }
     dictionary(&path.join("aliases.fst"), ranges)?;
-    for (name, bytes) in [
-        ("strings.bin", strings.bytes),
-        ("keys.bin", keys),
-        ("edges.bin", entries),
-        ("ambiguity.bin", ambiguity),
-    ] {
-        io(fs::write(path.join(name), bytes))?;
-    }
+    io(strings.bytes.flush())?;
+    io(fs::write(path.join("ambiguity.bin"), ambiguity))?;
     let mut files = BTreeMap::new();
     for entry in io(fs::read_dir(path))? {
         let entry = io(entry)?;

@@ -942,10 +942,22 @@ class _SQLiteBuildSession:
         connection.execute("""INSERT INTO posting_stat SELECT t.token,count(*)
             FROM changed_token t CROSS JOIN short_posting s ON s.token=t.token GROUP BY t.token""")
 
+    def set_projection(self, projection):
+        self._projection = projection
+
     def reconcile(self, custom_aliases_path=None):
         from app.query_aliases import bind_catalog_aliases
 
         with self._transaction() as connection:
+            projection = getattr(self, "_projection", None)
+            verified = []
+            if projection:
+                verified = [(kind, ident, names) for (_, kind, ident), names
+                            in projection.aliases.items()]
+                for _, kind, ident in projection.hidden:
+                    if kind == "album":
+                        connection.execute("UPDATE catalog_entity SET album_id=NULL WHERE album_id=?",
+                                           (ident,))
             if connection.execute("""SELECT 1 FROM pending_edge p
                 LEFT JOIN catalog_entity a ON a.kind='artist' AND a.upstream_id=p.artist_id
                 LEFT JOIN catalog_entity e ON e.kind=p.entity_kind AND e.upstream_id=p.entity_id
@@ -956,7 +968,7 @@ class _SQLiteBuildSession:
                 WHERE s.kind='song' AND s.album_id IS NOT NULL AND a.pk IS NULL LIMIT 1
                 """).fetchone():
                 raise ValueError("Source contains unresolved required album relations")
-            bind_catalog_aliases(connection, self._generation_id, custom_aliases_path)
+            bind_catalog_aliases(connection, self._generation_id, custom_aliases_path, verified)
             connection.execute("DELETE FROM lexeme_stat")
             connection.execute("""INSERT INTO lexeme_stat SELECT l.pk,
                 (SELECT count(*) FROM entity_lexeme e WHERE e.lexeme_id=l.pk),

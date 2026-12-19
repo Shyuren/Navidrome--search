@@ -149,7 +149,24 @@ def parse(method, path, query_bytes, headers, body):
         return Error()
 
 
-def decode(wire, *, budget=None):
+# Navidrome 10114574 ArtistID3, AlbumID3 and Child. replayGain is singular.
+_XML_ARRAYS = {
+    'artist': {'album', 'roles'},
+    'album': {'song', 'genres', 'discTitles', 'releaseTypes', 'recordLabels', 'moods', 'artists'},
+    'song': {'isrc', 'genres', 'moods', 'artists', 'albumArtists', 'contributors',
+             'groupings', 'works', 'movements'},
+}
+_XML_STRINGS = {'roles', 'releaseTypes', 'moods', 'isrc', 'groupings'}
+
+
+def decode_objects(wire, *, budget=None):
+    """Decode stock get* responses without broadening auth or batch envelopes."""
+    if wire.status != 200:
+        raise ValueError('Upstream status')
+    return decode(wire, budget=budget, objects=True)
+
+
+def decode(wire, *, budget=None, objects=False):
     budget = budget or decode_budget.get() or DecodeBudget()
     data = wire.body
     encoding = dict(wire.headers).get(b'content-encoding', b'').lower()
@@ -196,11 +213,21 @@ def decode(wire, *, budget=None):
         def convert(node, level=0):
             if level > 32 or 'XInclude' in node.tag:
                 raise ValueError('XML structure')
+            parent = node.tag.rsplit('}', 1)[-1]
+            if objects and parent == 'musicFolderId' and not node.attrib and not len(node):
+                return node.text or ''
             result = dict(node.attrib)
             for child in node:
                 key = child.tag.rsplit('}', 1)[-1]
                 item = convert(child, level+1)
-                if key == 'musicFolder':
+                repeated = objects and key in _XML_ARRAYS.get(parent, ())
+                if repeated and key in _XML_STRINGS:
+                    if child.attrib or len(child):
+                        raise ValueError('Invalid XML text item')
+                    item = child.text or ''
+                if repeated or (not objects and parent == 'musicFolders' and key == 'musicFolder'):
+                    if key in node.attrib:
+                        raise ValueError('Duplicate XML attribute')
                     result.setdefault(key, []).append(item)
                 else:
                     if key in result:
@@ -235,7 +262,11 @@ def serialize(meta, group, fmt, tags=None):
                     add(ET.SubElement(parent, key), value)
                 elif isinstance(value, list):
                     for item in value:
-                        add(ET.SubElement(parent, (tags or {}).get(key, key)), item)
+                        child = ET.SubElement(parent, (tags or {}).get(key, key))
+                        if key in _XML_STRINGS and isinstance(item, str):
+                            child.text = item
+                        else:
+                            add(child, item)
                 else:
                     parent.set(key, text(value))
         add(node, root)

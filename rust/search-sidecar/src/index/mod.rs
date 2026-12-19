@@ -231,90 +231,17 @@ pub(crate) fn update(
         ));
     }
     for doc in &docs {
-        let key = pk(&doc.key, &doc.library);
-        let mut d = TantivyDocument::new();
-        let f = |n| s.get_field(n).unwrap();
-        for (n, v) in [
-            ("pk", key.as_str()),
-            ("kind", kind(doc.key.kind)),
-            ("library", &doc.library),
-            ("id", &doc.key.id),
-            ("instance", &doc.instance),
-        ] {
-            d.add_text(f(n), v)
-        }
-        for (n, v) in [("mbid", &doc.mbid), ("isrc", &doc.isrc)] {
-            if let Some(v) = v {
-                d.add_text(f(n), v)
-            }
-        }
-        d.add_text(f("entity"), pk(&doc.key, ""));
-        for name in owner_terms(doc) {
-            d.add_text(f("owner_term"), name);
-        }
-        for g in &doc.genres {
-            d.add_text(f("genre"), g)
-        }
-        if let Some(v) = doc.year {
-            d.add_u64(f("year"), v)
-        }
-        if let Some(v) = doc.duration_ms {
-            d.add_u64(f("duration_ms"), v)
-        }
-        d.add_u64(f("version"), doc.version as u64);
-        let mut roles = 0;
-        let mut related = vec![];
-        for (i, e) in doc.edges.iter().enumerate() {
-            let target = pk(&e.to, &doc.library);
-            d.add_text(f("dependent"), &target);
-            d.add_text(
-                f("relation"),
-                format!("{}:{}{}", e.relation.len(), e.relation, target),
-            );
-            roles |= 1 << e.role as u64;
-            if !valid_edge(doc.key.kind, e) {
-                continue;
-            }
-            if let Some((instance, a, bound)) = names.get(&target) {
-                if **instance != doc.instance {
-                    continue;
-                }
-                push(
-                    &mut d,
-                    f("related"),
-                    keys(a).into_iter().chain(bound.iter().flat_map(keys)),
-                );
-                related.push((
-                    i,
-                    a.original.clone(),
-                    bound.iter().map(|v| v.original.clone()).collect(),
-                ));
-            }
-        }
-        d.add_u64(f("roles"), roles);
         let (name, aliases) = names
-            .get(&key)
-            .map(|(_, a, b)| (a.clone(), b.clone()))
+            .get(&pk(&doc.key, &doc.library))
+            .map(|(_, name, aliases)| (name.clone(), aliases.clone()))
             .unwrap_or_else(|| (analyze(&doc.name), bind(doc)));
-        index_name(&mut d, &s, &name);
-        for alias in &aliases {
-            let c = short(&compact(&alias.simple));
-            push(
-                &mut d,
-                f("alias"),
-                keys(alias).into_iter().chain(prefixes(&c)),
-            );
-        }
-        let record = Record {
-            doc: doc.clone(),
-            name,
-            aliases,
-            related,
-        };
-        d.add_bytes(
-            f("record"),
-            &serde_json::to_vec(&record).map_err(|_| Error::Schema)?,
-        );
+        let d = encode(&s, doc, name, aliases, |key, library| {
+            Ok(names
+                .get(&pk(key, library))
+                .map(|(instance, name, aliases)| {
+                    ((*instance).clone(), name.clone(), aliases.clone())
+                }))
+        })?;
         writer.add_document(d).map_err(|_| Error::Corrupt)?;
     }
     let mut commit = writer.prepare_commit().map_err(|_| Error::Corrupt)?;
@@ -324,6 +251,275 @@ pub(crate) fn update(
     commit.commit().map_err(|_| Error::Corrupt)?;
     writer.wait_merging_threads().map_err(|_| Error::Corrupt)?;
     Ok(())
+}
+
+type Joined = (String, Analysis, Vec<Analysis>);
+fn encode(
+    s: &Schema,
+    doc: &Doc,
+    name: Analysis,
+    aliases: Vec<Analysis>,
+    mut lookup: impl FnMut(&Key, &str) -> Result<Option<Joined>, Error>,
+) -> Result<TantivyDocument, Error> {
+    let key = pk(&doc.key, &doc.library);
+    let mut d = TantivyDocument::new();
+    let f = |n| s.get_field(n).unwrap();
+    for (n, v) in [
+        ("pk", key.as_str()),
+        ("kind", kind(doc.key.kind)),
+        ("library", &doc.library),
+        ("id", &doc.key.id),
+        ("instance", &doc.instance),
+    ] {
+        d.add_text(f(n), v)
+    }
+    for (n, v) in [("mbid", &doc.mbid), ("isrc", &doc.isrc)] {
+        if let Some(v) = v {
+            d.add_text(f(n), v)
+        }
+    }
+    d.add_text(f("entity"), pk(&doc.key, ""));
+    for name in owner_terms(doc) {
+        d.add_text(f("owner_term"), name);
+    }
+    for g in &doc.genres {
+        d.add_text(f("genre"), g)
+    }
+    if let Some(v) = doc.year {
+        d.add_u64(f("year"), v)
+    }
+    if let Some(v) = doc.duration_ms {
+        d.add_u64(f("duration_ms"), v)
+    }
+    d.add_u64(f("version"), doc.version as u64);
+    let mut roles = 0;
+    let mut related = vec![];
+    for (i, e) in doc.edges.iter().enumerate() {
+        let target = pk(&e.to, &doc.library);
+        d.add_text(f("dependent"), &target);
+        d.add_text(
+            f("relation"),
+            format!("{}:{}{}", e.relation.len(), e.relation, target),
+        );
+        roles |= 1 << e.role as u64;
+        if !valid_edge(doc.key.kind, e) {
+            continue;
+        }
+        if let Some((instance, a, bound)) = lookup(&e.to, &doc.library)? {
+            if instance != doc.instance {
+                continue;
+            }
+            push(
+                &mut d,
+                f("related"),
+                keys(&a).into_iter().chain(bound.iter().flat_map(keys)),
+            );
+            related.push((
+                i,
+                a.original.clone(),
+                bound.iter().map(|v| v.original.clone()).collect(),
+            ));
+        }
+    }
+    d.add_u64(f("roles"), roles);
+    index_name(&mut d, s, &name);
+    for alias in &aliases {
+        let c = short(&compact(&alias.simple));
+        push(
+            &mut d,
+            f("alias"),
+            keys(alias).into_iter().chain(prefixes(&c)),
+        );
+    }
+    let record = Record {
+        doc: doc.clone(),
+        name,
+        aliases,
+        related,
+    };
+    d.add_bytes(
+        f("record"),
+        &serde_json::to_vec(&record).map_err(|_| Error::Schema)?,
+    );
+    Ok(d)
+}
+use rusqlite::{params, Connection};
+fn sql_error(_: rusqlite::Error) -> Error {
+    Error::Corrupt
+}
+
+pub(crate) struct Spool(Connection);
+impl Spool {
+    pub(crate) fn new() -> Result<Self, Error> {
+        let db = crate::store::scratch()?;
+        db.execute_batch("CREATE TABLE docs(id TEXT,kind TEXT,lib TEXT,instance TEXT,body BLOB,aliases INTEGER,PRIMARY KEY(id,kind,lib)) WITHOUT ROWID;
+            CREATE TABLE owners(kind TEXT,name TEXT,id TEXT,PRIMARY KEY(kind,name)) WITHOUT ROWID;").map_err(sql_error)?;
+        Ok(Self(db))
+    }
+    pub(crate) fn insert(&self, doc: &Doc) -> Result<(), Error> {
+        let mut insert = self
+            .0
+            .prepare_cached("INSERT INTO docs VALUES(?,?,?,?,?,?)")
+            .map_err(sql_error)?;
+        insert
+            .execute(params![
+                doc.key.id,
+                kind(doc.key.kind),
+                doc.library,
+                doc.instance,
+                serde_json::to_vec(doc).map_err(|_| Error::Schema)?,
+                !doc.aliases.is_empty()
+            ])
+            .map_err(|err| {
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+                    Error::Conflict
+                } else {
+                    Error::Corrupt
+                }
+            })?;
+        Ok(())
+    }
+    pub(crate) fn remove(&self, key: &Key, instance: &str) -> Result<(), Error> {
+        self.0
+            .prepare_cached("DELETE FROM docs WHERE id=?1 AND kind=?2 AND (?3='' OR instance=?3)")
+            .map_err(sql_error)?
+            .execute(params![key.id, kind(key.kind), instance])
+            .map_err(sql_error)?;
+        Ok(())
+    }
+    pub(crate) fn visit(
+        &self,
+        mut visit: impl FnMut(Doc) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut query = self
+            .0
+            .prepare("SELECT body FROM docs ORDER BY id,kind,lib")
+            .map_err(sql_error)?;
+        let mut rows = query.query([]).map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            visit(
+                serde_json::from_slice(
+                    row.get_ref(0)
+                        .map_err(sql_error)?
+                        .as_blob()
+                        .map_err(|_| Error::Corrupt)?,
+                )
+                .map_err(|_| Error::Corrupt)?,
+            )?;
+        }
+        Ok(())
+    }
+    pub(crate) fn validate(&self, expected: &[u64]) -> Result<(), Error> {
+        let mut counts = [0u64; 3];
+        let mut select = self
+            .0
+            .prepare("SELECT DISTINCT kind FROM docs WHERE aliases")
+            .map_err(sql_error)?;
+        let kinds = select
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_error)?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(sql_error)?;
+        let mut owner=self.0.prepare("INSERT INTO owners VALUES(?,?,?) ON CONFLICT(kind,name) DO UPDATE SET id=NULL WHERE id<>excluded.id").map_err(sql_error)?;
+        let mut exists = self
+            .0
+            .prepare("SELECT 1 FROM docs WHERE id=? AND kind=? AND lib=?")
+            .map_err(sql_error)?;
+        self.visit(|doc| {
+            counts[doc.key.kind as usize] += 1;
+            for edge in &doc.edges {
+                if !exists
+                    .exists(params![edge.to.id, kind(edge.to.kind), doc.library])
+                    .map_err(sql_error)?
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+            if kinds.contains(kind(doc.key.kind)) {
+                for name in std::iter::once(&doc.name).chain(&doc.aliases) {
+                    owner
+                        .execute(params![kind(doc.key.kind), normalized(name), doc.key.id])
+                        .map_err(sql_error)?;
+                }
+            }
+            Ok(())
+        })?;
+        if counts != expected {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    fn bind(&self, doc: &Doc) -> Result<Vec<Analysis>, Error> {
+        if doc.aliases.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut query = self
+            .0
+            .prepare_cached("SELECT 1 FROM owners WHERE kind=? AND name=? AND id=?")
+            .map_err(sql_error)?;
+        let mut unique = |name: &str| {
+            query
+                .exists(params![kind(doc.key.kind), name, doc.key.id])
+                .map_err(sql_error)
+        };
+        let mut aliases = vec![];
+        if unique(&normalized(&doc.name))? {
+            let mut seen = HashSet::new();
+            for alias in &doc.aliases {
+                let analysis = analyze(alias);
+                if unique(&analysis.original)? && seen.insert(analysis.original.clone()) {
+                    aliases.push(analysis)
+                }
+            }
+        }
+        Ok(aliases)
+    }
+    pub(crate) fn build(&self, path: &Path) -> Result<(), Error> {
+        let index = Index::create_in_dir(path, schema()).map_err(|_| Error::Corrupt)?;
+        let schema = index.schema();
+        let mut writer = index
+            .writer_with_num_threads(1, 64 * 1024 * 1024)
+            .map_err(|_| Error::Unready)?;
+        let mut cache = HashMap::<String, Joined>::new();
+        let mut target = self
+            .0
+            .prepare("SELECT body FROM docs WHERE id=? AND kind=? AND lib=?")
+            .map_err(sql_error)?;
+        self.visit(|doc| {
+            let encoded = encode(
+                &schema,
+                &doc,
+                analyze(&doc.name),
+                self.bind(&doc)?,
+                |key, library| {
+                    let primary = pk(key, library);
+                    if let Some(value) = cache.get(&primary) {
+                        return Ok(Some(value.clone()));
+                    }
+                    let bytes: Vec<u8> = target
+                        .query_row(params![key.id, kind(key.kind), library], |row| row.get(0))
+                        .map_err(sql_error)?;
+                    let related: Doc =
+                        serde_json::from_slice(&bytes).map_err(|_| Error::Corrupt)?;
+                    let value = (
+                        related.instance.clone(),
+                        analyze(&related.name),
+                        self.bind(&related)?,
+                    );
+                    if cache.len() >= 128 {
+                        cache.clear()
+                    }
+                    cache.insert(primary, value.clone());
+                    Ok(Some(value))
+                },
+            )?;
+            writer.add_document(encoded).map_err(|_| Error::Corrupt)?;
+            Ok(())
+        })?;
+        writer.commit().map_err(|_| Error::Corrupt)?;
+        writer.wait_merging_threads().map_err(|_| Error::Corrupt)?;
+        sync_index(path)
+    }
 }
 
 use std::path::Path;

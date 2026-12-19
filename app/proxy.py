@@ -394,22 +394,23 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                           settings.ai_alias_api_key, settings.ai_alias_extra_headers_json,
                           settings.ai_alias_extra_body_json, *settings.ai_alias_extra_body_secrets,
                           *settings.ai_alias_extra_headers.values())
-    indexer = indexer or SearchIndexer(settings.navidrome_url, settings.navidrome_user,
-                                       settings.navidrome_password,
-                                       refresh_interval=settings.index_refresh_seconds,
-                                       custom_aliases_path=settings.custom_aliases_path,
-                                       db_path=settings.index_db_path,
-                                       max_query_variants=settings.max_query_variants,
-                                       page_size=settings.sync_page_size,
-                                       page_delay_ms=settings.sync_page_delay_ms,
-                                       full_reconcile_hours=settings.full_reconcile_hours,
-                                       navidrome_db_path=settings.navidrome_db_path)
     sidecar = settings.search_backend == "tantivy_sidecar"
     if sidecar:
+        indexer = None
         edge_reader = create_search_backend(settings)
         native_backend = subsonic_reader = edge_reader
         edge_reader.epoch = lambda: getattr(app.state, "m3_epoch", None)
     else:
+        indexer = indexer or SearchIndexer(settings.navidrome_url, settings.navidrome_user,
+                                           settings.navidrome_password,
+                                           refresh_interval=settings.index_refresh_seconds,
+                                           custom_aliases_path=settings.custom_aliases_path,
+                                           db_path=settings.index_db_path,
+                                           max_query_variants=settings.max_query_variants,
+                                           page_size=settings.sync_page_size,
+                                           page_delay_ms=settings.sync_page_delay_ms,
+                                           full_reconcile_hours=settings.full_reconcile_hours,
+                                           navidrome_db_path=settings.navidrome_db_path)
         native_backend = (indexer if hasattr(indexer, "search_ids") else
                           create_search_backend(settings)) if settings.native_search_mode == "ids" else None
         subsonic_reader = (native_backend or (indexer if hasattr(indexer, "search_ids") else
@@ -646,6 +647,35 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         response.raw_headers = clean_headers(upstream.headers.raw)
         return response
 
+    async def search_response(upstream, deadline):
+        if not sidecar or upstream.status_code != 200:
+            return stream_response(upstream, deadline)
+        from app.m4_edge.wire import has_credentials
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                data = await buffered(upstream)
+            text = data.decode()
+            if has_credentials(text):
+                return Response(status_code=503)
+            if text.lstrip().startswith(("{", "[")):
+                text = json.dumps(json.loads(text), ensure_ascii=False)
+            elif text.lstrip().startswith("<"):
+                from defusedxml.ElementTree import fromstring
+
+                root = fromstring(data)
+                text = " ".join(part for node in root.iter()
+                                for part in (node.text or "", *node.attrib.values()))
+            if has_credentials(text):
+                return Response(status_code=503)
+        except (ValueError, TimeoutError, httpx.HTTPError):
+            return Response(status_code=503)
+        response = Response(data, status_code=upstream.status_code)
+        response.raw_headers = [(key, value) for key, value in clean_headers(upstream.headers.raw)
+                                if key.lower() not in {b"content-length", b"content-encoding"}]
+        response.raw_headers.append((b"content-length", str(len(data)).encode()))
+        return response
+
     async def buffered(upstream):
         try:
             data = bytearray()
@@ -772,7 +802,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                     upstream = await send(request, query=rewritten, body=body, search=True)
             except (httpx.HTTPError, TimeoutError):
                 return Response("Upstream unavailable", status_code=502)
-            return stream_response(upstream, deadline)
+            return await search_response(upstream, deadline)
 
         if spec is None or expansion_slots.locked():
             return await fallback_native()
@@ -991,7 +1021,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                 upstream = await send(request, body=body, search=True)
         except (httpx.HTTPError, TimeoutError):
             return Response("Upstream unavailable", status_code=502)
-        return stream_response(upstream, deadline)
+        return await search_response(upstream, deadline)
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"])
     async def proxy(request: Request, path: str):

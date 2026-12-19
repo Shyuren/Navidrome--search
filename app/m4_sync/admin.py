@@ -8,11 +8,30 @@ import secrets
 import socket
 import struct
 
+from app.m4_edge.schema import ERRORS, ROUTES
+
 from .docs import MAX_PART_BYTES, encode, unsigned, valid_text
 
 
 class CoordinatorUnready(RuntimeError):
-    pass
+    status_code = None
+
+
+class CoordinatorBusy(CoordinatorUnready):
+    status_code = 429
+
+
+class CoordinatorRejected(RuntimeError):
+    def __init__(self, op, status_code, error, request_id, *, part=None, row_index=None, field=None):
+        self.op = op
+        self.status_code = status_code
+        self.error = error
+        self.request_id = request_id
+        self.part = part if unsigned(part) else None
+        self.row_index = row_index
+        self.field = field
+        details = (f"{key}={value}" for key, value in vars(self).items() if value is not None)
+        super().__init__(" ".join(details))
 
 
 class CoordinatorConflict(RuntimeError):
@@ -57,6 +76,8 @@ class Admin:
         self.uid = os.getuid() if uid is None else uid
 
     def call(self, op, body):
+        if op not in ROUTES or ROUTES[op][0] != "admin":
+            raise ValueError("operation")
         rid = secrets.token_hex(16)
         raw = encode(dict(v=1, rid=rid, budget_ms=5000, **body))
         if len(raw) > (MAX_PART_BYTES if op in ("batch", "delta") else 32768):
@@ -96,8 +117,25 @@ class Admin:
                         not isinstance(data, dict)
                         or type(data.get("v")) is not int
                         or data.pop("v") != 1
-                        or data.pop("rid", None) != rid
+                        or "rid" not in data
                     ):
+                        raise CoordinatorUnready
+                    reply_id = data.pop("rid")
+                    if reply_id is not None and reply_id != rid:
+                        raise CoordinatorUnready
+                    error = data.get("error")
+                    if (
+                        set(data) == {"error"}
+                        and isinstance(error, str)
+                        and ERRORS.get(error) == response.status
+                    ):
+                        if response.status in (400, 403, 413, 422):
+                            raise CoordinatorRejected(
+                                op, response.status, error, rid, part=body.get("part")
+                            )
+                        if response.status == 429:
+                            raise CoordinatorBusy
+                    if reply_id != rid:
                         raise CoordinatorUnready
                     if response.status == 409 and data in (
                         {"error": "stale"},
@@ -107,8 +145,8 @@ class Admin:
                     if response.status != 200:
                         raise CoordinatorUnready
                     return validate_reply(op, data)
-        except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
-            raise CoordinatorUnready from exc
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            raise CoordinatorUnready from None
 
 
 def wire_seq(local):

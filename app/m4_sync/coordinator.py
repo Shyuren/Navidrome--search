@@ -11,6 +11,7 @@ from app.m4_edge.schema import SCHEMA
 from .admin import (
     Admin,
     CoordinatorConflict,
+    CoordinatorRejected,
     CoordinatorUnready,
     SequenceGap,
     active_revision,
@@ -23,6 +24,7 @@ from .docs import (
     ProjectionRefused,
     canonical_doc,
     chain_digest,
+    edge_budget,
     encode,
     iter_parts,
     unsigned,
@@ -57,7 +59,7 @@ def check_events(events, start):
 class EventLog:
     """The named log binds a journal UUID to the source DB, never a second WAL."""
 
-    def __init__(self, path, *, store=None, instance_key=None, owner=None):
+    def __init__(self, path, *, store=None, instance_key=None, owner=None, source_identity=None):
         self.path = Path(path).absolute()
         self.directory = self.path.parent
         if self.path.is_symlink():
@@ -70,6 +72,7 @@ class EventLog:
             raise CoordinatorUnready
         self.instance = instance_key or self.store.identity[1]
         self.owner = owner
+        self.source_identity = source_identity
         with PublishLock(self.directory):
             if fresh:
                 token = secrets.token_hex(32)
@@ -99,6 +102,18 @@ class EventLog:
                 write=True,
             )
             token = json.loads(self.path.read_bytes())
+            self.store.run(lambda db, epoch: db.execute(
+                "CREATE TABLE IF NOT EXISTS source_manifest(gen TEXT PRIMARY KEY, data BLOB, "
+                "digest TEXT, chain TEXT, blocked INTEGER NOT NULL)"), write=True)
+            if source_identity is not None:
+                from .owner import OwnerChanged, owner_fingerprint
+
+                try:
+                    bound = owner_fingerprint(source_identity, self.instance)
+                except OwnerChanged:
+                    raise CoordinatorUnready from None
+                if not owner or bound != owner:
+                    raise CoordinatorUnready
             if not hex64(token) or self.store.run(
                 lambda db, e: db.execute("SELECT token,instance,owner FROM journal").fetchall()
             ) != [(token, self.instance, owner)]:
@@ -110,6 +125,109 @@ class EventLog:
                 != self.next_seq
             ):
                 raise SequenceGap
+
+    def manifest(self, gen):
+        row = self.store.run(lambda db, epoch: db.execute(
+            "SELECT data,digest,chain FROM source_manifest WHERE gen=?", (gen,)).fetchone())
+        if row is None:
+            return None
+        if not row[0] or sha256(row[0]).hexdigest() != row[1]:
+            raise CoordinatorUnready
+        return json.loads(row[0]), row[2]
+
+    def start_scan(self, gen):
+        self.store.run(lambda db, epoch: db.execute(
+            "INSERT INTO source_manifest(gen,blocked) VALUES(?,1) "
+            "ON CONFLICT(gen) DO UPDATE SET blocked=1,chain=NULL", (gen,)), write=True)
+
+    def save_scan(self, build, manifest):
+        def save(db, epoch):
+            data = json.dumps(dict(manifest, owner=self.owner, generation=build.generation,
+                                   tx=build.tx, epoch=epoch, base=build.base_seq),
+                              sort_keys=True, separators=(",", ":")).encode()
+            if not db.execute("UPDATE source_manifest SET data=?,digest=? WHERE gen=? "
+                              "AND (data IS NULL OR data=?)",
+                              (data, sha256(data).hexdigest(), build.generation, data)).rowcount:
+                raise CoordinatorConflict
+
+        self.store.run(save, write=True)
+
+    def finish_abort(self, build, reply, source_key):
+        """Atomically settle this v1 intent and only its own scan block."""
+
+        def save(db, epoch):
+            prior = db.execute(
+                "SELECT body,reply FROM writes WHERE gen=? AND op='abort'", (build.generation,)
+            ).fetchone()
+            if prior is not None:
+                if prior[0] != encode({"tx": build.tx}):
+                    raise CoordinatorConflict
+                if prior[1] is not None and prior[1] != encode(reply):
+                    raise CoordinatorUnready
+            scan = db.execute(
+                "SELECT data,digest,chain FROM source_manifest WHERE gen=? AND blocked=1",
+                (build.generation,),
+            ).fetchone()
+            # Never re-stamp a committed abort or invalidate an already published generation.
+            if scan is not None and prior is None and db.execute(
+                "SELECT 1 FROM writes WHERE gen=? AND op IN ('abort','publish') "
+                "AND reply IS NOT NULL", (build.generation,)
+            ).fetchone() is not None:
+                raise CoordinatorConflict
+            if scan is not None and scan[2] is not None and scan[0] is not None:
+                data = json.loads(scan[0])
+                proof = data.get("proof", {})
+                owner = self.owner or data.get("owner")
+                hashes = [json.loads(raw)["sha256"] for (raw,) in
+                    db.execute("SELECT body FROM writes WHERE gen=? AND op='batch' "
+                               "AND reply IS NOT NULL ORDER BY id", (build.generation,))]
+                if chain_digest(hashes) != scan[2]:
+                    raise CoordinatorUnready
+                data = dict(data, epoch=epoch)
+                if (
+                    not scan[1]
+                    or sha256(scan[0]).hexdigest() != scan[1]
+                    or not hex64(owner)
+                    or data.get("owner") != owner
+                    or data.get("generation") != build.generation
+                    or data.get("tx") != build.tx
+                    or data.get("base") != build.base_seq
+                    or data.get("source_key", proof.get("source_key")) != source_key
+                    or proof.get("source_key", source_key) != source_key
+                    or not isinstance(proof.get("scan"), str)
+                    or not hex64(proof["scan"])
+                    or scan[2] != chain_digest(hashes)
+                ):
+                    raise CoordinatorUnready
+            else:
+                data = dict(owner=self.owner, generation=build.generation,
+                            tx=build.tx, epoch=epoch, base=build.base_seq,
+                            source_key=source_key)
+            data = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+            db.execute(
+                "INSERT OR REPLACE INTO writes(gen,op,k,body,reply) VALUES(?,'abort','0',?,?)",
+                (build.generation, encode({"tx": build.tx}), encode(reply)),
+            )
+            db.execute(
+                "UPDATE source_manifest SET data=?,digest=?,blocked=0 WHERE gen=? AND blocked=1",
+                (data, sha256(data).hexdigest(), build.generation),
+            )
+            # The per-intent fence is idempotent; redoing settlement must not advance epoch.
+            if prior is None or db.execute(
+                "SELECT 1 FROM catalog_deletion WHERE kind='abort' AND entity_id=? "
+                "AND instance_key=?", (build.generation, self.instance)
+            ).fetchone() is None:
+                db.execute(
+                    "INSERT OR REPLACE INTO catalog_deletion VALUES(?,?,?,?)",
+                    ("abort", build.generation, epoch + 1, self.instance),
+                )
+                db.execute(
+                    "INSERT OR REPLACE INTO deletion_seq VALUES(?,?,?,?)",
+                    ("abort", build.generation, self.instance, 0),
+                )
+                db.execute("UPDATE deletion_state SET epoch=epoch+1")
+
+        self.store.run(save, write=True)
 
     @property
     def through(self):
@@ -237,6 +355,9 @@ class EventLog:
 
     def finish(self, reply, events=None, physical=None):
         def save(db, e):
+            db.execute("UPDATE source_manifest SET blocked=0 WHERE EXISTS "
+                       "(SELECT 1 FROM writes WHERE op='publish' AND reply IS NULL "
+                       "AND gen=source_manifest.gen)")
             if events:
                 self._append(db, e, events)
             if physical is not None:
@@ -277,9 +398,13 @@ class Build:
 class Coordinator:
     CoordinatorUnready = CoordinatorUnready
     CoordinatorConflict = CoordinatorConflict
+    CoordinatorRejected = CoordinatorRejected
     SequenceGap = SequenceGap
 
-    def __init__(self, socket_path, *, log, uid=None, query_path=None, enrich=None):
+    def __init__(
+        self, socket_path, *, log, uid=None, query_path=None, enrich=None, max_dangling_edge_bps=50
+    ):
+        self.max_dangling_edge_bps = edge_budget(max_dangling_edge_bps)
         self.query_path = query_path or Path(socket_path).with_name("query.sock")
         self.enrich = enrich
         self.admin = Admin(socket_path, uid)
@@ -298,10 +423,12 @@ class Coordinator:
         uid=None,
         query_path=None,
         enrich=None,
+        max_dangling_edge_bps=50,
     ):
         """Bind only a fresh source directory or a previously provisioned one."""
         from .owner import OwnerStore
 
+        edge_budget(max_dangling_edge_bps)
         directory = Path(directory).absolute()
         if directory.resolve() != directory:
             raise CoordinatorUnready
@@ -326,13 +453,20 @@ class Coordinator:
             store=store,
             owner=binding.owner,
             instance_key=binding.instance_key,
+            source_identity=identity,
         )
-        return cls(socket_path, log=log, uid=uid, query_path=query_path, enrich=enrich)
+        return cls(
+            socket_path, log=log, uid=uid, query_path=query_path, enrich=enrich,
+            max_dangling_edge_bps=max_dangling_edge_bps,
+        )
 
     @property
     def ready(self):
         try:
             self._guard()
+            if self.log.store.run(lambda db, epoch: db.execute(
+                    "SELECT 1 FROM source_manifest WHERE blocked=1 LIMIT 1").fetchone()):
+                return False
             gen = self._active()
             if gen is None:
                 return self.log.through == -1 and not self.log.store.run(
@@ -543,7 +677,13 @@ class Coordinator:
             self._check(build)
             hashes = self._hashes(gen)
             result = len(hashes)
-            for part in iter_parts(rows):
+
+            def reject(row_index, field):
+                return CoordinatorRejected(
+                    "batch", 422, "schema", None, part=len(hashes), row_index=row_index, field=field
+                )
+
+            for part in iter_parts(rows, reject=reject):
                 if part.sha256 in hashes:
                     result = hashes.index(part.sha256) + 1
                     continue
@@ -789,6 +929,9 @@ class Coordinator:
         with PublishLock(self.log.directory):
             self._check(build)
             gen = build.generation
+            loaded = self.log.manifest(gen)
+            if loaded and (loaded[0]["tx"] != build.tx or loaded[1] != chain_digest(self._hashes(gen))):
+                raise CoordinatorConflict
             if build.wire:
                 if len(counts) != 3 or not all(map(unsigned, counts)):
                     raise ValueError("counts")
@@ -819,9 +962,84 @@ class Coordinator:
                 },
             )
 
+    def _abort_wire(self, build):
+        from .owner import owner_fingerprint
+
+        gen = build.generation
+        if (
+            not build.wire
+            or not hex64(self.log.owner)
+            or not valid_text(self.log.instance)
+            or owner_fingerprint(self.log.source_identity, self.log.instance) != self.log.owner
+            or self._build(gen) != build
+        ):
+            raise CoordinatorUnready
+        [(begin, reply)] = self.log.receipts(gen, "begin")
+        if (
+            begin != dict(gen=gen, parent=build.parent, base_seq=wire_seq(build.base_seq),
+                          schema=SCHEMA, owner=self.log.owner)
+            or reply != {"tx": build.tx}
+        ):
+            raise CoordinatorUnready
+        source_key = self.log.source_identity.source_key
+        hashes = self._hashes(gen)
+        digest = chain_digest(hashes)
+        def scan(db):
+            return db.execute(
+                "SELECT data,chain FROM source_manifest WHERE gen=? AND blocked=1", (gen,)
+            ).fetchone()
+
+        def verified_scan(db, epoch):
+            row = scan(db)
+            if row is None:
+                return None
+            if row[1] != digest:
+                raise CoordinatorConflict
+            if row[0] is not None:
+                data = json.loads(row[0])
+                proof = data.get("proof", {})
+                if (
+                    data.get("generation") != gen
+                    or data.get("owner") != self.log.owner
+                    or data.get("tx") != build.tx
+                    or data.get("source_key", proof.get("source_key")) != source_key
+                    or proof.get("source_key", source_key) != source_key
+                    or not isinstance(proof.get("scan"), str)
+                    or not hex64(proof["scan"])
+                ):
+                    raise CoordinatorUnready
+            return row
+
+        self.log.store.run(verified_scan)
+        cached = self.log.receipts(gen, "abort")
+        if cached:
+            [(intent, reply)] = cached
+            if intent != {"tx": build.tx} or reply != {"aborted": True}:
+                raise CoordinatorUnready
+            self.log.finish_abort(build, reply, source_key)
+            return True
+        try:
+            receipt = self.admin.call("abort", {"tx": build.tx})
+        except CoordinatorUnready:
+            # A lost or refused call may have reached Rust. Close without guessing.
+            self.ready = False
+            if self.log.pending() is None:
+                self.log.record(gen, "abort", "0", {"tx": build.tx})
+            raise
+        if receipt != {"aborted": True}:
+            raise CoordinatorUnready
+        self.ready = False
+        self.log.finish_abort(build, receipt, source_key)
+        self.ready = True
+        return True
+
     def abort(self, build):
         with PublishLock(self.log.directory):
             self._check(build)
+            if build.wire:
+                return self._abort_wire(build)
+            if self.log.pending() is not None:
+                raise CoordinatorUnready
             return self._write(build.generation, "abort", 0, {"tx": build.tx})["aborted"]
 
     def status(self, build):
@@ -861,11 +1079,57 @@ class Coordinator:
                 raise CoordinatorUnready
         return self._verify(gen, op, body, reply)
 
+    def _abort_reply(self, build, gen, raw, status):
+        from .owner import owner_fingerprint
+
+        tx = json.loads(raw)
+        hashes = self._hashes(gen)
+        digest = chain_digest(hashes)
+        scan = self.log.manifest(gen)
+        if self._build(gen) != build:
+            raise CoordinatorConflict
+        remote_state = status.get("state") if isinstance(status, dict) else None
+        if (
+            not hex64(self.log.owner)
+            or not valid_text(self.log.instance)
+            or owner_fingerprint(self.log.source_identity, self.log.instance) != self.log.owner
+            or json.loads(encode(tx)) != {"tx": build.tx}
+            or remote_state not in ("aborted", "building", "verified")
+            or status != dict(next_part=len(hashes), digest=digest, state=remote_state)
+            or self.log.receipts(gen, "abort")
+            or self.log.receipts(gen, "publish")
+            or not scan
+            or scan[1] != digest
+        ):
+            raise CoordinatorConflict
+        manifest = scan[0]
+        proof = manifest.get("proof", {})
+        source_key = self.log.source_identity.source_key
+        if (
+            manifest.get("owner") != self.log.owner
+            or manifest.get("generation") != gen
+            or manifest.get("tx") != build.tx
+            or manifest.get("base") != build.base_seq
+            or manifest.get("source_key", proof.get("source_key")) != source_key
+            or proof.get("source_key", source_key) != source_key
+            or not isinstance(proof.get("scan"), str)
+            or not hex64(proof["scan"])
+        ):
+            raise CoordinatorUnready
+        if remote_state == "aborted":
+            return {"aborted": True}
+        reply = self.admin.call("abort", {"tx": build.tx})
+        if reply != {"aborted": True}:
+            raise CoordinatorUnready
+        return reply
+
     def recover(self, build=None):
         with PublishLock(self.log.directory):
             pending = self.log.pending()
             isolated = self.log.recovering()
             active = self._active()
+            if pending:
+                self.ready = False
             # A retired target has no authority to fence the current publisher.
             # Never clear a pending RPC, even when its generation looks stale.
             if active and not pending:
@@ -883,6 +1147,9 @@ class Coordinator:
                     raise CoordinatorUnready
             self.ready = False
             try:
+                if not pending and isolated and isolated != self._active() and not self._build(isolated).wire:
+                    self.log.isolate(None)
+                    isolated = None
                 gen = (
                     pending[0]
                     if pending
@@ -897,7 +1164,22 @@ class Coordinator:
                     gen, op, _, raw = pending
                     if build and build.generation != gen:
                         raise CoordinatorUnready
-                    self._resolve(gen, op, json.loads(raw))
+                    body = json.loads(raw)
+                    actual = self._build(gen)
+                    if op == "abort" and actual.wire:
+                        if build is not None and actual != build:
+                            raise CoordinatorConflict
+                        # The persisted status must belong to this exact intent, not a name/tx alone.
+                        state = self.admin.call("status", body)
+                        reply = self._abort_reply(actual, gen, raw, state)
+                        self.log.finish_abort(actual, reply, self.log.source_identity.source_key)
+                    else:
+                        self._resolve(gen, op, body)
+                else:
+                    # The fresh caller no longer owns the pending identity. Do not
+                    # reinterpret its retry as a request for another generation.
+                    if build and self._build(gen) != build:
+                        raise CoordinatorConflict
                     self.ready = False
                 actual = self._build(gen)
                 if build and actual.tx != build.tx:
@@ -956,19 +1238,25 @@ class Coordinator:
         from .docs import KINDS, source_parts
 
         counts = [0, 0, 0]
-        if self.log.owner:
-            from app.sync_sources import NavidromeApiSyncSource
 
+        def check_owner(identity):
             from .owner import OwnerChanged, owner_fingerprint
 
-            if isinstance(source, NavidromeApiSyncSource):
-                await source.probe_identity()
-            identity, _ = source.delta_identity()
             if owner_fingerprint(identity, self.log.instance) != self.log.owner:
                 raise OwnerChanged
+
+        with PublishLock(self.log.directory):
+            self._check(build)
+            self.log.start_scan(build.generation)
         previous = self._hashes(build.generation)
         sent = 0
-        async for part in source_parts(source, enrich=self.enrich):
+        async for part in source_parts(
+            source, enrich=self.enrich, check_owner=check_owner if self.log.owner else None,
+            max_dangling_edge_bps=self.max_dangling_edge_bps,
+            save_manifest=lambda data: self.log.save_scan(
+                build, dict(data, proof=source.source_proof())
+            ),
+        ):
             if part.part < len(previous):
                 if previous[part.part] != part.sha256:
                     raise CoordinatorConflict
@@ -979,12 +1267,18 @@ class Coordinator:
             sent += 1
         if sent < len(previous):
             raise CoordinatorConflict
+        chain = chain_digest(self._hashes(build.generation))
+        self.log.store.run(lambda db, epoch: db.execute(
+            "UPDATE source_manifest SET chain=? WHERE gen=?", (chain, build.generation)), write=True)
         return counts
 
     def rollback(self, build, *, counts):
         """A freshly loaded historical snapshot must never reuse an active revision."""
         if self.log.receipts(build.generation, "publish"):
             raise CoordinatorConflict
+        staged = self.log.manifest(build.generation)
+        if staged and not staged[1]:
+            raise CoordinatorUnready
         self.catch_up(build)
         with PublishLock(self.log.directory):
             self._check(build)
@@ -997,6 +1291,22 @@ class Coordinator:
                 }
             )
             start = self.log.next_seq
+            if keys and staged:
+                history = self.log.store.run(lambda db, epoch: db.execute(
+                    "SELECT gen FROM writes WHERE op='publish' AND reply IS NOT NULL").fetchall())
+                manifests = [self.log.manifest(gen) for (gen,) in history]
+                if not manifests or not all(manifests):
+                    raise CoordinatorUnready
+                published = set()
+                for manifest, chain in manifests:
+                    if not chain or manifest["source_key"] != staged[0]["source_key"]:
+                        raise CoordinatorUnready
+                    published.update((kind, ident) for _, kind, ident, state in manifest["states"]
+                                     if state in ("C", "S", "V"))
+                survivors = {(kind, ident) for _, kind, ident, _ in staged[0]["states"]}
+                if survivors.intersection(keys):
+                    raise CoordinatorConflict
+                keys = [key for key in keys if key in published]
             if keys:
                 events = [
                     {"seq": start + i, "key": {"kind": k, "id": ident}, "op": "delete", "doc": None}

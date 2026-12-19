@@ -3,13 +3,17 @@
 import json
 import logging
 import re
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
+import httpx
+
 from app.catalog_delta import batch_records, record_ref
+from app.catalog_models import ArtistProjection
+from app.m4_edge.wire import has_credentials
 from app.navidrome_db_source import NavidromeDbSyncSource
-from app.sync_sources import CatalogDigest, NavidromeApiSyncSource, batch_digest
+from app.sync_sources import CatalogDigest, Inventory, NavidromeApiSyncSource, SyncCapabilities, batch_digest
 
 PROPERTY_ORDER = (
     "key",
@@ -73,10 +77,7 @@ def valid_text(value, identifier=True):
         isinstance(value, str)
         and (not identifier or bool(value))
         and len(value.encode()) <= (256 if identifier else 4096)
-        and not re.search(
-            r"(?i)(?:^|\s)(?:bearer|basic)\s+|(?:^|[?&\s])(?:u|t|p|api_key|password|cookie|authorization)\s*[:=]",
-            value,
-        )
+        and not has_credentials(value)
         and not re.search(r"[\x00-\x1f\x7f-\x9f]", value)
     )
 
@@ -154,6 +155,32 @@ def project(rows, enrich):
     return result
 
 
+def _public_name(title):
+    if not isinstance(title, str) or ("\r" not in title and "\n" not in title):
+        return title
+    if len(title.encode()) > 4096 or title.isspace() or has_credentials(title):
+        raise ProjectionRefused("name")
+    lines = re.split(r"[\r\n]+", title.strip("\r\n"))
+    if any(has_credentials(line) for line in lines):
+        raise ProjectionRefused("name")
+    return " ".join(lines)
+
+
+def _genre_name(value):
+    if not isinstance(value, str) or "\r\n" not in value:
+        return value
+    if len(value) > 255 or has_credentials(value):
+        raise ProjectionRefused("genres")
+    lines = re.split(r"(?:\r\n)+", value)
+    if (
+        not lines[0].strip()
+        or not lines[-1].strip()
+        or any(has_credentials(line) for line in lines)
+    ):
+        raise ProjectionRefused("genres")
+    return " ".join(lines)
+
+
 def docs(records, edges=(), *, enrich=None):
     grouped = defaultdict(set)
     for edge in edges:
@@ -178,9 +205,9 @@ def docs(records, edges=(), *, enrich=None):
             "key": {"kind": kind, "id": ident},
             "library": str(r.library_id),
             "instance": ident,
-            "name": r.title if kind == "song" else r.name,
+            "name": _public_name(r.title if kind == "song" else r.name),
             "aliases": [],
-            "genres": list(getattr(r, "genres", ())),
+            "genres": [_genre_name(value) for value in getattr(r, "genres", ())],
             "year": getattr(r, "year", None),
             "duration_ms": getattr(r, "duration_ms", None),
             "version": next((tag for tag in VERSIONS if tag in tags), "unknown"),
@@ -207,24 +234,48 @@ class Part:
     sha256: str
 
 
-def iter_parts(rows):
+def invalid_field(row):
+    from app.m4_edge.wire import DEFS, validate
+
+    if isinstance(row, dict):
+        for field, rule in DEFS["Doc"]["properties"].items():
+            if field not in row and field not in PROPERTY_ORDER:
+                continue
+            try:
+                validate(row[field], rule)
+            except (KeyError, ValueError, TypeError, RecursionError):
+                return field
+    return "row"
+
+
+def iter_parts(rows, *, reject=None):
     block = []
     size = 2
     index = 0
     for row in rows:
-        row = canonical_doc(row)
-        validate(row)
-        n = len(encode(row))
+        try:
+            row = canonical_doc(row)
+            validate(row)
+            n = len(encode(row))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            if reject is None:
+                raise
+            raise reject(len(block), invalid_field(row)) from None
         # Reserve the standard 32 KiB control frame budget for envelope fields.
         if n + 2 > MAX_PART_BYTES - 32768:
             raise ProjectionRefused("size")
-        if len(block) == MAX_PART_ROWS or size + n + bool(block) > MAX_PART_BYTES - 32768:
+        if size + n + bool(block) > MAX_PART_BYTES - 32768:
             yield Part(index, block, part_sha256(block))
             block = []
             index += 1
             size = 2
         size += n + bool(block)
         block.append(row)
+        if len(block) == MAX_PART_ROWS:
+            yield Part(index, block, part_sha256(block))
+            block = []
+            index += 1
+            size = 2
     if block:
         yield Part(index, block, part_sha256(block))
 
@@ -233,11 +284,102 @@ def parts(rows):
     return list(iter_parts(rows))
 
 
-async def source_parts(source, *, enrich=None):
+def api_scope(metadata):
+    libraries = metadata.get("libraries")
+    key = metadata.get("source_key")
+    if (
+        not valid_text(key)
+        or not isinstance(libraries, (list, tuple))
+        or not libraries
+        or not all(type(item) is int and 1 <= item <= 2147483647 for item in libraries)
+    ):
+        raise ProjectionRefused("scope")
+    return key, frozenset(libraries)
+
+
+async def probe_scope(source):
+    try:
+        identity, capabilities = await source.probe_identity()
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError, TypeError, KeyError):
+        raise ProjectionRefused("scope") from None
+    _, metadata = source.delta_identity()
+    key, libraries = api_scope(metadata)
+    if (
+        identity.source_key != key
+        or not isinstance(capabilities, SyncCapabilities)
+        or type(capabilities.library_artist) is not bool
+    ):
+        raise ProjectionRefused("scope")
+    return identity, libraries, capabilities
+
+
+def edge_budget(value):
+    if type(value) is not int or not 0 <= value <= 50:
+        raise ValueError("max_dangling_edge_bps")
+    return value
+
+
+def preflight_edges(db, bps, hidden=()):
+    totals = Counter()
+    missing = Counter()
+    by_kind = Counter()
+    affected = 0
+    cross_library = 0
+    db.execute("CREATE TABLE filtered(k,l,i,raw,PRIMARY KEY(k,l,i)) WITHOUT ROWID")
+    for kind, library, ident, raw in db.execute("SELECT k,l,i,raw FROM spool ORDER BY k,l,i"):
+        row = json.loads(raw)
+        group = kind, library
+        totals[group] += len(row["edges"])
+        kept = []
+        for edge in row["edges"]:
+            target = edge["to"]
+            if (int(library), target["kind"], target["id"]) in hidden:
+                continue
+            key = KINDS.index(target["kind"]), target["id"]
+            if db.execute(
+                "SELECT 1 FROM spool WHERE k=? AND i=? AND l=?", (*key, library)
+            ).fetchone():
+                kept.append(edge)
+            elif db.execute("SELECT 1 FROM spool WHERE k=? AND i=?", key).fetchone():
+                cross_library += 1
+                kept.append(edge)
+            else:
+                missing[group] += 1
+                by_kind[f"{KINDS[kind]}->{target['kind']}"] += 1
+        if len(kept) != len(row["edges"]):
+            affected += 1
+            row["edges"] = kept
+            db.execute("INSERT INTO filtered VALUES(?,?,?,?)", (kind, library, ident, encode(row)))
+
+    accepted = (
+        not cross_library
+        and missing.total() * 10000 <= totals.total() * bps
+        and all(missing[group] * 10000 <= count * bps for group, count in totals.items())
+    )
+    summary = {
+        "max_dangling_edge_bps": bps,
+        "total_edges": totals.total(),
+        "missing_edges": missing.total(),
+        "dropped_edges": missing.total() if accepted else 0,
+        "affected_rows": affected,
+        "missing_by_kind": dict(by_kind),
+        "cross_library_edges": cross_library,
+        "decision": "accept" if accepted else "reject",
+    }
+    logging.getLogger(__name__).info("Catalog relations %s", json.dumps(summary), extra=summary)
+    if not accepted:
+        raise ProjectionRefused("relation")
+
+
+async def source_parts(source, *, enrich=None, check_owner=None, max_dangling_edge_bps=50,
+                       save_manifest=None):
     """External sort. No page or WAL snapshot remains pinned during admin I/O."""
     import sqlite3
     from contextlib import ExitStack, aclosing, closing
 
+    from .isolation import Projection, evidence
+
+    edge_budget(max_dangling_edge_bps)
     with ExitStack() as stack:
         db = stack.enter_context(closing(sqlite3.connect("")))
         db.execute(
@@ -245,7 +387,15 @@ async def source_parts(source, *, enrich=None):
         )
         db.execute("CREATE TABLE artists(i TEXT PRIMARY KEY)")
         watcher = None
+        approvals = evidence(source)
+        digest = CatalogDigest()
+        edges = set()
+        physical = Counter()
+        inferred = None
         if isinstance(source, NavidromeDbSyncSource):
+            identity = source.delta_identity()[0]
+            if check_owner:
+                check_owner(source.delta_identity()[0])
             watcher = stack.enter_context(source._connect())
 
             def version():
@@ -254,29 +404,82 @@ async def source_parts(source, *, enrich=None):
             before = version()
             stream = source.iter_catalog_batches()
         elif isinstance(source, NavidromeApiSyncSource):
-            await source.probe_identity()
+            identity, libraries, capabilities = await probe_scope(source)
+            if check_owner:
+                check_owner(identity)
             proof = await source.refresh_proof()
-            digest = CatalogDigest()
+            inventory = Inventory(db)
+            if api_scope(proof) != (identity.source_key, libraries):
+                raise ProjectionRefused("scope")
+            if capabilities.library_artist is False and len(libraries) == 1:
+                inferred = next(iter(libraries))
             stream = source.iter_full_batches(expected_totals=proof["counts"])
         else:
             raise TypeError("unknown source")
+        projection = Projection(identity.source_key, approvals)
         complete = False
         async with aclosing(stream):
             async for batch in stream:
+                if complete:
+                    raise ProjectionRefused("snapshot")
                 complete = batch.complete
-                if watcher is None:
-                    batch_digest(batch, digest)
+                batch_digest(batch, digest)
+                origins = {("song", song.song_id, song.library_id) for song in batch.songs}
+                origins.update(("album", album.album_id, album.library_id) for album in batch.albums)
+                for edge in batch.artist_edges:
+                    if (
+                        not valid_text(edge.artist_id)
+                        or not edge.artist_id.strip()
+                        or not valid_text(edge.entity_id)
+                        or not unsigned(edge.library_id)
+                        or (edge.entity_kind, edge.entity_id, edge.library_id) not in origins
+                    ):
+                        raise ProjectionRefused("edges")
+                    edges.add((edge.library_id, edge.entity_kind, edge.entity_id, edge.role,
+                               "artist", edge.artist_id))
                 page = []
                 for record in batch_records(batch):
-                    if (
-                        record.library_id is None
-                        and hasattr(record, "artist_id")
-                        and not record.missing
+                    ref = record_ref(record)
+                    if watcher is None:
+                        inventory.add(ref.kind, ref.upstream_id, record.library_id)
+                    physical[ref.kind] += 1
+                    if record.missing:
+                        physical["missing"] += 1
+                        continue
+                    if getattr(record, "album_id", None) is not None and (
+                        not valid_text(record.album_id) or not record.album_id.strip()
                     ):
-                        db.execute("INSERT OR IGNORE INTO artists VALUES(?)", (record.artist_id,))
-                    else:
-                        page.append(record)
-                for doc in docs(page, batch.artist_edges, enrich=enrich):
+                        raise ProjectionRefused("edges")
+                    if record.library_id is None and isinstance(record, ArtistProjection):
+                        if inferred is None:
+                            physical["unscoped"] += 1
+                            db.execute("INSERT OR IGNORE INTO artists VALUES(?)", (record.artist_id,))
+                            continue
+                        record = replace(record, library_id=inferred)
+                    if watcher is None and (
+                        not unsigned(record.library_id) or record.library_id not in libraries
+                    ):
+                        raise ProjectionRefused("scope")
+                    if ref.kind == "song" and record.album_id:
+                        edges.add((record.library_id, "song", ref.upstream_id, "album",
+                                   "album", record.album_id))
+                    public = projection.record(ref.kind, record)
+                    if public is not None:
+                        page.append(public)
+                page_docs = docs(page, batch.artist_edges)
+                for doc in page_docs:
+                    key = doc["key"]
+                    doc["aliases"] = projection.aliases.get(
+                        (int(doc["library"]), key["kind"], key["id"]), [])
+                    validate(doc)
+                quarantine = getattr(source, "quarantine_gate", None)
+                if quarantine is not None:
+                    for doc in page_docs:
+                        doc["edges"] = [edge for edge in doc["edges"]
+                                        if (1, edge["to"]["kind"], edge["to"]["id"])
+                                        not in quarantine.hidden_keys]
+                    quarantine.check_public_rows(page_docs)
+                for doc in project(page_docs, enrich):
                     key = doc["key"]
                     params = KINDS.index(key["kind"]), doc["library"], key["id"], encode(doc)
                     if not db.execute(
@@ -286,15 +489,14 @@ async def source_parts(source, *, enrich=None):
                     ).rowcount:
                         raise ProjectionRefused("duplicate")
         if watcher is None:
-            await source.probe_identity()
-            if (
-                source.delta_identity()[1]["libraries"] != proof["libraries"]
-                or source.delta_identity()[1]["source_key"] != proof["source_key"]
-            ):
+            final, authorized, current = await probe_scope(source)
+            if (final.source_key, authorized, current) != (identity.source_key, libraries, capabilities):
                 raise ProjectionRefused("scope")
-        if watcher is None and digest.hexdigest() != proof["scan"]:
-            raise ProjectionRefused("snapshot")
-        if not complete or (watcher and before != version()):
+            if (digest.hexdigest() != proof["scan"]
+                    or inventory.summary(identity.source_key, libraries)
+                    != (proof["counts"], proof.get("inventory_digest"))):
+                raise ProjectionRefused("snapshot")
+        if not complete or (watcher and before != version()) or approvals != evidence(source):
             raise ProjectionRefused("snapshot")
         db.execute("CREATE INDEX by_entity ON spool(k,i,l)")
         if db.execute(
@@ -302,17 +504,43 @@ async def source_parts(source, *, enrich=None):
         ).fetchone():
             raise ProjectionRefused("membership")
 
-        def sorted_rows():
-            for (raw,) in db.execute("SELECT raw FROM spool ORDER BY k,l,i"):
-                row = json.loads(raw)
-                for edge in row["edges"]:
-                    target = edge["to"]
-                    if not db.execute(
-                        "SELECT 1 FROM spool WHERE k=? AND l=? AND i=?",
-                        (KINDS.index(target["kind"]), row["library"], target["id"]),
-                    ).fetchone():
-                        raise ProjectionRefused("relation")
-                yield row
-
-        for part in iter_parts(sorted_rows()):
+        preflight_edges(db, max_dangling_edge_bps, projection.hidden)
+        if save_manifest:
+            save_manifest({"policy": 1, "source_key": identity.source_key,
+                           "proof": proof if watcher is None else source.source_proof(),
+                           "scan": digest.hexdigest(), "physical": dict(physical),
+                           "states": sorted((*key, state) for key, state in projection.states.items()),
+                           "edges": sorted(edges)})
+        rows = db.execute("""SELECT coalesce(filtered.raw, spool.raw)
+            FROM spool LEFT JOIN filtered USING(k,l,i) ORDER BY spool.k,spool.l,spool.i""")
+        for part in iter_parts(json.loads(raw) for (raw,) in rows):
             yield part
+
+
+def validate_projection(base_doc, aliases, work_refs):
+    """Validate suggestions separately so the mounted base bytes never change."""
+    from app.m4_edge.wire import DEFS
+    from app.m4_edge.wire import validate as wire_validate
+    from app.m5_kb.m6_contract import (
+        RUST_MAX_WORKS,
+        WORK_ALIAS_MAX,
+        ValidatedProjection,
+        ensure_public_name,
+    )
+
+    wire_validate(base_doc, DEFS["Doc"])
+    base = canonical_doc(base_doc)
+    validate(base)
+    if (set(base) != set(PROPERTY_ORDER) or base["library"] != "1"
+            or base["key"]["kind"] != "song"
+            or not isinstance(aliases, (list, tuple)) or len(aliases) > WORK_ALIAS_MAX
+            or not isinstance(work_refs, (list, tuple)) or len(work_refs) > RUST_MAX_WORKS):
+        raise ProjectionRefused("projection")
+    names = tuple(ensure_public_name(name) for name in aliases)
+    if len(set(names)) != len(names):
+        raise ProjectionRefused("duplicate")
+    for ref in work_refs:
+        wire_validate(ref, DEFS["WorkRef"])
+        for name in (ref["title"], *ref["aliases"]):
+            ensure_public_name(name)
+    return ValidatedProjection(sha256(encode(base)).hexdigest(), names, tuple(work_refs))

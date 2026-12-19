@@ -418,6 +418,7 @@ def rules_digest():
                 for file in (
                     "build.py",
                     "match.py",
+                    "m6_album.py",
                     "bindings.py",
                     "sources/__init__.py",
                     "sources/cache.py",
@@ -427,7 +428,7 @@ def rules_digest():
     )
 
 
-def build(cache, root, curated=None):
+def build(cache, root, curated=None, *, strict=False):
     with offline():
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
@@ -450,6 +451,10 @@ def build(cache, root, curated=None):
                     "input_digest": inputs.hexdigest(),
                     "overrides": overrides(db, curated, resolve),
                 }
+                if strict:
+                    from .m6_album import validate_publish
+
+                    validate_publish(db)
                 db.executemany("INSERT INTO meta VALUES(?,?)", meta.items())
                 version = logical_digest(db)
                 db.execute("INSERT INTO meta VALUES(?,?)", ("kb_version", version))

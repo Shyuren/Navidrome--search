@@ -44,6 +44,106 @@ fn nonce() -> R<String> {
 fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
+pub(crate) fn scratch() -> R<rusqlite::Connection> {
+    let db = rusqlite::Connection::open("").map_err(bad)?;
+    db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-8192; PRAGMA mmap_size=0; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; BEGIN").map_err(bad)?;
+    Ok(db)
+}
+fn file_hash(path: &Path) -> R<String> {
+    let mut digest = Sha256::new();
+    std::io::copy(&mut File::open(path).map_err(bad)?, &mut digest).map_err(bad)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+fn json_hash(value: &impl Serialize) -> R<String> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, value).map_err(bad)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+#[derive(Clone)]
+struct Logged(Arc<Delta>);
+impl std::ops::Deref for Logged {
+    type Target = Delta;
+    fn deref(&self) -> &Delta {
+        &self.0
+    }
+}
+impl Serialize for Logged {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Logged {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Delta::deserialize(deserializer).map(|delta| Self(Arc::new(delta)))
+    }
+}
+struct Stage {
+    path: PathBuf,
+    inode: Node,
+    registered: bool,
+}
+impl Stage {
+    fn new(parent: &Path) -> R<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = parent.join(nonce()?);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(bad)?;
+        Ok(Self {
+            inode: node(&path, true)?,
+            path,
+            registered: false,
+        })
+    }
+    fn name(&self) -> R<String> {
+        self.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(String::from)
+            .ok_or(Error::Corrupt)
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.registered && node(&self.path, true) == Ok(self.inode) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Companion {
+    name: String,
+    inode: Node,
+    modified: (i64, i64),
+    len: u64,
+    sha: String,
+}
+impl Companion {
+    fn path(&self, dir: &Path) -> R<PathBuf> {
+        require(safe(&self.name))?;
+        let path = dir.join(&self.name);
+        require(
+            node(&path, false)? == self.inode
+                && modified(&path)? == self.modified
+                && fs::metadata(&path).map_err(bad)?.len() == self.len,
+        )?;
+        Ok(path)
+    }
+}
+impl Part {
+    fn check(&self, path: &Path) -> R<()> {
+        let size = fs::symlink_metadata(path).map_err(bad)?.len();
+        if node(path, false)? != self.inode
+            || modified(path)? != self.modified
+            || self.size.is_some_and(|expected| expected != size)
+            || size > 8 * 1024 * 1024
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+}
 fn modified(path: &Path) -> R<(i64, i64)> {
     let m = path.symlink_metadata().map_err(bad)?;
     Ok((m.mtime(), m.mtime_nsec()))
@@ -154,6 +254,9 @@ pub fn base_doc(row: &Doc) -> Doc {
 }
 /// T-22 adapter. Mount must return a reader fixed at the supplied revision.
 pub trait KbSnapshot: Send + Sync {
+    fn work_snapshot(&self) -> Option<&WorkKbSnapshot> {
+        None
+    }
     fn identity(&self) -> KbIdentity;
     fn lookup(&self, base: &Doc) -> R<BindingProjection>;
     fn mount(&self, gen: &str, rev: u64, seq: u64, rows: &[Doc]) -> R<Arc<dyn KbReader>>;
@@ -272,7 +375,7 @@ impl WorkKbSnapshot {
                 .map_err(bad)?;
             require(&value == expected)?;
         }
-        require(hash(&fs::read(&public).map_err(bad)?) == checksum)?;
+        require(file_hash(&public)? == checksum)?;
         let mut aliases = db.prepare("SELECT form,norm,kind,entity_id,priority,locale,raw,ambiguous FROM alias WHERE kind IN ('person','work')").map_err(bad)?
             .query_map([], |row| Ok(Alias { form: row.get(0)?, norm: row.get(1)?, kind: row.get(2)?, entity_id: row.get(3)?, priority: row.get(4)?, locale: row.get(5)?, raw: row.get(6)?, ambiguous: row.get(7)? })).map_err(bad)?
             .collect::<Result<Vec<_>,_>>().map_err(bad)?;
@@ -318,7 +421,7 @@ impl WorkKbSnapshot {
         let lookup = BindingLookup::open(&config.bindings, identity.clone())?;
         let probe:Doc = serde_json::from_value(serde_json::json!({"key":{"kind":"song","id":"probe"},"library":"probe","instance":"probe","name":"probe","aliases":[],"genres":[],"version":"unknown","edges":[]})).map_err(bad)?;
         lookup.lookup(&probe)?;
-        require(hash(&fs::read(&config.bindings).map_err(bad)?) == identity.bindings_digest)?;
+        require(file_hash(&config.bindings)? == identity.bindings_digest)?;
         Ok(Self {
             root: root.to_owned(),
             identity,
@@ -337,21 +440,32 @@ impl WorkKbSnapshot {
         Ok(dir.join("work_kb"))
     }
 
+    fn binding(&self, doc: &Doc) -> R<BindingRow> {
+        let projection = self.lookup(doc)?;
+        let mut bound = base_doc(doc);
+        projection.apply(&mut bound);
+        let slots = projection
+            .slots
+            .into_iter()
+            .map(|(pid, role, confidence)| (pid, role, confidence as u16))
+            .collect::<Vec<_>>();
+        BindingRow::from_projection(&bound, &slots)
+    }
     fn bindings(&self, rows: &[Doc]) -> R<Vec<BindingRow>> {
         rows.iter()
             .filter(|doc| doc.key.kind == Kind::Song)
-            .map(|doc| {
-                let projection = self.lookup(doc)?;
-                let mut bound = base_doc(doc);
-                projection.apply(&mut bound);
-                let slots = projection
-                    .slots
-                    .into_iter()
-                    .map(|(pid, role, confidence)| (pid, role, confidence as u16))
-                    .collect::<Vec<_>>();
-                BindingRow::from_projection(&bound, &slots)
-            })
+            .map(|doc| self.binding(doc))
             .collect()
+    }
+    fn build_candidate(&self, spool: &index::Spool, path: &Path, tuple: &Identity) -> R<()> {
+        work_kb::build_stream(path, tuple, &self.aliases, &self.series, false, |emit| {
+            spool.visit(|doc| {
+                if doc.key.kind == Kind::Song {
+                    emit(&self.binding(&doc)?)?;
+                }
+                Ok(())
+            })
+        })
     }
 
     fn reader(&self, index: &Index, path: &Path, tuple: &Identity) -> R<Arc<dyn KbReader>> {
@@ -380,6 +494,9 @@ impl WorkKbSnapshot {
 }
 
 impl KbSnapshot for WorkKbSnapshot {
+    fn work_snapshot(&self) -> Option<&WorkKbSnapshot> {
+        Some(self)
+    }
     fn identity(&self) -> KbIdentity {
         self.identity.clone()
     }
@@ -490,6 +607,10 @@ impl KbSnapshot for WorkKbSnapshot {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Part {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    companion: Option<Companion>,
     modified: (i64, i64),
     stage: String,
     inode: Node,
@@ -514,6 +635,8 @@ struct Generation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kb_disk: Option<KbDisk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    kb_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_from: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dictionary: BTreeMap<String, BindingProjection>,
@@ -522,7 +645,7 @@ struct Generation {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     delta_refs: BTreeMap<u64, Vec<Vec<Vec<String>>>>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Disk {
     stage: String,
     inode: Node,
@@ -578,7 +701,7 @@ struct Manifest {
     rev: u64,
     seq: u64,
     gens: BTreeMap<String, Generation>,
-    log: Vec<Delta>,
+    log: Vec<Logged>,
     pending: Option<Pending>,
     fence: String,
     checksum: String,
@@ -647,6 +770,7 @@ impl KbDisk {
     }
 }
 struct Lease {
+    seq: u64,
     searched: bool,
     ranked: bool,
     start: Instant,
@@ -738,15 +862,12 @@ impl Catalog {
         } else {
             let p = root.join("active.json");
             node(&p, false)?;
-            let bytes = fs::read(p).map_err(bad)?;
-            let (sum, state): (String, Manifest) = serde_json::from_slice(&bytes).map_err(bad)?;
-            if sum != hash(&serde_json::to_vec(&state).map_err(bad)?)
-                || state.owner != owner
-                || state.schema != schema
-            {
+            let reader = std::io::BufReader::new(File::open(&p).map_err(bad)?);
+            let (sum, state): (String, Manifest) = serde_json::from_reader(reader).map_err(bad)?;
+            if sum != json_hash(&state)? || state.owner != owner || state.schema != schema {
                 return Err(Error::Corrupt);
             }
-            (state, hash(&bytes))
+            (state, file_hash(&p)?)
         };
         let c = Self {
             root: root.into(),
@@ -814,7 +935,7 @@ impl Catalog {
         node(&active, false)?;
         node(&fence, false)?;
         let data = fs::read(fence).map_err(bad)?;
-        if hash(&data) != m.checksum || hash(&fs::read(active).map_err(bad)?) != s.stamp {
+        if hash(&data) != m.checksum || file_hash(&active)? != s.stamp {
             return Err(Error::Corrupt);
         }
         Ok(data)
@@ -854,27 +975,41 @@ impl Catalog {
     fn write(&self, path: &Path, data: &[u8]) -> R<Node> {
         let parent = path.parent().ok_or(Error::Denied)?;
         let tmp = parent.join(format!(".tmp-{}", nonce()?));
-        let mut f = File::create_new(&tmp).map_err(bad)?;
-        f.write_all(data).map_err(bad)?;
-        self.sync(&f)?;
+        let mut file = File::create_new(&tmp).map_err(bad)?;
         let inode = node(&tmp, false)?;
-        if path == self.root.join("active.json") {
-            fs::rename(tmp, path).map_err(bad)?
-        } else {
-            move_new(&tmp, path)?
+        let result = (|| {
+            file.write_all(data).map_err(bad)?;
+            self.sync(&file)?;
+            move_new(&tmp, path)
+        })();
+        if result.is_err() && node(&tmp, false) == Ok(inode) {
+            let _ = fs::remove_file(tmp);
         }
+        result?;
         self.sync(&File::open(parent).map_err(bad)?)?;
         Ok(inode)
     }
     fn commit(&self, s: &mut Inner, m: Manifest) -> R<()> {
-        let bytes =
-            serde_json::to_vec(&(hash(&serde_json::to_vec(&m).map_err(bad)?), &m)).map_err(bad)?;
-        s.dead = true;
-        self.write(&self.root.join("active.json"), &bytes)?;
-        s.stamp = hash(&bytes);
-        s.m = m;
-        s.dead = false;
-        Ok(())
+        let path = self.root.join(format!(".tmp-{}", nonce()?));
+        let file = File::create_new(&path).map_err(bad)?;
+        let result = (|| {
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &(json_hash(&m)?, &m)).map_err(bad)?;
+            writer.flush().map_err(bad)?;
+            self.sync(writer.get_ref())?;
+            let stamp = file_hash(&path)?;
+            fs::rename(&path, self.root.join("active.json")).map_err(bad)?;
+            s.dead = true;
+            self.sync(&File::open(&self.root).map_err(bad)?)?;
+            s.stamp = stamp;
+            s.m = m;
+            s.dead = false;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        result
     }
     // A checkpoint names an already synced inode. If the crash was between
     // checkpoint and final rename, finish only the registered move.
@@ -912,12 +1047,23 @@ impl Catalog {
         let disk = t.disk.as_ref().ok_or(Error::Corrupt)?;
         self.finish_move(&self.dir(t)?, &disk.stage, "tantivy", disk.inode, true)
     }
+    fn kb_path(&self, t: &Generation) -> R<PathBuf> {
+        let disk = t.kb_disk.as_ref().ok_or(Error::Corrupt)?;
+        self.finish_move(
+            &self.dir(t)?,
+            t.kb_stage.as_deref().unwrap_or("work_kb"),
+            "work_kb",
+            disk.inode,
+            true,
+        )
+    }
     fn verify_parts(&self, t: &Generation) -> R<()> {
         let dir = self.dir(t)?;
         for (i, p) in t.parts.iter().enumerate() {
             let path = dir.join(format!("{i}.json"));
-            if node(&path, false)? != p.inode || modified(&path)? != p.modified {
-                return Err(Error::Corrupt);
+            p.check(&path)?;
+            if let Some(side) = &p.companion {
+                side.path(&dir)?;
             }
         }
         Ok(())
@@ -926,64 +1072,178 @@ impl Catalog {
         let s = self.lock()?;
         Ok((s.m.active.clone().ok_or(Error::Unready)?, s.m.seq))
     }
-    fn rows(&self, t: &Generation) -> R<Vec<Doc>> {
-        let mut docs = vec![];
-        self.visit_parts(t, |batch| docs.extend(batch))?;
-        Ok(docs)
-    }
-    fn visit_parts(&self, t: &Generation, mut visit: impl FnMut(Vec<Doc>)) -> R<()> {
+    fn visit_parts(&self, t: &Generation, mut visit: impl FnMut(Vec<Doc>) -> R<()>) -> R<()> {
         let dir = self.dir(t)?;
-        for (n, p) in t.parts.iter().enumerate() {
-            let path = self.finish_move(&dir, &p.stage, &format!("{n}.json"), p.inode, false)?;
-            if node(&path, false)? != p.inode || modified(&path)? != p.modified {
-                return Err(Error::Corrupt);
-            }
-            let bytes = fs::read(path).map_err(bad)?;
-            if Sha256::digest(&bytes)[..] != p.base_sha.unwrap_or(p.sha) {
-                return Err(Error::Corrupt);
-            }
-            let mut rows = serde_json::from_slice::<Vec<Doc>>(&bytes).map_err(bad)?;
-            if p.base_sha.is_some() {
-                require(rows.len() == p.refs.len())?;
-                for (row, refs) in rows.iter_mut().zip(&p.refs) {
-                    let projection = Self::restore_projection(t, refs)?;
-                    if self
-                        .snapshots
-                        .lock()
-                        .map_err(bad)?
+        let verify = t.kb.is_some()
+            && self
+                .snapshots
+                .lock()
+                .map_err(bad)?
+                .iter()
+                .any(|hook| Some(hook.identity()) == t.kb);
+        for (number, part) in t.parts.iter().enumerate() {
+            let path = self.finish_move(
+                &dir,
+                &part.stage,
+                &format!("{number}.json"),
+                part.inode,
+                false,
+            )?;
+            part.check(&path)?;
+            let mut bytes = vec![];
+            File::open(&path)
+                .map_err(bad)?
+                .take(8 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(bad)?;
+            Size::Write.check(bytes.len())?;
+            require(Sha256::digest(&bytes)[..] == part.base_sha.unwrap_or(part.sha))?;
+            let mut rows: Vec<Doc> = serde_json::from_slice(&bytes).map_err(bad)?;
+            drop(bytes);
+            require((1..=2048).contains(&rows.len()) && part.base_sha.is_some() == t.kb.is_some())?;
+            if part.base_sha.is_some() {
+                let projections: Vec<BindingProjection> = if let Some(side) = &part.companion {
+                    let path = side.path(&dir)?;
+                    require(file_hash(&path)? == side.sha)?;
+                    serde_json::from_slice(&fs::read(path).map_err(bad)?).map_err(bad)?
+                } else {
+                    part.refs
                         .iter()
-                        .any(|h| t.kb.as_ref() == Some(&h.identity()))
-                    {
+                        .map(|refs| Self::restore_projection(t, refs))
+                        .collect::<R<_>>()?
+                };
+                require(rows.len() == projections.len())?;
+                for (row, projection) in rows.iter_mut().zip(projections) {
+                    projection.validate()?;
+                    if verify {
                         require(self.projection(t, row, false)? == projection)?;
                     }
                     projection.apply(row);
                 }
-                require(batch_hash(&rows)? == p.sha)?;
+                require(batch_hash(&rows)? == part.sha)?;
             }
-            visit(rows)
+            visit(rows)?;
         }
         Ok(())
     }
-    fn materialize(&self, log: &[Delta], deleted: &[Fence], t: &Generation) -> R<Vec<Doc>> {
-        let mut docs = self.rows(t)?;
-        for d in log {
-            if d.events.last().ok_or(Error::Corrupt)?.seq > t.begin.base_seq {
-                for e in &d.events {
-                    if e.seq > t.begin.base_seq {
-                        replace(&mut docs, e)
-                    }
-                }
+    fn spool(&self, t: &Generation, log: &[Logged], deleted: &[Fence]) -> R<index::Spool> {
+        let spool = index::Spool::new()?;
+        let insert = |row: &Doc| {
+            if t.kb.is_some() {
+                spool.insert(&base_doc(row))
+            } else {
+                spool.insert(row)
             }
+        };
+        self.visit_parts(t, |rows| rows.iter().try_for_each(insert))?;
+        for event in log
+            .iter()
+            .flat_map(|delta| &delta.events)
+            .filter(|event| event.seq > t.begin.base_seq)
+        {
+            spool.remove(&event.key, "")?;
+            event.doc.iter().flatten().try_for_each(insert)?;
         }
-        docs.retain(|d| !blocked(deleted, d));
-        if t.kb.is_some() {
-            for row in &mut docs {
-                *row = base_doc(row);
-                self.projection(t, row, false)?.apply(row);
-            }
+        for fence in deleted {
+            spool.remove(&fence.key, &fence.instance)?;
         }
-        Ok(docs)
+        Ok(spool)
     }
+    // A whole-key delete would also erase the surviving library. Compare both
+    // effective generations at the same log position, before switching active.
+    fn replacement_fences(
+        &self,
+        m: &Manifest,
+        next: &index::Spool,
+        deleted: &mut Vec<Fence>,
+    ) -> R<()> {
+        let Some(parent) = &m.active else {
+            return Ok(());
+        };
+        let prior = m.gens.get(parent).ok_or(Error::Corrupt)?;
+        let db = scratch()?;
+        db.execute_batch(
+            "CREATE TABLE bindings(kind TEXT,id TEXT,lib TEXT,old TEXT,live TEXT,
+             PRIMARY KEY(kind,id,lib)) WITHOUT ROWID",
+        )
+        .map_err(bad)?;
+        let mut insert = db
+            .prepare("INSERT INTO bindings(kind,id,lib,old) VALUES(?,?,?,?)")
+            .map_err(bad)?;
+        self.spool(prior, &m.log, deleted)?.visit(|row| {
+            insert
+                .execute([
+                    index::kind(row.key.kind),
+                    &row.key.id,
+                    &row.library,
+                    &row.instance,
+                ])
+                .map_err(bad)?;
+            Ok(())
+        })?;
+        let mut update = db
+            .prepare(
+                "INSERT INTO bindings(kind,id,lib,live) VALUES(?,?,?,?)
+                      ON CONFLICT(kind,id,lib) DO UPDATE SET live=excluded.live",
+            )
+            .map_err(bad)?;
+        next.visit(|row| {
+            update
+                .execute([
+                    index::kind(row.key.kind),
+                    &row.key.id,
+                    &row.library,
+                    &row.instance,
+                ])
+                .map_err(bad)?;
+            Ok(())
+        })?;
+        // A new instance in the same library proves replacement directly.
+        // A missing library still needs an unchanged sibling as evidence.
+        let mut query = db
+            .prepare(
+                "SELECT kind,id,old,
+                    a.live IS NOT NULL OR EXISTS(
+                        SELECT 1 FROM bindings b WHERE b.kind=a.kind AND b.id=a.id
+                        AND b.old=b.live),
+                    EXISTS(SELECT 1 FROM bindings b WHERE b.kind=a.kind AND b.id=a.id
+                           AND (b.live=a.old OR (b.lib<>a.lib AND b.old=a.old)))
+                 FROM bindings a WHERE old IS NOT NULL AND old IS NOT live
+                   AND EXISTS(SELECT 1 FROM bindings b WHERE b.kind=a.kind AND b.id=a.id
+                              AND b.live IS NOT NULL)",
+            )
+            .map_err(bad)?;
+        let mut rows = query.query([]).map_err(bad)?;
+        while let Some(row) = rows.next().map_err(bad)? {
+            let confirmed: bool = row.get(3).map_err(bad)?;
+            let ambiguous: bool = row.get(4).map_err(bad)?;
+            require(confirmed && !ambiguous)?;
+            let kind = match row.get_ref(0).map_err(bad)?.as_str().map_err(bad)? {
+                "song" => Kind::Song,
+                "album" => Kind::Album,
+                "artist" => Kind::Artist,
+                _ => return Err(Error::Corrupt),
+            };
+            deleted.push(Fence {
+                key: Key {
+                    kind,
+                    id: row.get(1).map_err(bad)?,
+                },
+                instance: row.get(2).map_err(bad)?,
+                seq: m.seq,
+            });
+        }
+        Ok(())
+    }
+
+    fn write_fences(&self, m: &mut Manifest, deleted: &[Fence]) -> R<()> {
+        let bytes = serde_json::to_vec(deleted).map_err(bad)?;
+        m.fence = nonce()?;
+        m.checksum = hash(&bytes);
+        self.write(&self.root.join(&m.fence), &bytes)?;
+        Ok(())
+    }
+
     fn reload(&self, s: &mut Inner) -> R<()> {
         let g = s.m.active.clone().ok_or(Error::Unready)?;
         let idx = s.index.as_ref().ok_or(Error::Unready)?;
@@ -996,9 +1256,9 @@ impl Catalog {
     }
     pub(crate) fn claim(&self, id: &str, rank: bool) -> R<Arc<Engine>> {
         let mut s = self.lock()?;
-        let rev = s.m.rev;
+        let seq = s.m.seq;
         let lease = s.leases.get_mut(id).ok_or(Error::Stale)?;
-        if lease.rev != rev || (rank && !lease.searched) {
+        if lease.seq != seq || (rank && !lease.searched) {
             return Err(Error::Stale);
         }
         let used = if rank {
@@ -1014,7 +1274,7 @@ impl Catalog {
     pub fn snapshot(&self, lease: &str) -> R<Arc<Engine>> {
         let s = self.lock()?;
         let l = s.leases.get(lease).ok_or(Error::Stale)?;
-        if l.rev != s.m.rev {
+        if l.seq != s.m.seq {
             return Err(Error::Stale);
         }
         Ok(l.engine.clone())
@@ -1092,11 +1352,12 @@ impl Catalog {
                     .iter()
                     .any(|h| h.identity() == *identity);
                 if verify_binding {
-                    self.visit_parts(t, |_| {})?;
+                    self.visit_parts(t, |_| Ok(()))?;
                 }
                 for d in m
                     .log
                     .iter()
+                    .map(|entry| &**entry)
                     .chain(m.pending.iter().map(|p| &p.delta))
                     .filter(|d| d.gen == t.begin.gen)
                 {
@@ -1339,7 +1600,10 @@ impl Catalog {
                 }
             };
             for t in m.gens.values().filter(|t| t.state != State::Aborted) {
-                self.visit_parts(t, |batch| batch.iter().for_each(&mut observe))?;
+                self.visit_parts(t, |batch| {
+                    batch.iter().for_each(&mut observe);
+                    Ok(())
+                })?;
             }
             for row in m
                 .log
@@ -1382,10 +1646,7 @@ impl Catalog {
         let pending = prepare(s.index.as_ref().ok_or(Error::Unready)?, d)?;
         m.seq = s.m.seq;
         if deleted.len() != s.deleted.len() {
-            let bytes = serde_json::to_vec(&deleted).map_err(bad)?;
-            m.fence = nonce()?;
-            m.checksum = hash(&bytes);
-            self.write(&self.root.join(&m.fence), &bytes)?;
+            self.write_fences(&mut m, &deleted)?;
         }
         m.pending = Some(pending);
         self.commit(s, m)?;
@@ -1423,7 +1684,7 @@ impl Catalog {
             removed: &p.remove,
         });
         m.seq = p.delta.events.last().ok_or(Error::Corrupt)?.seq;
-        m.log.push(p.delta);
+        m.log.push(Logged(Arc::new(p.delta)));
         m.rev += 1;
         let engine = Arc::new(Engine::open(idx, gen.clone(), m.rev, m.seq)?);
         let reader = self.mount(&m, &gen, idx, changes)?;
@@ -1439,7 +1700,7 @@ impl Catalog {
         Ok(())
     }
     pub fn rollback(&self, old: &str, new: &str, rev: u64) -> R<PublishReply> {
-        let (parent, seq, schema, owner, docs) = {
+        let (parent, seq, schema, owner, generation, log, deleted) = {
             let s = self.lock()?;
             require(s.m.rev == rev && s.m.previous.as_deref() == Some(old))?;
             (
@@ -1447,9 +1708,12 @@ impl Catalog {
                 s.m.seq,
                 s.m.schema.clone(),
                 s.m.owner.clone(),
-                self.materialize(&s.m.log, &s.deleted, &s.m.gens[old])?,
+                s.m.gens[old].clone(),
+                s.m.log.clone(),
+                s.deleted.clone(),
             )
         };
+        let spool = self.spool(&generation, &log, &deleted)?;
         let rid = nonce()?[..32].to_owned();
         self.begin(Begin {
             v: 1,
@@ -1462,19 +1726,41 @@ impl Catalog {
             owner,
         })?;
         let mut hashes = vec![];
-        for (part, rows) in docs.chunks(512).enumerate() {
-            let h = batch_hash(rows)?;
-            hashes.push(h);
+        let mut counts = vec![0; 3];
+        let mut flush = |rows: Vec<Doc>| -> R<()> {
+            let sha = batch_hash(&rows)?;
             self.batch(Batch {
                 v: 1,
                 rid: rid.clone(),
                 budget_ms: 5000,
                 tx: new.into(),
-                part: part as u64,
-                sha256: hex(&h),
-                rows: rows.into(),
+                part: hashes.len() as u64,
+                sha256: hex(&sha),
+                rows,
             })?;
+            hashes.push(sha);
+            Ok(())
+        };
+        let mut rows = Vec::new();
+        let mut bytes = 0;
+        spool.visit(|mut row| {
+            if generation.kb.is_some() {
+                self.projection(&generation, &row, false)?.apply(&mut row);
+            }
+            counts[row.key.kind as usize] += 1;
+            let size = serde_json::to_vec(&row).map_err(bad)?.len() + 1;
+            if !rows.is_empty() && (rows.len() == 512 || bytes + size > 7 * 1024 * 1024) {
+                flush(std::mem::take(&mut rows))?;
+                bytes = 0;
+            }
+            rows.push(row);
+            bytes += size;
+            Ok(())
+        })?;
+        if !rows.is_empty() {
+            flush(rows)?;
         }
+        drop(spool);
         self.publish(Publish {
             v: 1,
             rid,
@@ -1482,11 +1768,12 @@ impl Catalog {
             tx: new.into(),
             parent,
             through: seq,
-            counts: counts(&docs),
+            counts,
             digest: digest(&hashes),
         })
     }
     pub fn gc(&self) -> R<()> {
+        let _building = self.building.try_lock().map_err(|_| Error::Busy)?;
         let mut s = self.lock()?;
         let mut m = s.m.clone();
         let mut removed = vec![];
@@ -1497,7 +1784,7 @@ impl Catalog {
             {
                 continue;
             }
-            self.rows(t)?;
+            self.visit_parts(t, |_| Ok(()))?;
             removed.push(t.clone());
             m.gens.remove(g);
         }
@@ -1515,6 +1802,12 @@ impl Catalog {
             move_new(&self.dir(&t)?, &dir)?;
             require(node(&dir, true)? == t.inode)?;
             for (i, p) in t.parts.iter().enumerate() {
+                if let Some(side) = &p.companion {
+                    let moved = quarantine.join(nonce()?);
+                    move_new(&side.path(&dir)?, &moved)?;
+                    require(node(&moved, false)? == side.inode)?;
+                    fs::remove_file(moved).map_err(bad)?;
+                }
                 let path = dir.join(format!("{i}.json"));
                 if node(&path, false)? == p.inode {
                     let moved = quarantine.join(nonce()?);
@@ -1523,11 +1816,18 @@ impl Catalog {
                     fs::remove_file(moved).map_err(bad)?
                 }
             }
-            if let Some(disk) = t.kb_disk {
-                disk.remove(&dir.join("work_kb"))?;
+            if let Some(disk) = &t.kb_disk {
+                let path = self.finish_move(
+                    &dir,
+                    t.kb_stage.as_deref().unwrap_or("work_kb"),
+                    "work_kb",
+                    disk.inode,
+                    true,
+                )?;
+                disk.clone().remove(&path)?;
             }
             if let Some(disk) = t.disk {
-                let path = dir.join("tantivy");
+                let path = self.finish_move(&dir, &disk.stage, "tantivy", disk.inode, true)?;
                 require(node(&path, true)? == disk.inode)?;
                 for (name, id) in disk.files {
                     let path = path.join(name);
@@ -1548,20 +1848,9 @@ impl Catalog {
         Ok(())
     }
 }
-fn counts(docs: &[Doc]) -> Vec<u64> {
-    let mut n = vec![0; 3];
-    for d in docs {
-        n[d.key.kind as usize] += 1
-    }
-    n
-}
 fn blocked(f: &[Fence], d: &Doc) -> bool {
     f.iter()
         .any(|x| x.key == d.key && (x.instance.is_empty() || x.instance == d.instance))
-}
-fn replace(docs: &mut Vec<Doc>, e: &Event) {
-    docs.retain(|r| r.key != e.key);
-    docs.extend(e.doc.iter().flatten().cloned())
 }
 fn unique(docs: &[Doc]) -> R<()> {
     let mut keys = HashSet::new();
@@ -1635,6 +1924,7 @@ impl Store for Catalog {
                 retired: false,
                 disk: None,
                 kb_disk: None,
+                kb_stage: None,
                 detached_from: None,
                 kb: self
                     .hook
@@ -1663,7 +1953,7 @@ impl Store for Catalog {
         if t.kb.is_some() {
             for row in &mut r.rows {
                 let p = self.projection(t, row, true)?;
-                refs.push(Self::save_projection(t, p)?);
+                refs.push(p);
                 *row = base_doc(row);
             }
         }
@@ -1677,22 +1967,41 @@ impl Store for Catalog {
                 part.inode,
                 false,
             )?;
-            require(
-                Sha256::digest(fs::read(path).map_err(bad)?)[..] == part.base_sha.unwrap_or(sha),
-            )?
+            part.check(&path)?;
+            require(file_hash(&path)? == hex(&part.base_sha.unwrap_or(sha)))?;
+            if let Some(side) = &part.companion {
+                require(file_hash(&side.path(&dir)?)? == side.sha)?;
+            }
         } else {
             require(t.state == State::Building && r.part == t.parts.len() as u64)?;
             let stage = nonce()?;
             let name = format!("{}.json", r.part);
             require(dir.join(&name).symlink_metadata().is_err())?;
-            let inode = self.write(&dir.join(&stage), &canonical(&r.rows)?)?;
+            let bytes = canonical(&r.rows)?;
+            let inode = self.write(&dir.join(&stage), &bytes)?;
+            let companion = if t.kb.is_some() {
+                let name = nonce()?;
+                let path = dir.join(&name);
+                let data = serde_json::to_vec(&refs).map_err(bad)?;
+                Some(Companion {
+                    name,
+                    inode: self.write(&path, &data)?,
+                    modified: modified(&path)?,
+                    len: data.len() as u64,
+                    sha: hash(&data),
+                })
+            } else {
+                None
+            };
             t.parts.push(Part {
+                size: Some(bytes.len() as u64),
+                companion,
                 modified: modified(&dir.join(&stage))?,
                 stage: stage.clone(),
                 inode,
                 sha,
                 base_sha: t.kb.as_ref().map(|_| batch_hash(&r.rows)).transpose()?,
-                refs,
+                refs: vec![],
             });
             self.commit(&mut s, m)?;
             self.finish_move(&dir, &stage, &name, inode, false)?;
@@ -1724,64 +2033,140 @@ impl Store for Catalog {
         }
         require(m.active == r.parent && m.seq == r.through)?;
         let dir = self.dir(t)?;
-        let deleted = s.deleted.clone();
+        let hook =
+            t.kb.as_ref()
+                .map(|identity| {
+                    self.snapshots
+                        .lock()
+                        .map_err(bad)?
+                        .iter()
+                        .find(|entry| entry.identity() == *identity)
+                        .cloned()
+                        .ok_or(Error::Unready)
+                })
+                .transpose()?;
+        let snapshot = hook.as_ref().and_then(|entry| entry.work_snapshot());
+        let tuple = snapshot.map(|kb| kb.identity.tuple(&r.tx, m.rev + 1, m.seq));
+        let mut deleted = s.deleted.clone();
         let stamp = s.stamp.clone();
         drop(s);
-        let docs = self.materialize(&m.log, &deleted, t)?;
-        require(counts(&docs) == r.counts)?;
-        unique(&docs)?;
-        let keys: HashSet<_> = docs
-            .iter()
-            .map(|row| index::pk(&row.key, &row.library))
-            .collect();
-        require(docs.iter().all(|row| {
-            row.edges
-                .iter()
-                .all(|a| keys.contains(&index::pk(&a.to, &row.library)))
-        }))?;
-        drop(keys);
-        let disk = if let Some(disk) = &t.disk {
-            disk.clone()
+        let spool = self.spool(t, &m.log, &deleted)?;
+        spool.validate(&r.counts)?;
+        self.replacement_fences(&m, &spool, &mut deleted)?;
+        let mut staged = None;
+        let path = if t.disk.is_some() {
+            self.disk(t)?
         } else {
-            let stage = nonce()?;
-            let path = dir.join(&stage);
-            drop(index::build_on_disk(
-                &path,
-                if t.kb.is_some() {
-                    docs.iter().map(base_doc).collect()
-                } else {
-                    docs
-                },
-            )?);
-            self.sync(&File::open(&dir).map_err(bad)?)?;
-            Disk::capture(&path, stage)?
+            let stage = Stage::new(&dir)?;
+            spool.build(&stage.path)?;
+            let path = stage.path.clone();
+            staged = Some(stage);
+            path
         };
+        let mut side = None;
+        let kb_path = if let (Some(kb), Some(identity)) = (snapshot, &tuple) {
+            if t.kb_disk.is_some() {
+                Some(self.kb_path(t)?)
+            } else {
+                let stage = Stage::new(&dir)?;
+                kb.build_candidate(&spool, &stage.path, identity)?;
+                let path = stage.path.clone();
+                side = Some(stage);
+                Some(path)
+            }
+        } else {
+            None
+        };
+        drop(spool);
+        let candidate = index::open_mmap(&path)?;
+        require(candidate.validate_checksum().map_err(bad)?.is_empty())?;
+        require(
+            candidate.reader().map_err(bad)?.searcher().num_docs() == r.counts.iter().sum::<u64>(),
+        )?;
+        let kb_reader = if let (Some(kb), Some(identity), Some(path)) = (snapshot, &tuple, &kb_path)
+        {
+            Some(kb.reader(&candidate, path, identity)?)
+        } else {
+            None
+        };
+        let disk = Disk::capture(
+            &path,
+            match &staged {
+                Some(stage) => stage.name()?,
+                None => t.disk.as_ref().ok_or(Error::Corrupt)?.stage.clone(),
+            },
+        )?;
+        let kb_disk = kb_path.as_deref().map(KbDisk::capture).transpose()?;
+        if let Some(previous) = &t.disk {
+            require(previous == &disk)?;
+        }
+        if t.kb_disk.is_some() {
+            require(t.kb_disk == kb_disk)?;
+        }
+        self.sync(&File::open(&dir).map_err(bad)?)?;
         let mut s = self.lock()?;
-        require(s.stamp == stamp)?;
+        let check_hook = || -> R<()> {
+            if let Some(hook) = &hook {
+                require(
+                    self.snapshots
+                        .lock()
+                        .map_err(bad)?
+                        .iter()
+                        .any(|entry| Arc::ptr_eq(entry, hook)),
+                )?;
+            }
+            Ok(())
+        };
+        check_hook()?;
+        require(s.stamp == stamp && s.m.active == r.parent && s.m.seq == r.through)?;
         let t = m.gens.get_mut(&r.tx).ok_or(Error::Conflict)?;
         self.verify_parts(t)?;
         t.disk = Some(disk);
+        t.kb_disk = kb_disk;
+        if let Some(stage) = &side {
+            t.kb_stage = Some(stage.name()?);
+        }
         t.state = State::Verified;
         t.intent = Some(r.clone());
-        self.commit(&mut s, m.clone())?;
+        let checkpoint = self.commit(&mut s, m.clone());
+        for stage in staged.iter_mut().chain(side.iter_mut()) {
+            stage.registered = checkpoint.is_ok() || s.dead;
+        }
+        checkpoint?;
+        let stamp = s.stamp.clone();
         let t = &m.gens[&r.tx];
         let path = self.disk(t)?;
-        verify_meta(t, &path)?;
-        let idx = index::open_mmap(&path)?;
-        let engine = Arc::new(Engine::open(&idx, r.tx.clone(), m.rev + 1, m.seq)?);
-        m.rev += 1;
-        let kb_reader = self.mount(&m, &r.tx, &idx, None)?;
-        let kb_path = dir.join("work_kb");
-        if kb_reader.is_some() && kb_path.try_exists().map_err(bad)? {
-            m.gens.get_mut(&r.tx).ok_or(Error::Corrupt)?.kb_disk = Some(KbDisk::capture(&kb_path)?);
+        if t.kb_disk.is_some() {
+            self.kb_path(t)?;
         }
-        self.validate(&s)?;
+        drop(s);
+        let idx = index::open_mmap(&path)?;
+        m.rev += 1;
+        let engine = Arc::new(Engine::open(&idx, r.tx.clone(), m.rev, m.seq)?);
+        let kb_reader = if snapshot.is_some() {
+            kb_reader
+        } else {
+            self.mount(&m, &r.tx, &idx, None)?
+        };
+        let mut s = self.lock()?;
+        check_hook()?;
+        require(s.stamp == stamp && s.m.active == r.parent && s.m.seq == r.through)?;
+        self.verify_parts(t)?;
+        let disk = t.disk.as_ref().ok_or(Error::Corrupt)?;
+        require(Disk::capture(&path, disk.stage.clone())? == *disk)?;
+        if let Some(expected) = &t.kb_disk {
+            require(KbDisk::capture(&self.kb_path(t)?)? == *expected)?;
+        }
         if let Some(g) = &m.active {
             m.gens.get_mut(g).ok_or(Error::Corrupt)?.retired = true
         }
         m.previous = m.active.replace(r.tx.clone());
         m.gens.get_mut(&r.tx).ok_or(Error::Corrupt)?.state = State::Published;
+        if deleted.len() != s.deleted.len() {
+            self.write_fences(&mut m, &deleted)?;
+        }
         self.commit(&mut s, m)?;
+        s.deleted = deleted;
         s.index = Some(idx);
         s.pins.retain(|(_, w)| w.strong_count() > 0);
         s.pins.push((r.tx, Arc::downgrade(&engine)));
@@ -1834,9 +2219,11 @@ impl Store for Catalog {
         let lease = nonce()?;
         let rev = s.m.rev;
         let engine = s.engine.clone().ok_or(Error::Unready)?;
+        let seq = s.m.seq;
         s.leases.insert(
             lease.clone(),
             Lease {
+                seq,
                 start: Instant::now(),
                 searched: false,
                 ranked: false,
@@ -1884,7 +2271,21 @@ impl Store for Catalog {
     fn status(&self, r: Status) -> R<StatusReply> {
         let s = self.lock()?;
         let t = s.m.gens.get(&r.tx).ok_or(Error::Conflict)?;
-        self.rows(t)?;
+        let dir = self.dir(t)?;
+        for (number, part) in t.parts.iter().enumerate() {
+            let path = self.finish_move(
+                &dir,
+                &part.stage,
+                &format!("{number}.json"),
+                part.inode,
+                false,
+            )?;
+            part.check(&path)?;
+            require(file_hash(&path)? == hex(&part.base_sha.unwrap_or(part.sha)))?;
+            if let Some(side) = &part.companion {
+                require(file_hash(&side.path(&dir)?)? == side.sha)?;
+            }
+        }
         Ok(StatusReply {
             v: 1,
             rid: r.rid,

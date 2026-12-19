@@ -21,6 +21,7 @@ from app.catalog_models import (
     SourceIdentity,
 )
 from app.query_work import query_deadline
+from app.m4_sync.isolation import evidence
 
 from .catalog import KINDS, Catalog
 from .wire import DEFS, Busy, Pool, remaining, require, validate
@@ -35,7 +36,11 @@ class Snapshot:
     epoch: int
     source: SourceIdentity
     route: tuple
+    approvals: list
+    sequence: int
+    term: str
     ranked: bool = False
+    cut: frozenset[str] = frozenset()
 
 
 class Breaker:
@@ -196,7 +201,10 @@ class TantivySidecarBackend(Catalog):
         return result
 
     def search_candidates(self, request, *, budget=None, kinds=None):
-        end = min(query_deadline.get() or float("inf"), time.monotonic() + 0.8) - 0.1
+        # Subsonic supplies a profile deadline. _search still clamps to the lease TTL.
+        deadline = query_deadline.get()
+        ceiling = 5.0 if kinds and deadline is not None else 0.8
+        end = min(deadline or float("inf"), time.monotonic() + ceiling) - 0.1
         try:
             remaining(end)
             if budget and (budget.cancelled() or budget.stop()):
@@ -261,6 +269,7 @@ class TantivySidecarBackend(Catalog):
 
     def _search(self, gen, seq, params, end, *, expected=None):
         epoch = self.epoch()
+        approvals = evidence(self)
         start = time.monotonic()
         a = self.query.call("acquire", gen=gen, end=end, tagged=gen == "active")
         lease = a["lease"]
@@ -306,7 +315,8 @@ class TantivySidecarBackend(Catalog):
                 tuple(hits), a["gen"], str(a["rev"]), bool(cut), "cap" if cut else "complete"
             )
             snap = Snapshot(
-                result, lease, end, tuple(indices), epoch, self.source_identity, (gen, seq)
+                result, lease, end, tuple(indices), epoch, self.source_identity, (gen, seq),
+                approvals, a["seq"], params["q"], cut=frozenset(cut)
             )
             remaining(end)
             with self.lock:
@@ -329,10 +339,16 @@ class TantivySidecarBackend(Catalog):
         if snapshot:
             self._release(snapshot.lease, snapshot.end)
 
+    def approvals_changed(self, result):
+        with self.lock:
+            snap = self.pending.get(id(result))
+            return not snap or snap.approvals != evidence(self)
+
     def snapshot(self, result, *, rank=False):
         with self.lock:
             snap = self.pending.get(id(result))
             require(snap and snap.result is result and snap.source == self.source_identity)
+            require(snap.approvals == evidence(self))
             remaining(snap.end)
             if rank:
                 require(not snap.ranked)
@@ -397,6 +413,7 @@ class TantivySidecarBackend(Catalog):
                 refs=[{"kind": k, "id": v} for k, v in refs],
             )
             require(reply["valid"] and reply["epoch"] == snap.epoch)
+            require(snap.approvals == evidence(self))
             yield
-            require(self.epoch() == snap.epoch)
+            require(self.epoch() == snap.epoch and snap.approvals == evidence(self))
             remaining(snap.end + 0.1)

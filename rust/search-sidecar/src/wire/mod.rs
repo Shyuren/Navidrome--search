@@ -85,17 +85,76 @@ fn omit_defaults(value: &mut serde_json::Value) {
     }
 }
 
-static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(concat!(
-        r"(?i)(?:^|[^a-z0-9_])(?:(?:bearer|basic)\s+\S|",
-        r"(?:u|p|t|s|user|username|password|passwd|token|access_token|",
-        r"authorization|cookie|api[_-]?key|secret|session|auth)\s*[:=]|enc:[a-f0-9]+)"
+static CREDENTIAL: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(concat!(
+        r"(?i-u)",
+        r#"(?:^|[^a-z0-9_])(?:bearer\s+\S|enc:[a-f0-9]+|"#,
+        r#"(?:password|passwd|(?:client_)?secret|(?:(?:access|refresh)_)?token|salt|"#,
+        r#"authorization|cookie|api[_-]?key)['"]?\s*[:=]\s*['"]?[^\s'"&;])|"#,
+        r#"(?:^|[^a-z0-9_-])(?:ey[a-z0-9_-]+|ew[a-z0-9_-]+|e30)\.[a-z0-9_-]+\.[a-z0-9_-]+|"#,
+        r#"(?:^|[?&;\s])(?:session|auth|user|username)\s*=\s*[^\s&;]|"#,
+        r#"(?:[?&;]\s*[upts]\s*=\s*|^\s*[upts]=)[^\s&;]|"#,
+        r#"(?:^|[\s{,])['"]?[upts]['"]?\s*[:=]\s*[^\s&;,]+[&;,\s]+['"]?[upts]['"]?\s*[:=]"#,
     ))
     .unwrap()
 });
 
+static BASIC: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(r"(?i-u)(?:^|[^a-z0-9_])basic\s+([a-z0-9+/]{4,}|[a-z0-9+/]{3}=)")
+        .unwrap()
+});
+static BASE64_COLON: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(concat!(
+        r"^(?:[A-Za-z0-9+/]{4})*",
+        r"(?:O[g-v]|[A-Za-z0-9+/][DTjz][o-r]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6)",
+    ))
+    .unwrap()
+});
+
+static ENCODED_KEY: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(r"(?-u)(?:^|[?&;\s])([a-zA-Z0-9_+-]*%[a-zA-Z0-9_%+-]*)\s*=\s*[^\s&;]")
+        .unwrap()
+});
+
+fn decoded_key(key: &[u8]) -> Option<String> {
+    let mut bytes = key.iter().copied();
+    let mut decoded = String::new();
+    while let Some(byte) = bytes.next() {
+        let value = if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            char::from_u32(high * 16 + low)?
+        } else {
+            char::from(byte)
+        };
+        decoded.push(value);
+    }
+    Some(decoded)
+}
+
 fn public(text: &str) -> bool {
-    !text.chars().any(char::is_control) && !CREDENTIAL.is_match(text)
+    if text.chars().any(char::is_control) || CREDENTIAL.is_match(text.as_bytes()) {
+        return false;
+    }
+    if BASIC
+        .captures_iter(text.as_bytes())
+        .any(|captures| captures[1].len() % 4 != 1 && BASE64_COLON.is_match(&captures[1]))
+    {
+        return false;
+    }
+    if !text.contains('%') || !text.contains('=') {
+        return true;
+    }
+    !ENCODED_KEY.captures_iter(text.as_bytes()).any(|captures| {
+        decoded_key(&captures[1]).is_some_and(|key| {
+            let key = key.trim_matches(|ch: char| ch.is_ascii_whitespace() || ch == '\x0b');
+            key.bytes()
+                .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'_'))
+                && CREDENTIAL
+                    .find(format!("?{key}=x").as_bytes())
+                    .is_some_and(|matched| matched.start() == 0)
+        })
+    })
 }
 fn name(text: &str) -> bool {
     text.len() <= 4096 && public(text)

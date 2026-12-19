@@ -7,6 +7,7 @@ import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 from app.access_log import install_m3_access_log_redaction
@@ -19,7 +20,7 @@ from app.subsonic_batch import BatchClient
 from app.subsonic_candidates import recall as build_recall
 from app.subsonic_candidates import weak_recall_enabled
 from app.subsonic_codec import decode_budget, fail, render, visible_groups
-from app.subsonic_contract import Result, Services
+from app.subsonic_contract import Result, Services, Wire
 from app.subsonic_hydrate import batch_auth_equivalent, build_hydrate
 
 DEGRADE_ORDER = ("stop_ai", "stop_weak_recall", "stop_build", "bypass")
@@ -65,6 +66,10 @@ class Runtime:
 
         async def transport(outbound):
             wire = await online_pool(outbound, budget=decode_budget.get(), deadline=_deadline.get())
+            if self.sidecar and b'\x10' in wire.body and wire.body.lstrip().startswith(b'<'):
+                from app.m4_edge.entries import verified_xml
+
+                wire = replace(wire, body=verified_xml(reader, _request.get()["snapshot"], wire.body))
             if self.sidecar and wire.status in {401, 403} and _request.get() is not None:
                 _request.get().setdefault("terminal", wire)
             return wire
@@ -75,23 +80,36 @@ class Runtime:
             from app.m4_edge.entries import rank_rows
 
             state = _request.get()
-            verified, refs = await reader.run(rank_rows, reader, state["snapshot"], rows)
+            try:
+                verified, refs = await reader.run(rank_rows, reader, state["snapshot"], rows)
+            except ValueError:
+                if reader.approvals_changed(state["snapshot"]):
+                    state["terminal"] = Wire(503, (), b"")
+                    return None
+                raise
+            # A capped source cannot prove that a short group is exhausted.
+            for kind, end in state.get("required", {}).items():
+                if sum(row.kind == kind for row in verified) < end:
+                    return None
             state["refs"] = refs
             return verified
 
         self._transport = transport
-        self._hydrate = build_hydrate(transport, batch=self.batch,
-                                      stock_verified=bool(self.stock_version),
-                                      edge_rank=rank if self.sidecar else None)
         profile = os.environ.get("M3_DEPLOYMENT_PROFILE", "wan")
         if profile not in {"local", "wan", "batch"}:
             raise ValueError("Invalid M3 deployment profile")
         if profile == "batch" and self.batch is None:
             raise ValueError("Batch profile requires the batch capability")
+        wan = self.sidecar and profile == "wan" and self.batch is None
         self.ceiling = min(settings.search_enhancement_timeout_seconds,
-                           {"local": .4, "wan": 1.5, "batch": .8}[profile])
-        if self.sidecar:
+                           {"local": .4, "wan": 5.0 if wan else 1.5, "batch": .8}[profile])
+        if self.sidecar and not wan:
             self.ceiling = min(self.ceiling, .8)
+        self.wide = wan and self.ceiling > .8
+        self._hydrate = build_hydrate(transport, batch=self.batch,
+                                      stock_verified=bool(self.stock_version),
+                                      edge_rank=rank if self.sidecar else None, wide=self.wide,
+                                      configured=settings.m3_library_ids if self.sidecar else None)
         self.worker.paused = lambda: "stop_ai" in self.degradation
         self._sync_observation = None
         self.management_app = build_observe_app(metrics=self.metrics, readiness=self.readiness,
@@ -190,12 +208,15 @@ class Runtime:
         try:
             if self.sidecar:
                 from app.m4_edge.entries import recall
-                candidates = await recall(self.reader, req, scope, self.batch, _request.get())
+                candidates = await recall(self.reader, req, scope, self.batch, _request.get(),
+                                          wide=self.wide)
             else:
                 candidates = await self._recall(req, scope, deadline)
+            reason = "complete" if candidates is not None else "unavailable"
+            if self.sidecar and getattr(_request.get().get("snapshot"), "truncated", False):
+                reason = "cap"
             self._event(req, "recall", start, "ok" if candidates is not None else "fallback",
-                        "complete" if candidates is not None else "unavailable",
-                        len(candidates or ()))
+                        reason, len(candidates or ()))
             return candidates
         except TimeoutError:
             self._last_failure = time.monotonic()
@@ -261,6 +282,8 @@ class Runtime:
                         self._commit, req, scope, candidates, result, deadline,
                         timeout=max(0, deadline - time.monotonic()))
             except (ValueError, OSError):
+                if self.sidecar and self.reader.approvals_changed(_request.get()["snapshot"]):
+                    return Wire(503, (), b"")
                 return fail(scope.envelope, 0, "Search unavailable", req.format)
             self._event(req, "render", start)
             visible = {(('song' if kind == 'match' else kind), row['id'])

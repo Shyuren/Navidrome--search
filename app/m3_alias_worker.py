@@ -46,6 +46,8 @@ class LocalProvider:
 
 
 class AliasWorker:
+    """Queue public suggestions only. M6 validates them against a pinned base Doc."""
+
     def __init__(self, settings, provider=None, *, clock=None, timeout=None, gate=None):
         self.gate = gate
         self.enabled = settings.m3_ai_enabled

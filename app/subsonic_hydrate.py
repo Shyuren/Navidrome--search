@@ -9,9 +9,9 @@ from weakref import WeakKeyDictionary
 
 from app.query_work import query_deadline
 from app.subsonic_auth import authorize
-from app.subsonic_batch import BatchRequest, decode_objects, valid_id
+from app.subsonic_batch import BatchRequest, valid_id
 from app.subsonic_candidates import _search_slot, rank_verified
-from app.subsonic_codec import AUTH_KEYS, decode_budget
+from app.subsonic_codec import AUTH_KEYS, decode_budget, decode_objects
 from app.subsonic_contract import Result, Scope, UpstreamRequest, Verified
 
 SEARCH_CONCURRENCY = 4
@@ -38,7 +38,7 @@ class Read:
     include_self: bool = False
 
 
-def plan(req, scope, candidates, budget=READ_LIMIT):
+def plan(req, scope, candidates, budget=READ_LIMIT, *, wide=False):
     """Select each group's window in arrival order, rotate, then coalesce albums."""
     if type(budget) is not int or budget < 0:
         raise ValueError('Invalid read budget')
@@ -90,7 +90,7 @@ def plan(req, scope, candidates, budget=READ_LIMIT):
         if key not in emitted:
             emitted.add(key)
             reads.append(read)
-            if len(reads) >= min(READ_LIMIT, budget):
+            if len(reads) >= min(64 if wide else READ_LIMIT, budget):
                 break
     return tuple(reads) if budget else ()
 
@@ -110,7 +110,7 @@ def _envelope(wire):
     return root
 
 
-def _object(kind, ident, payload, scope):
+def _object(kind, ident, payload, scope, configured=None):
     if not isinstance(payload, dict) or payload.get('id') != ident:
         raise ValueError('Read identity mismatch')
     name = payload.get('title' if kind == 'song' else 'name')
@@ -122,7 +122,7 @@ def _object(kind, ident, payload, scope):
         raise ValueError('Read type mismatch')
     library = payload.get('musicFolderId')
     libraries = ()
-    if library is not None:
+    if 'musicFolderId' in payload:
         try:
             if isinstance(library, bool) or str(int(library)) != str(library):
                 raise ValueError('Library type')
@@ -134,6 +134,8 @@ def _object(kind, ident, payload, scope):
     elif scope.target != scope.allowed:
         # Only the transactional batch protocol can prove a strict subset.
         raise ValueError('Unproven scoped object')
+    elif len(scope.allowed) == 1 and scope.allowed == configured:
+        libraries = tuple(scope.allowed)
     relations = [v for v in (payload.get('artistId'), payload.get('albumId')) if valid_id(v)]
     roles = []
     for edge in payload.get('artists', ()):
@@ -154,7 +156,7 @@ def _object(kind, ident, payload, scope):
         'main_artists_complete': payload.get('mainArtistsComplete') in (True, 'true')})
 
 
-def verify(read, wire, scope, *, single_album=False):
+def verify(read, wire, scope, *, single_album=False, configured=None):
     if read.kind not in _KINDS or not valid_id(read.id):
         raise ValueError('Invalid read')
     root = _envelope(wire)
@@ -165,7 +167,7 @@ def verify(read, wire, scope, *, single_album=False):
     if set(root) & set(_KINDS) != {read.kind}:
         raise ValueError('Wrong read container')
     payload = root.get(read.kind)
-    main = _object(read.kind, read.id, payload, scope)
+    main = _object(read.kind, read.id, payload, scope, configured)
     aggregate = read.kind == 'album' and read.expected_keys != (read.id,)
     if not aggregate:
         return (main,) if main is not None else ()
@@ -181,7 +183,7 @@ def verify(read, wire, scope, *, single_album=False):
         seen.add(row['id'])
         if row['id'] not in read.expected_keys or row.get('albumId') != read.id:
             continue
-        verified = _object('song', row['id'], row, scope)
+        verified = _object('song', row['id'], row, scope, configured)
         found[row['id']] = verified
     result = [found[key] for key in read.expected_keys if found.get(key) is not None]
     if read.include_self and main is not None:
@@ -215,7 +217,8 @@ def batch_auth_equivalent(req):
         or (values.get('t') and values.get('s') and not values.get('p'))))
 
 
-def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=False, edge_rank=None):
+def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=False,
+                  edge_rank=None, wide=False, configured=None):
     """The transport owns stream cleanup; its await ends after real IO stops.
 
     Production catalog candidates default to fresh caller-only authorization;
@@ -239,7 +242,8 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
             return Result({})
         search_slots, global_slots = _slots()
         local_slots = asyncio.Semaphore(ID_PARALLEL)
-        reads = plan(req, scope, candidates)
+        expanded = wide and catalog_candidates and req.op in {'search2', 'search3'}
+        reads = plan(req, scope, candidates, 64 if expanded else READ_LIMIT, wide=expanded)
         resolved, tasks = {}, []
         revoked, complete = False, True
         credentials = tuple((k, v) for k, v in dict(req.params + req.form).items()
@@ -278,7 +282,8 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
                         credentials + (('id', read.id),), req.auth.headers)
                     wire = await transport(outbound)
                     rows = () if wire.status == 404 else verify(
-                        read, wire, scope, single_album=edge_rank is not None)
+                        read, wire, scope, single_album=edge_rank is not None,
+                        configured=configured if catalog_candidates and revalidate is None else None)
                     if time.monotonic() < deadline:
                         decide(read, rows)
                 except _Revoked:
@@ -306,9 +311,19 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
                             resolved.update({(c.kind, c.id): found.get((c.kind, c.id))
                                              for c in selected})
                         else:
-                            tasks = [asyncio.create_task(read_one(read)) for read in reads]
-                            pending = set(tasks)
-                            while pending:
+                            queue = iter(reads)
+                            pending = set()
+                            while True:
+                                # Bound live tasks as well as active upstream IO.
+                                while len(pending) < ID_PARALLEL:
+                                    read = next(queue, None)
+                                    if read is None:
+                                        break
+                                    task = asyncio.create_task(read_one(read))
+                                    tasks.append(task)
+                                    pending.add(task)
+                                if not pending:
+                                    break
                                 done, pending = await asyncio.wait(
                                     pending, return_when=asyncio.FIRST_COMPLETED)
                                 for task in done:
@@ -318,7 +333,10 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
                                         raise
                                     except Exception:  # noqa: BLE001 -- failed read stays unresolved
                                         complete = False
-                                await check_scope()
+                                # WAN reads already reauthorize inside each slot. Avoid a
+                                # serial folder round trip on every partial completion.
+                                if not expanded:
+                                    await check_scope()
                         await check_scope()
                     finally:
                         # Keep the search slot until every child has closed its IO.

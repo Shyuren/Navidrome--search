@@ -729,12 +729,24 @@ class SearchIndexer:
 
     def resolve_query(self, raw_query: str, *, kind: str | None = None) -> list[str]:
         """Return the original query and bounded FTS-ranked real metadata values."""
+        from app.m4_sync.isolation import safe
+
+        if not safe(raw_query):
+            return [raw_query]
         query = strip_query_quotes(raw_query)
         normalized = _normalize(query)
         if (not normalized or len(raw_query) > 256 or self.max_query_variants == 1
                 or (len(normalized) == 1 and normalized.isascii() and normalized.isalpha())
                 or kind not in (None, "songs", "artists", "albums")):
             return [raw_query]
+
+        version = self._database.read_version()
+        values = self._resolve_query(raw_query, query, kind=kind)
+        if self._database.read_version() != version:
+            return [raw_query]
+        return [name for name in values if safe(name)]
+
+    def _resolve_query(self, raw_query: str, query: str, *, kind: str | None) -> list[str]:
         # Do not abbreviate input: "Lemonade" must not match every "l" initial.
         self._query_aliases.custom_path = self.custom_aliases_path
         groups = self._query_aliases.expand_by_kind(query, kind=kind, limit=self.max_query_variants)

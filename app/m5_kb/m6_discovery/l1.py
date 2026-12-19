@@ -1,0 +1,502 @@
+"""L1 deterministic public-title normalization, shell stripping and lexicon."""
+
+from __future__ import annotations
+
+import re
+import unicodedata as ud
+from dataclasses import dataclass
+from hashlib import sha256
+
+from app.m5_kb.m6_contract import SERIES_ROOTS
+
+_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\u2043\ufe58\ufe63]")
+_SEPARATORS = " \t\r\n-_:：·・/|,，;；"
+_TRIM_RE = re.compile(r"^[" + re.escape(_SEPARATORS) + r"]+|[" + re.escape(_SEPARATORS) + r"]+$")
+_BOUNDARY_CHARS = r"\s\-_:：·・/|,，\"'()\[\]{}（）【】「」『』"
+_BOUNDARY_SEP = "[" + _BOUNDARY_CHARS + "]+"
+_BOUNDARY_LOOKBEHIND = r"(?<![^" + _BOUNDARY_CHARS + r"])"
+_SCRIPT_ADJACENT = r"[\u3040-\u30ff\u3400-\u9fff]"
+
+
+def normalize_display(raw: str) -> str:
+    """NFKC, dash and whitespace normalization while preserving display case."""
+    text = ud.normalize("NFKC", raw)
+    text = _DASH_RE.sub("-", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s*-\s*", "-", text)
+    return text.strip()
+
+
+def fold_key(raw: str) -> str:
+    """Case-folded comparison key used by matching and cache digests."""
+    text = ud.normalize("NFKC", raw).casefold()
+    text = _DASH_RE.sub(" ", text)
+    text = re.sub(r"[\s\-_·・:：/|,，]+", " ", text)
+    return " ".join(text.split())
+
+
+def match_key(raw: str) -> str:
+    """Exact-name comparison key: punctuation/space and case insensitive."""
+    return re.sub(r"[\W_]+", "", fold_key(raw), flags=re.UNICODE)
+
+
+def canonical_name_digest(raw: str) -> str:
+    return sha256(match_key(raw).encode("utf-8")).hexdigest()
+
+
+# Longest shells first so "Original Motion Picture Score/Soundtrack" is not
+# partially stripped by the shorter "soundtrack" token.
+_SHELL_TOKENS: tuple[tuple[str, str], ...] = (
+    ("original motion picture score/soundtrack", "soundtrack"),
+    ("original motion picture soundtrack", "soundtrack"),
+    ("original motion picture score", "soundtrack"),
+    ("original sound track", "soundtrack"),
+    ("original soundtrack", "soundtrack"),
+    ("complete cd-box", "packaging"),
+    ("complete cd box", "packaging"),
+    ("song best box", "packaging"),
+    ("オリジナル・サウンドトラック", "soundtrack"),
+    ("オリジナルサウンドトラック", "soundtrack"),
+    ("best box", "packaging"),
+    ("cd-box", "packaging"),
+    ("cd box", "packaging"),
+    ("电视原声带", "soundtrack"),
+    ("電視原聲帶", "soundtrack"),
+    ("电影原声带", "soundtrack"),
+    ("電影原聲帶", "soundtrack"),
+    ("原声带", "soundtrack"),
+    ("原聲帶", "soundtrack"),
+    ("tvアニメ", "wrapper"),
+    ("テレビアニメ", "wrapper"),
+    ("サウンドトラック", "soundtrack"),
+    ("soundtrack", "soundtrack"),
+    ("ost", "soundtrack"),
+    ("卷盘包装", "packaging"),
+    ("卷盤包裝", "packaging"),
+)
+
+_SOUNDTRACK_HINT_RE = re.compile(
+    r"(?:ost|soundtrack|original\s+sound|原声|原聲|サウンドトラック|オリジナル"
+    r"|主题曲|主題曲|主题歌|主題歌|插曲|テーマ|音楽集|音乐集)",
+    re.IGNORECASE,
+)
+_COMPILATION_RE = re.compile(
+    r"(?:多作品|拼盘|拼盤|合辑|合輯|合集|compilation|omnibus|multi[\s-]?work"
+    r"|various\s+artists|群星)",
+    re.IGNORECASE,
+)
+_COVER_RE = re.compile(
+    r"(?:翻唱|翻唱集|翻唱輯|covers?\b|tribute|karaoke|卡拉\s*ok|伴奏集)",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_POP_RE = re.compile(
+    r"(?:同名流行专辑|同名流行專輯|流行专辑|流行專輯|pop\s*album|ordinary\s+pop"
+    r"|流行歌曲集)",
+    re.IGNORECASE,
+)
+_FOREIGN_SCRIPT_RE = re.compile(r"[A-Za-z\u3040-\u30ff\u0400-\u04ff\uac00-\ud7af]")
+
+# The frozen three groups are always present first; the extended built-in
+# entries cover additional high-confidence public works from acceptance data.
+_EXTRA_ROOT_GROUPS = (
+    ("tokyo_ghoul", ("东京喰种", "東京喰種", "Tokyo Ghoul")),
+    ("fuyao", ("扶摇", "扶揺", "Legend of Fuyao")),
+)
+
+
+@dataclass(frozen=True)
+class RootGroup:
+    key: str
+    variants: tuple[str, ...]
+    requires_context: bool = False
+    parent_key: str | None = None
+
+
+def _make_root_groups() -> tuple[RootGroup, ...]:
+    groups: list[RootGroup] = []
+    for key, raw_variants in SERIES_ROOTS.items():
+        groups.append(
+            RootGroup(
+                key=key,
+                variants=tuple(str(v) for v in raw_variants),
+                requires_context=(key == "zi_o"),
+                parent_key=("kamen_rider" if key == "zi_o" else None),
+            )
+        )
+    for key, variants in _EXTRA_ROOT_GROUPS:
+        groups.append(RootGroup(key=key, variants=tuple(str(v) for v in variants)))
+    return tuple(groups)
+
+
+def _variant_pattern(variant: str) -> re.Pattern[str]:
+    folded = fold_key(variant)
+    parts = [re.escape(part) for part in folded.split() if part]
+    body = r"\s*".join(parts)
+    if folded and folded[0].isascii() and folded[0].isalnum():
+        body = r"(?<![0-9a-z])" + body
+    if folded and folded[-1].isascii() and folded[-1].isalnum():
+        body = body + r"(?![0-9a-z])"
+    return re.compile(body, re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Lexicon:
+    """Extensible trilingual root dictionary."""
+
+    groups: tuple[RootGroup, ...]
+
+    def __post_init__(self):
+        object.__setattr__(self, "groups", tuple(self.groups))
+        for group in self.groups:
+            if not isinstance(group, RootGroup):
+                raise TypeError("RootGroup required")
+            if not group.variants:
+                raise ValueError("empty root group")
+
+    @property
+    def version(self) -> str:
+        payload = "|".join(
+            f"{group.key}:{','.join(group.variants)}:{int(group.requires_context)}"
+            for group in self.groups
+        )
+        return sha256(payload.encode("utf-8")).hexdigest()
+
+    def extend(self, groups) -> "Lexicon":
+        seen = {group.key for group in self.groups}
+        extra: list[RootGroup] = []
+        for group in groups:
+            if isinstance(group, RootGroup):
+                item = group
+            else:
+                key, variants = group[0], group[1]
+                item = RootGroup(key=str(key), variants=tuple(str(v) for v in variants))
+            if item.key not in seen:
+                extra.append(item)
+                seen.add(item.key)
+        return Lexicon(self.groups + tuple(extra))
+
+    def match(self, text: str) -> tuple[RootGroup, ...]:
+        folded = fold_key(text)
+        matched: list[RootGroup] = []
+        for group in self.groups:
+            if any(_variant_pattern(variant).search(folded) for variant in group.variants):
+                matched.append(group)
+        return tuple(matched)
+
+
+DEFAULT_LEXICON = Lexicon(_make_root_groups())
+
+
+@dataclass(frozen=True)
+class L1Result:
+    status: str
+    reason: str = ""
+    cleaned_name: str = ""
+    normalized_name: str = ""
+    root_key: str = ""
+    parent_root_key: str = ""
+    verified_names: tuple[str, ...] = ()
+    ost_like: bool = False
+    soundtrack_evidence: bool = False
+    shells_removed: tuple[str, ...] = ()
+    requires_proven: bool = False
+    has_foreign_name: bool = False
+    work_context: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+    def to_dict(self) -> dict:
+        return {
+            "status": self.status,
+            "reason": self.reason,
+            "cleaned_name": self.cleaned_name,
+            "normalized_name": self.normalized_name,
+            "root_key": self.root_key,
+            "parent_root_key": self.parent_root_key,
+            "verified_names": list(self.verified_names),
+            "ost_like": self.ost_like,
+            "soundtrack_evidence": self.soundtrack_evidence,
+            "shells_removed": list(self.shells_removed),
+            "requires_proven": self.requires_proven,
+            "has_foreign_name": self.has_foreign_name,
+            "work_context": self.work_context,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "L1Result":
+        return cls(
+            status=str(data.get("status", "")),
+            reason=str(data.get("reason", "")),
+            cleaned_name=str(data.get("cleaned_name", "")),
+            normalized_name=str(data.get("normalized_name", "")),
+            root_key=str(data.get("root_key", "")),
+            parent_root_key=str(data.get("parent_root_key", "")),
+            verified_names=tuple(data.get("verified_names", ())),
+            ost_like=bool(data.get("ost_like", False)),
+            soundtrack_evidence=bool(data.get("soundtrack_evidence", False)),
+            shells_removed=tuple(data.get("shells_removed", ())),
+            requires_proven=bool(data.get("requires_proven", False)),
+            has_foreign_name=bool(data.get("has_foreign_name", False)),
+            work_context=bool(data.get("work_context", False)),
+        )
+
+
+def _token_patterns(token: str) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    escaped = re.escape(token)
+    leading = re.compile(r"^" + escaped + r"(?=$|" + _BOUNDARY_SEP + r")", re.IGNORECASE)
+    trailing = re.compile(_BOUNDARY_LOOKBEHIND + escaped + r"$", re.IGNORECASE)
+    # CJK/Japanese titles often glue shells without spaces (e.g. 奥特曼OST).
+    leading_cjk = re.compile(
+        r"^" + escaped + r"(?=" + _SCRIPT_ADJACENT + r")", re.IGNORECASE
+    )
+    trailing_cjk = re.compile(
+        r"(?<=" + _SCRIPT_ADJACENT + r")" + escaped + r"$", re.IGNORECASE
+    )
+    return leading, trailing, leading_cjk, trailing_cjk
+
+
+_SHELL_PATTERNS = tuple(
+    (token, kind, *_token_patterns(token)) for token, kind in _SHELL_TOKENS
+)
+_TV_ANIME_WRAP_RE = re.compile(
+    r"^(?:tvアニメ|テレビアニメ)\s*[「『](.+)[」』]$", re.IGNORECASE
+)
+_BRACKET_WRAP_RE = re.compile(r"^[「『](.+)[」』]$")
+
+
+def _strip_shells(raw: str) -> tuple[str, tuple[str, ...], bool]:
+    text = normalize_display(raw)
+    removed: list[str] = []
+    soundtrack = False
+    for _ in range(16):
+        before = text
+        text = _TRIM_RE.sub("", text)
+        match = _TV_ANIME_WRAP_RE.match(text)
+        if match:
+            text = _TRIM_RE.sub("", match.group(1))
+            removed.append("tvアニメ")
+            continue
+        changed = False
+        for token, kind, leading, trailing, leading_cjk, trailing_cjk in _SHELL_PATTERNS:
+            if leading.match(text):
+                text = _TRIM_RE.sub("", leading.sub("", text, count=1))
+                removed.append(token)
+                if kind == "soundtrack":
+                    soundtrack = True
+                changed = True
+                break
+            if trailing.search(text):
+                text = _TRIM_RE.sub("", trailing.sub("", text, count=1))
+                removed.append(token)
+                if kind == "soundtrack":
+                    soundtrack = True
+                changed = True
+                break
+            if leading_cjk is not None and leading_cjk.match(text):
+                text = _TRIM_RE.sub("", leading_cjk.sub("", text, count=1))
+                removed.append(token)
+                if kind == "soundtrack":
+                    soundtrack = True
+                changed = True
+                break
+            if trailing_cjk is not None and trailing_cjk.search(text):
+                text = _TRIM_RE.sub("", trailing_cjk.sub("", text, count=1))
+                removed.append(token)
+                if kind == "soundtrack":
+                    soundtrack = True
+                changed = True
+                break
+        if not changed:
+            # TVアニメ「...」 often loses its prefix leaving bare quotes.
+            bracket = _BRACKET_WRAP_RE.match(text)
+            if bracket and "tvアニメ" in [item.casefold() for item in removed]:
+                text = _TRIM_RE.sub("", bracket.group(1))
+                changed = True
+            elif not text:
+                changed = False
+        if text == before:
+            break
+    return text, tuple(removed), soundtrack
+
+
+def _combined_variants(parent: RootGroup, child: RootGroup) -> tuple[str, ...]:
+    names: list[str] = []
+    count = max(len(parent.variants), len(child.variants))
+    for index in range(count):
+        left = parent.variants[min(index, len(parent.variants) - 1)]
+        right = child.variants[min(index, len(child.variants) - 1)]
+        separator = " " if left[-1:].isascii() and right[:1].isascii() else ""
+        names.append(left + separator + right)
+    return tuple(dict.fromkeys(names))
+
+
+def _verified_names_for(groups: tuple[RootGroup, ...]) -> tuple[str, ...]:
+    if len(groups) == 2:
+        return _combined_variants(groups[0], groups[1])
+    names: list[str] = []
+    for group in groups:
+        names.extend(group.variants)
+    return tuple(dict.fromkeys(names))
+
+
+def analyze_l1(raw: str, lexicon: Lexicon | None = None) -> L1Result:
+    """Clean a public title and decide whether it is eligible for L2/L3."""
+    lexicon = DEFAULT_LEXICON if lexicon is None else lexicon
+    if not isinstance(raw, str) or not raw.strip():
+        return L1Result(status="rejected", reason="empty-shell")
+
+    cleaned, removed, stripped_soundtrack = _strip_shells(raw)
+    if not cleaned:
+        return L1Result(
+            status="rejected",
+            reason="empty-shell",
+            shells_removed=removed,
+        )
+
+    normalized = fold_key(cleaned)
+    if not normalized:
+        return L1Result(status="rejected", reason="empty-shell", shells_removed=removed)
+
+    soundtrack_evidence = stripped_soundtrack or bool(
+        _SOUNDTRACK_HINT_RE.search(raw) or _SOUNDTRACK_HINT_RE.search(cleaned)
+    )
+    ost_like = soundtrack_evidence
+
+    if _COMPILATION_RE.search(cleaned):
+        return L1Result(
+            status="rejected",
+            reason="compilation",
+            cleaned_name=cleaned,
+            normalized_name=normalized,
+            shells_removed=removed,
+            ost_like=ost_like,
+            soundtrack_evidence=soundtrack_evidence,
+        )
+    if _COVER_RE.search(cleaned):
+        return L1Result(
+            status="rejected",
+            reason="cover",
+            cleaned_name=cleaned,
+            normalized_name=normalized,
+            shells_removed=removed,
+            ost_like=ost_like,
+            soundtrack_evidence=soundtrack_evidence,
+        )
+    if _AMBIGUOUS_POP_RE.search(cleaned):
+        return L1Result(
+            status="rejected",
+            reason="ambiguous-pop",
+            cleaned_name=cleaned,
+            normalized_name=normalized,
+            shells_removed=removed,
+            ost_like=ost_like,
+            soundtrack_evidence=soundtrack_evidence,
+        )
+
+    matched = lexicon.match(cleaned)
+    has_foreign = bool(_FOREIGN_SCRIPT_RE.search(cleaned))
+    work_context = bool(matched) or bool(
+        re.search(
+            r"(?:tv|anime|アニメ|映画|movie|series|シリーズ|season|第.季|年|版)",
+            cleaned,
+            re.IGNORECASE,
+        )
+    )
+
+    if not matched:
+        reason = "no-series-root" if ost_like else "ordinary-pop"
+        return L1Result(
+            status="rejected",
+            reason=reason,
+            cleaned_name=cleaned,
+            normalized_name=normalized,
+            shells_removed=removed,
+            ost_like=ost_like,
+            soundtrack_evidence=soundtrack_evidence,
+            has_foreign_name=has_foreign,
+            work_context=work_context,
+        )
+
+    by_key = {group.key: group for group in matched}
+    requires_proven = False
+    parent_key = ""
+    if "kamen_rider" in by_key and "zi_o" in by_key:
+        ordered_groups = (
+            by_key["kamen_rider"],
+            by_key["zi_o"],
+        )
+        root_key = "zi_o"
+        parent_key = "kamen_rider"
+    elif len(matched) > 1:
+        # Two unrelated roots in one title is a crossover/compilation album.
+        return L1Result(
+            status="rejected",
+            reason="compilation",
+            cleaned_name=cleaned,
+            normalized_name=normalized,
+            verified_names=_verified_names_for(matched),
+            shells_removed=removed,
+            ost_like=ost_like,
+            soundtrack_evidence=soundtrack_evidence,
+            has_foreign_name=has_foreign,
+            work_context=work_context,
+        )
+    else:
+        group = matched[0]
+        ordered_groups = (group,)
+        root_key = group.key
+        parent_key = ""
+        if group.requires_context:
+            requires_proven = True
+
+    verified = _verified_names_for(ordered_groups)
+
+    # A bare series root (even with only packaging such as CD-BOX) is not
+    # enough evidence to send a binding request.
+    root_only = any(match_key(cleaned) == match_key(name) for name in verified)
+    if root_only and not soundtrack_evidence and not (parent_key and len(ordered_groups) == 2):
+        return L1Result(
+            status="rejected",
+            reason="series-root-only",
+            cleaned_name=cleaned,
+            normalized_name=normalized,
+            root_key=root_key,
+            parent_root_key=parent_key,
+            verified_names=verified,
+            shells_removed=removed,
+            ost_like=ost_like,
+            soundtrack_evidence=soundtrack_evidence,
+            requires_proven=requires_proven,
+            has_foreign_name=has_foreign,
+            work_context=work_context,
+        )
+
+    return L1Result(
+        status="ok",
+        cleaned_name=cleaned,
+        normalized_name=normalized,
+        root_key=root_key,
+        parent_root_key=parent_key,
+        verified_names=verified,
+        ost_like=ost_like,
+        soundtrack_evidence=soundtrack_evidence,
+        shells_removed=removed,
+        requires_proven=requires_proven,
+        has_foreign_name=has_foreign,
+        work_context=work_context,
+    )
+
+
+def clean_l1(raw: str, lexicon: Lexicon | None = None) -> L1Result:
+    return analyze_l1(raw, lexicon)
+
+
+def strip_l1_shells(raw: str) -> tuple[str, tuple[str, ...], bool]:
+    """Pure shell-stripping helper exposed for focused L1 assertions."""
+    return _strip_shells(raw)
+
+
+def default_lexicon() -> Lexicon:
+    return DEFAULT_LEXICON

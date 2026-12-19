@@ -11,6 +11,7 @@ import threading
 import time
 from contextvars import ContextVar
 from pathlib import Path
+from urllib.parse import unquote
 
 from .schema import DEFS, ERRORS, ROUTES
 
@@ -18,11 +19,38 @@ checked_refs = ContextVar("checked_refs", default=None)
 routed_generation = ContextVar("routed_generation", default=None)
 
 PRIVATE = re.compile(
-    r"(?:^|[^a-z0-9_])(?:(?:bearer|basic)\s+\S|"
-    r"(?:u|p|t|s|user|username|password|passwd|token|access_token|salt|"
-    r"authorization|cookie|api[_-]?key|secret|session|auth)\s*[:=]|enc:[a-f0-9]+)",
-    re.IGNORECASE,
+    r"(?:^|[^a-z0-9_])(?:bearer\s+\S|enc:[a-f0-9]+|"
+    r"(?:password|passwd|(?:client_)?secret|(?:(?:access|refresh)_)?token|salt|"
+    r"authorization|cookie|api[_-]?key)['\"]?\s*[:=]\s*['\"]?[^\s'\"&;])|"
+    r"(?:^|[^a-z0-9_-])(?:ey[a-z0-9_-]+|ew[a-z0-9_-]+|e30)\.[a-z0-9_-]+\.[a-z0-9_-]+|"
+    r"(?:^|[?&;\s])(?:session|auth|user|username)\s*=\s*[^\s&;]|"
+    r"(?:[?&;]\s*[upts]\s*=\s*|^\s*[upts]=)[^\s&;]|"
+    r"(?:^|[\s{,])['\"]?[upts]['\"]?\s*[:=]\s*[^\s&;,]+[&;,\s]+['\"]?[upts]['\"]?\s*[:=]",
+    re.ASCII | re.IGNORECASE,
 )
+BASIC = re.compile(
+    r"(?:^|[^a-z0-9_])basic\s+([a-z0-9+/]{4,}|[a-z0-9+/]{3}=)", re.ASCII | re.IGNORECASE
+)
+BASE64_COLON = re.compile(
+    r"(?:[A-Za-z0-9+/]{4})*(?:O[g-v]|[A-Za-z0-9+/][DTjz][o-r]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6)"
+)
+ENCODED_KEY = re.compile(
+    r"(?:^|[?&;\s])([a-zA-Z0-9_+-]*%[a-zA-Z0-9_%+-]*)\s*=\s*[^\s&;]", re.ASCII
+)
+
+
+def has_credentials(text):
+    """Basic requires a base64 colon at one of the three byte offsets in a quartet."""
+    if PRIVATE.search(text):
+        return True
+    if any(len(match[1]) % 4 != 1 and BASE64_COLON.match(match[1]) for match in BASIC.finditer(text)):
+        return True
+    if "%" in text and "=" in text:
+        for match in ENCODED_KEY.finditer(text):
+            key = unquote(match[1]).strip(" \t\r\n\v\f")
+            if re.fullmatch("[a-zA-Z_-]+", key) and PRIVATE.match(f"?{key}=x"):
+                return True
+    return False
 
 
 def require(condition):
@@ -94,7 +122,7 @@ def validate(value, spec):
         )
         require(
             len(value.encode()) <= spec.get("x-bytes", spec["maxLength"])
-            and not PRIVATE.search(value)
+            and not has_credentials(value)
         )
     elif kind == "boolean":
         require(type(value) is bool)

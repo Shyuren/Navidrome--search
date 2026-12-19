@@ -79,10 +79,67 @@ class Catalog:
             self.warm = current
         return gen, pointer["revision"], self.keeper.check([])["epoch"]
 
+    def check_pending(self, sync, pending):
+        from app.m4_sync.shadow import ShadowMapping, recover
+
+        gen, _, _, raw = pending
+        loaded = sync.log.manifest(gen)
+        if not loaded:
+            raise ControlUnavailable
+        manifest, chain = loaded
+        intent = json.loads(raw)
+        ready = self.query.call("readyz")
+        if (not ready["ready"] or ready["gen"] != gen or ready["schema"] != SCHEMA
+                or ready["seq"] != intent["through"] or ready["seq"] != wire_seq(sync.log.through)
+                or manifest["tx"] != intent["tx"] or manifest["generation"] != gen
+                or chain != intent["digest"] or chain != chain_digest(sync._hashes(gen))):
+            raise ControlUnavailable
+        lease = self.query.call("acquire", gen=gen)
+        try:
+            if (lease["gen"], lease["seq"]) != (gen, ready["seq"]):
+                raise ControlUnavailable
+            local_gen, revision, epoch = self.local()
+            path = self.root / "rollback.json"
+            if path.is_symlink() or not path.is_file():
+                raise ControlUnavailable
+            pair = json.loads(path.read_bytes())
+            scan = manifest["scan"]
+            owner = self.sqlite.source_identity.source_key
+            if epoch != sync.log.store.epoch or owner != manifest["source_key"]:
+                raise ControlUnavailable
+            for name, generation, rev in (("sidecar", gen, lease["rev"]),
+                                          ("sqlite", local_gen, revision)):
+                expected = dict(generation=generation, revision=rev, seq=ready["seq"],
+                                deletion_epoch=epoch, source_key=owner, digest=scan)
+                if any(pair[name][key] != value for key, value in expected.items()):
+                    raise ControlUnavailable
+            if hasattr(self.sqlite, "delta_checkpoint"):
+                mapping_path = self.root / "shadow-map.json"
+                if not mapping_path.is_file() or mapping_path.is_symlink():
+                    raise ControlUnavailable
+                mapping = ShadowMapping(mapping_path)
+                checkpoint = recover(self.sqlite, mapping=mapping)
+                local = local_gen, revision
+                anchor = dict(tx=intent["tx"], gen=gen, through=ready["seq"], digest=chain, scan=scan)
+                if (mapping.logical(*local) != ready["seq"] or mapping.physical(ready["seq"]) != local
+                        or (checkpoint["generation"], checkpoint["revision"]) != local
+                        or checkpoint["proof"]["intent"] != anchor or checkpoint["proof"]["scan"] != scan):
+                    raise ControlUnavailable
+        finally:
+            self.query.call("release", lease=lease["lease"])
+
     def remote(self):
         sync = self.sync or self.bind()
         if not sync.ready:
+            pending = sync.log.pending()
+            if pending and pending[1] == "publish" and self.shadow_required:
+                try:
+                    self.check_pending(sync, pending)
+                except (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                    raise ControlUnavailable from exc
             sync.recover()
+            if not sync.ready:
+                raise ControlUnavailable
         ready = self.query.call("readyz")
         gen = ready["gen"]
         if not ready["ready"] or ready["schema"] != SCHEMA or not gen:

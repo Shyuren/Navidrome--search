@@ -53,12 +53,15 @@ class CatalogBuilder:
         return self.source.source_proof()
 
     async def build(self, checkpoint=None):
+        from app.m4_sync.isolation import Projection, evidence
+
         session = None
         try:
             validate_checkpoint(checkpoint or {})
             if self._identity is None or isinstance(self.source, NavidromeDbSyncSource):
                 await self.probe_identity()
             before = self.source_proof()
+            projection = Projection(self._identity.source_key, evidence(self.source))
             totals = before.get("authoritative_counts", {})
             if isinstance(self.source, NavidromeApiSyncSource) and (
                 set(totals) != {"song", "album", "artist"} or any(v is None for v in totals.values())
@@ -97,6 +100,9 @@ class CatalogBuilder:
                 if complete:
                     raise CatalogBuildError("Source produced data after its completion marker")
                 batch_digest(batch, ingestion)
+                if hasattr(session, "set_projection"):
+                    batch = projection.batch(batch)
+                    session.set_projection(projection)
                 next_cursor = {**batch.checkpoint, "chain": ingestion.hexdigest(),
                                "stage_id": session._generation_id, "complete": batch.complete}
                 batch = replace(batch, **{
@@ -117,7 +123,7 @@ class CatalogBuilder:
                     raise CatalogBuildError("Ingested IDs, projections or relations differ from source proof")
                 await self.source.refresh_proof(reprobe_libraries=True)
             after = self.source_proof()
-            if before != after:
+            if before != after or projection.records != evidence(self.source):
                 raise CatalogBuildError("Source changed during catalog construction")
             aliases = None
             if isinstance(self.source, (NavidromeApiSyncSource, NavidromeDbSyncSource)):
@@ -126,7 +132,10 @@ class CatalogBuilder:
             manifest = session.verify()
             actual = dict(zip(("song", "album", "artist"), (
                 manifest.song_count, manifest.album_count, manifest.artist_count), strict=True))
-            if actual != before.get("counts"):
+            expected = dict(before.get("counts", {}))
+            for kind, ident in {(kind, ident) for _, kind, ident in projection.hidden}:
+                expected[kind] -= 1
+            if actual != expected:
                 raise CatalogBuildError("Distinct catalog counts differ from the source proof")
             final_checkpoint = None
             if aliases is not None:

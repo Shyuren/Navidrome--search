@@ -665,6 +665,10 @@ class IndexDatabase:
                 return matches[:limit]
         return matches[:limit] if kind == "songs" else matches
 
+    def read_version(self):
+        with self._reader() as connection:
+            return id(connection), self._local.cache_version
+
     def resolve(self, raw_query: str, forms: Sequence[str], *, limit: int, kind: str | None,
                 match_kind: str | None = None, cache_token=None) -> list[str]:
         result = [raw_query]
@@ -892,7 +896,9 @@ class IndexWriter:
         self._entities.clear()
 
     def _entity(self, kind: str, name: str) -> int | None:
-        if not name.strip():
+        from app.m4_sync.isolation import safe
+
+        if not safe(name):
             return None
         key = (kind, name)
         if key in self._entities:
@@ -953,9 +959,11 @@ class IndexWriter:
             )
 
     def add_songs(self, songs: Sequence[tuple[str, str, str, str, str]]) -> int:
+        from app.m4_sync.isolation import safe
+
         for source_id, title, artist, album, album_artist in songs:
             if (isinstance(source_id, bool) or not isinstance(source_id, (str, int))
-                    or not str(source_id).strip() or not isinstance(title, str) or not title.strip()):
+                    or not str(source_id).strip() or not safe(title)):
                 self.skipped_songs += 1
                 continue
             values = (str(source_id), self._entity("songs", title), self._entity("artists", artist),
