@@ -140,3 +140,14 @@ def test_exact_and_transliterated_candidates_compete(snapshot):
     ])
     results = match_batch(snapshot(rows), [Song(name, "EGOIST") for name in ("告白", "Kokuhaku")])
     assert all(not hit.rid and hit.reason == "review" for hit in results)
+
+
+def test_edgeless_recording_competes_before_work_check(snapshot):
+    rows = single("My Dearest", "supercell")
+    other = "vgmdb:track:2"
+    song = Song("My Dearest", "supercell")
+    db = snapshot(rows + [rows[2] | {"id": other}, rows[3] | {"rid": other}])
+    assert match(db, song).reason == "review"
+    credit = facts.FACTS[6]
+    assert not match(snapshot(rows[:-1] + [credit]), song).rid
+    assert not match(snapshot(rows + [credit], [facts.PIN | {"action": "deny"}]), song).rid

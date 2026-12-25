@@ -312,7 +312,7 @@ def score(db, s, rid, pid, artists, tracks):
     ):
         return "catalog"
     scores = title, artist, release, duration, year
-    # 保留五项实测分，不把缺失的时长或发行信息伪装成命中。仅对有高置信作品边的
+    # 保留五项实测分，不把缺失的时长或发行信息伪装成命中。排名不参考作品边，仅对
     # 完整版主标题 + 严格歌手启用保底，已有曲目表时仍须核对专辑或目录。
     sparse = (
         title == 300 and artist >= 230
@@ -320,9 +320,6 @@ def score(db, s, rid, pid, artists, tracks):
         and (not tracks or release >= 220)
         and not markers
         and not (s.year and rec["year"] and not year)
-        and db.execute(
-            "SELECT 1 FROM work_recording WHERE rid=? AND confidence>=850 LIMIT 1", (rid,)
-        ).fetchone() is not None
     )
     return scores, sparse
 
@@ -423,8 +420,11 @@ def resolve(db, s, rid, pid, bucket, artists, tracks, *, album=False):
     runner = ranked[1][0] if len(ranked) > 1 else 0
     if rid and (scores[0] >= 270 or scores[1] >= 230):
         confidence = 980
-    elif qualifies(scores, runner) or (sparse and total - runner >= 120):
+    elif qualifies(scores, runner):
         confidence = total
+    elif sparse and total - runner >= 120:
+        # 只有胜出者才可用经过冲突、deny 和 pin 裁决的作品边佐证，单独署名不足。
+        confidence = total if edges(db, chosen, total)[0] else 0
     else:
         confidence = 0
     works, credits = edges(db, chosen, confidence) if confidence or rid else ((), ())
