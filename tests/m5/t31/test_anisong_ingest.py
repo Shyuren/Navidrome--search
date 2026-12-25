@@ -444,3 +444,18 @@ def test_long_musician_form_batches(tmp_path):
     assert len(batches) >= 3 and sum(batches, []) == list(people)
     assert result.keys() == people.keys()
     assert wikidata.musicians(cache.PublicRequests(tmp_path), people) == result
+
+
+def test_bangumi_match_rejects_conflicting_tmdb_id(tmp_path):
+    import sqlite3
+
+    bangumi = "bangumi:subject:123"
+    with closing(cli.immutable(old_snapshot(tmp_path))) as source, closing(
+        sqlite3.connect(":memory:")
+    ) as db:
+        source.backup(db)
+        db.execute("INSERT INTO identity(public_id, id) VALUES (?, ?)", (bangumi, CROWN))
+        works = anisongdb.WorkIndex(db)
+    anime = anisongdb.Anime(["罪恶王冠"], 2011, "tv")
+    assert works.resolve(1, anime, wikidata.Bridge(3, {bangumi, CROWN})) == CROWN
+    assert works.resolve(1, anime, wikidata.Bridge(3, {bangumi, "tmdb:tv:99999"})) is None

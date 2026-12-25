@@ -187,6 +187,11 @@ class WorkIndex:
             if len(matched) != 1:
                 return None
             wid = matched.pop()
+            if any(
+                key.rpartition(":")[0] in self.namespaces[wid] and self.ids.get(key) != wid
+                for key in external
+            ):
+                return None
             return wid if _compatible(wid, anime.media) else None
         names = anime.names + [name for _, name in _aliases(bridge)]
         namespaces = {key.rpartition(":")[0] for key in external}
