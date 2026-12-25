@@ -5,6 +5,7 @@
 
 import re
 import unicodedata as ud
+from functools import cache, lru_cache
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
@@ -155,6 +156,53 @@ def norm(raw):
     )
 
 
+JAPANESE = re.compile(r"[ぁ-ヿ一-鿿々]")
+
+
+@cache
+def _cutlet():
+    from cutlet import Cutlet
+
+    converter = Cutlet()
+    converter.use_foreign_spelling = False
+    return converter
+
+
+@cache
+def _kakasi():
+    from pykakasi import kakasi
+
+    return kakasi()
+
+
+@lru_cache(maxsize=8192)
+def _reading(base):
+    reading = norm(_cutlet().romaji(base))
+    # UniDic 遇到未登录词时可能原样保留汉字。只补缺字，不替换已消歧的助词和读音。
+    if JAPANESE.search(reading):
+        reading = re.sub(
+            r"[ぁ-ヿ一-鿿々]+",
+            lambda m: "".join(item["hepburn"] for item in _kakasi().convert(m[0])),
+            reading,
+        )
+    return norm(reading)
+
+
+def _fold_vowels(text):
+    text = text.translate(str.maketrans("ōūē", "oue"))
+    return re.sub(r"o[ou]|uu|ee", lambda m: m[0][0], text)
+
+
+@lru_cache(maxsize=8192)
+def romaji_keys(text):
+    """录音匹配专用的分词、紧凑键。紧凑键不写入公开人物和作品别名表。"""
+    base = norm(text)
+    reading = _reading(base) if JAPANESE.search(base) else base
+    reading = " ".join(reading.replace("~", " ").split())
+    folded = _fold_vowels(reading)
+    return folded, folded.replace(" ", "")
+
+
 def keys(raw, locale="und"):
     base = norm(raw)
     lang = locale.split("-")[0].lower()
@@ -165,8 +213,10 @@ def keys(raw, locale="und"):
     }
     if lang == "zh" and re.search("[一-鿿]", base) and not re.search("[ぁ-ヿ]", base):
         forms["pinyin"] = "".join(lazy_pinyin(forms["hans"])).replace(" ", "")
-    if lang == "ja" and (roman := hepburn(base)):
-        forms["hepburn"] = roman
+    if lang == "ja" and JAPANESE.search(base):
+        roman = hepburn(base) or _reading(base)
+        if roman and not JAPANESE.search(roman):
+            forms["hepburn"] = roman
     return forms
 
 
@@ -175,7 +225,10 @@ def dictionary_digest():
 
     注意：改动本文件（包含注释）都会改变 norm_version，导致 open_kb 拒绝加载旧快照，需重新 build。
     """
-    digest = sha256((ud.unidata_version + version("pypinyin") + version("zhconv")).encode())
+    packages = ("pypinyin", "zhconv", "cutlet", "fugashi", "unidic-lite", "pykakasi")
+    digest = sha256(ud.unidata_version.encode())
+    for package in packages:
+        digest.update(f"{package}={version(package)}\n".encode())
     for path in [
         Path(__file__),
         Path(zhconv.__file__).with_name("zhcdict.json"),
