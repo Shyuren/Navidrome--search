@@ -11,8 +11,11 @@ from .cache import check
 
 URL = "https://query.wikidata.org/sparql"
 PROPERTIES = {
-    "annId": "P1985", "myanimelist": "P4086", "anilist": "P8729",
-    "anidb": "P5646", "bangumi": "P5731",
+    "annId": "P1985",
+    "myanimelist": "P4086",
+    "anilist": "P8729",
+    "anidb": "P5646",
+    "bangumi": "P5731",
 }
 LABELS = """
   ?item (rdfs:label|skos:altLabel) ?name .
@@ -46,8 +49,13 @@ def _validate(data):
     rows = data["results"].get("bindings")
     check(isinstance(rows, list))
     for row in rows:
-        check(isinstance(row, dict) and "item" in row and "name" in row
-              and "xml:lang" in row["name"] and ("lookup" in row or {"prop", "external"} <= row.keys()))
+        check(
+            isinstance(row, dict)
+            and "item" in row
+            and "name" in row
+            and "xml:lang" in row["name"]
+            and ("lookup" in row or {"prop", "external"} <= row.keys())
+        )
         check(all(isinstance(cell.get("value"), str) for cell in row.values()))
 
 
@@ -81,7 +89,7 @@ def works(cache, index):
     keys = sorted(owners)
     matches, items = defaultdict(set), {}
     for start in range(0, len(keys), 100):
-        batch = keys[start:start + 100]
+        batch = keys[start : start + 100]
         values = " ".join(f'(wdt:{prop} "{number}")' for prop, number in batch)
         query = f"""SELECT DISTINCT ?prop ?external ?item ?tv ?movie ?bg ?name WHERE {{
   VALUES (?prop ?external) {{ {values} }}
@@ -109,7 +117,7 @@ def musicians(cache, people):
     names = sorted(owners)
     matches, items = defaultdict(set), {}
     for start in range(0, len(names), 40):
-        batch = names[start:start + 40]
+        batch = names[start : start + 40]
         values = " ".join(json.dumps(n, ensure_ascii=False) + "@en" for n in batch)
         query = f"""SELECT DISTINCT ?lookup ?item ?name WHERE {{
   VALUES ?lookup {{ {values} }}

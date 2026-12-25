@@ -14,8 +14,12 @@ ROLES = {"artists": "performer", "composers": "composer", "arrangers": "arranger
 
 
 def usable(text):
-    return (isinstance(text, str) and len(text) <= 256 and norm(text)
-            and not re.search(r"[\x00-\x1f\x7f-\x9f]", text))
+    return (
+        isinstance(text, str)
+        and len(text) <= 256
+        and norm(text)
+        and not re.search(r"[\x00-\x1f\x7f-\x9f]", text)
+    )
 
 
 def relation(value):
@@ -48,9 +52,13 @@ class Catalog:
     musicians: dict[int, wikidata.Bridge]
 
     def stats(self):
-        return dict(anime=len(self.anime), tracks=sum(len(a.tracks) for a in self.anime.values()),
-                    people=len(self.people), work_bridges=len(self.works),
-                    musician_bridges=len(self.musicians))
+        return dict(
+            anime=len(self.anime),
+            tracks=sum(len(a.tracks) for a in self.anime.values()),
+            people=len(self.people),
+            work_bridges=len(self.works),
+            musician_bridges=len(self.musicians),
+        )
 
 
 def _index(data):
@@ -72,8 +80,12 @@ def _batch(data, ids):
             members = row.get(group) or []
             check(isinstance(members, list))
             for member in members:
-                check(isinstance(member, dict) and isinstance(member.get("names"), list)
-                      and type(member.get("id")) is int and member["id"] > 0)
+                check(
+                    isinstance(member, dict)
+                    and isinstance(member.get("names"), list)
+                    and type(member.get("id")) is int
+                    and member["id"] > 0
+                )
     check(found == ids)
 
 
@@ -82,7 +94,11 @@ def _anime(entry, row):
     media = {"TV": "tv", "Movie": "movie"}.get(row.get("animeType"), "anime")
     names = []
     for obj in (entry, row):
-        for name in (obj.get("animeENName"), obj.get("animeJPName"), *(obj.get("animeAltName") or [])):
+        for name in (
+            obj.get("animeENName"),
+            obj.get("animeJPName"),
+            *(obj.get("animeAltName") or []),
+        ):
             if usable(name) and name not in names:
                 names.append(name)
     return Anime(names, int(year[0]) if year else None, media)
@@ -94,10 +110,12 @@ def load(cache):
     ids = sorted(map(int, index))
     anime, people = {}, defaultdict(list)
     for start in range(0, len(ids), 500):
-        batch = ids[start:start + 500]
-        rows = cache.get_json(API + "ann_ids_request",
-                              lambda data, ids=set(batch): _batch(data, ids),
-                              payload={"ann_ids": batch})
+        batch = ids[start : start + 500]
+        rows = cache.get_json(
+            API + "ann_ids_request",
+            lambda data, ids=set(batch): _batch(data, ids),
+            payload={"ann_ids": batch},
+        )
         for row in sorted(rows, key=lambda r: r["annSongId"]):
             ann = row["annId"]
             if ann not in anime:
@@ -136,15 +154,19 @@ def title_key(name):
 
 
 def _compatible(wid, media):
-    return not ((media == "movie" and wid.startswith("tmdb:tv:"))
-                or (media == "tv" and wid.startswith("tmdb:movie:")))
+    return not (
+        (media == "movie" and wid.startswith("tmdb:tv:"))
+        or (media == "tv" and wid.startswith("tmdb:movie:"))
+    )
 
 
 class WorkIndex:
     def __init__(self, db):
         self.ids = dict(db.execute("SELECT public_id,id FROM identity JOIN work ON id=wid"))
-        self.info = {wid: (media, year) for wid, media, year in db.execute(
-            "SELECT wid,media_type,year FROM work")}
+        self.info = {
+            wid: (media, year)
+            for wid, media, year in db.execute("SELECT wid,media_type,year FROM work")
+        }
         self.aliases = defaultdict(set)
         for wid, name in db.execute(
             "SELECT entity_id,norm FROM alias WHERE kind='work' AND priority<=1 "
@@ -152,7 +174,7 @@ class WorkIndex:
         ):
             if not wid.startswith("series:"):
                 self.aliases[_work_key(name)].add(wid)
-        self.primary = {_work_key(name) for name, in db.execute("SELECT title FROM work")}
+        self.primary = {_work_key(name) for (name,) in db.execute("SELECT title FROM work")}
 
     def resolve(self, ann, anime, bridge):
         fallback = f"anisongdb:anime:{ann}"
@@ -165,10 +187,13 @@ class WorkIndex:
             for name in names:
                 for wid in self.aliases.get(_work_key(name), ()):
                     media, year = self.info[wid]
-                    if (year and abs(year - anime.year) <= 1
-                            and media in ("anime", "tv", "movie")
-                            and (media == anime.media or "anime" in (media, anime.media))
-                            and _compatible(wid, anime.media)):
+                    if (
+                        year
+                        and abs(year - anime.year) <= 1
+                        and media in ("anime", "tv", "movie")
+                        and (media == anime.media or "anime" in (media, anime.media))
+                        and _compatible(wid, anime.media)
+                    ):
                         matched.add(wid)
         if len(matched) == 1:
             return next(iter(matched))
@@ -185,7 +210,9 @@ class WorkIndex:
             name = f"{name[:200]} ({wid})"
         self.primary.add(_work_key(name))
         media = wid.split(":")[1] if wid.startswith("tmdb:") else anime.media
-        return dict(kind="work", id=wid, name=name, locale=locale(name), media=media, year=anime.year)
+        return dict(
+            kind="work", id=wid, name=name, locale=locale(name), media=media, year=anime.year
+        )
 
 
 class Recordings:
@@ -203,7 +230,8 @@ class Recordings:
             for rid, title, version, alias in self.db.execute(
                 """SELECT rid,title,version,raw FROM performer JOIN recording USING(rid)
                    LEFT JOIN alias ON entity_id=rid AND form='norm' AND priority<=1
-                   WHERE pid=?""", (pid,)
+                   WHERE pid=?""",
+                (pid,),
             ):
                 if not versions(title, version):
                     entries[rid].add(norm(title))
@@ -225,7 +253,9 @@ class Recordings:
             return None
         if found:
             rid = found.pop()
-            owners = {p for p, in self.db.execute("SELECT pid FROM performer WHERE rid=?", (rid,))}
+            owners = {
+                p for (p,) in self.db.execute("SELECT pid FROM performer WHERE rid=?", (rid,))
+            }
             if owners != performers:
                 return None
             self.reused.add(rid)
@@ -260,7 +290,7 @@ class Importer:
             self.artists[name].add(pid)
         self.people = {}
         self.by_qid = {}
-        self.known = {uid for uid, in db.execute("SELECT id FROM entity")}
+        self.known = {uid for (uid,) in db.execute("SELECT id FROM entity")}
         self.facts = defaultdict(list)
         self.stats = defaultdict(int)
 
@@ -273,8 +303,11 @@ class Importer:
             candidates = titles.get(title_key(track.name), ())
             for name, singers in candidates:
                 if _aligned_title(name, norm(track.name)) and (
-                    not singers or any(singers & _artist_keys(self.names(num))
-                                       for num in track.credits["performer"])
+                    not singers
+                    or any(
+                        singers & _artist_keys(self.names(num))
+                        for num in track.credits["performer"]
+                    )
                 ):
                     return True
         return False
@@ -324,8 +357,15 @@ class Importer:
         if rid not in self.known:
             # A clip and the full recording have different durations. Keep unknown;
             # never copy a catalog user's timings or an anime cut into a public proof.
-            rows.append(dict(kind="recording", id=rid, name=track.name,
-                             locale=locale(track.name), duration=None))
+            rows.append(
+                dict(
+                    kind="recording",
+                    id=rid,
+                    name=track.name,
+                    locale=locale(track.name),
+                    duration=None,
+                )
+            )
             rows.extend(dict(kind="performer", rid=rid, pid=pid) for pid in sorted(performers))
             self.known.add(rid)
         else:
@@ -356,12 +396,23 @@ class Importer:
             for track in anime.tracks:
                 self.add_track(rows, wid, track)
             self.stats["included_anime"] += 1
-        return dict(self.stats, reused_recordings=len(self.recordings.reused),
-                    new_recordings=len(self.recordings.added))
+        return dict(
+            self.stats,
+            reused_recordings=len(self.recordings.reused),
+            new_recordings=len(self.recordings.added),
+        )
 
     def pages(self):
         for (source, number), rows in sorted(self.facts.items()):
-            seed = dict(source=source, route="dump", id=str(number), revision="m7-r1",
-                        locale="und", page=1, pages=1, fields=sorted({r["kind"] for r in rows}),
-                        license="CC0" if source == "wikidata" else "unspecified")
+            seed = dict(
+                source=source,
+                route="dump",
+                id=str(number),
+                revision="m7-r1",
+                locale="und",
+                page=1,
+                pages=1,
+                fields=sorted({r["kind"] for r in rows}),
+                license="CC0" if source == "wikidata" else "unspecified",
+            )
             yield seed, {"facts": rows}

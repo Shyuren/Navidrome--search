@@ -73,7 +73,7 @@ def public_titles(parts):
 
 def inherited_pages(old):
     groups = defaultdict(list)
-    for raw, in old.execute("SELECT fact FROM proof WHERE revision='m6-r4' ORDER BY proof_id"):
+    for (raw,) in old.execute("SELECT fact FROM proof WHERE revision='m6-r4' ORDER BY proof_id"):
         proof = cache.decode(raw.encode())
         number = proof["public_id"].split(":")[-1]
         groups[proof["source"], number, proof["license"]].append(proof)
@@ -82,17 +82,30 @@ def inherited_pages(old):
         fields = {p["field"] for p in proofs} | {r["kind"] for r in rows}
         locales = {p["locale"] for p in proofs if "locale" not in p["row"]}
         cache.check(len(locales) <= 1)
-        yield dict(source=source, route="dump", id=number, revision="m6-r4",
-                   locale=next(iter(locales), "und"), page=1, pages=1,
-                   fields=sorted(fields), license=license_name), {"facts": rows}
+        yield (
+            dict(
+                source=source,
+                route="dump",
+                id=number,
+                revision="m6-r4",
+                locale=next(iter(locales), "und"),
+                page=1,
+                pages=1,
+                fields=sorted(fields),
+                license=license_name,
+            ),
+            {"facts": rows},
+        )
 
 
 def append_pages(root, pages):
     path = root / "manifest.json"
     manifest = cache.decode(path.read_bytes())
     keys = cache.inventory(manifest["seeds"])
-    cache.check(keys.keys() == manifest["objects"].keys()
-                and cache.digest(sorted(keys)) == manifest["inventory"])
+    cache.check(
+        keys.keys() == manifest["objects"].keys()
+        and cache.digest(sorted(keys)) == manifest["inventory"]
+    )
     for seed, data in pages:
         key = cache.seed_key(seed)
         if key in manifest["objects"]:
@@ -109,14 +122,19 @@ def _verify(old, db):
     meta = dict(db.execute("SELECT * FROM meta"))
     if meta["overrides"] != dict(old.execute("SELECT * FROM meta"))["overrides"]:
         raise ValueError("override digest changed")
-    previous = {p for p, in old.execute("SELECT proof_id FROM proof")}
+    previous = {p for (p,) in old.execute("SELECT proof_id FROM proof")}
     count = len(previous)
-    previous.difference_update(p for p, in db.execute("SELECT proof_id FROM proof"))
+    previous.difference_update(p for (p,) in db.execute("SELECT proof_id FROM proof"))
     if previous:
         raise ValueError(f"missing proofs: {len(previous)}")
-    return dict(closure=validation.max_closure, ambiguous=ambiguity.total,
-                proof=db.execute("SELECT count(*) FROM proof").fetchone()[0],
-                old_proof=count, missing=len(previous), meta=meta)
+    return dict(
+        closure=validation.max_closure,
+        ambiguous=ambiguity.total,
+        proof=db.execute("SELECT count(*) FROM proof").fetchone()[0],
+        old_proof=count,
+        missing=len(previous),
+        meta=meta,
+    )
 
 
 def build_kb(source, base_cache, old_db, parts, output, overrides):
@@ -126,8 +144,11 @@ def build_kb(source, base_cache, old_db, parts, output, overrides):
     for path in (source, base_cache, parts, old_db):
         cache.check(not output.resolve().is_relative_to(path.resolve()))
     output.mkdir(parents=True, exist_ok=True)
-    with (offline(), closing(immutable(old_db)) as old,
-          tempfile.TemporaryDirectory(dir=output) as temp):
+    with (
+        offline(),
+        closing(immutable(old_db)) as old,
+        tempfile.TemporaryDirectory(dir=output) as temp,
+    ):
         catalog = anisongdb.load(cache.PublicRequests(source))
         importer = anisongdb.Importer(old, catalog)
         stats = importer.ingest(public_titles(parts))
@@ -150,27 +171,34 @@ def build_kb(source, base_cache, old_db, parts, output, overrides):
             os.replace(candidate / key, output / key)
             cache.sync(output)
         cache.publish(output / "CURRENT", raw)
-        return dict(pointer, **report, **stats, sources=catalog.stats(),
-                    seconds=time.monotonic() - started)
+        return dict(
+            pointer, **report, **stats, sources=catalog.stats(), seconds=time.monotonic() - started
+        )
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     online = commands.add_parser("fetch")
     online.add_argument("--cache", type=Path, required=True)
-    online.add_argument("--user-agent", default="NavidromeSearchWorkKB/1.0 (offline metadata import)")
+    online.add_argument(
+        "--user-agent", default="NavidromeSearchWorkKB/1.0 (offline metadata import)"
+    )
     offline_build = commands.add_parser("build-kb")
     for option in ("cache", "base-cache", "old-db", "parts", "output"):
         offline_build.add_argument("--" + option, type=Path, required=True)
-    offline_build.add_argument("--overrides", type=Path,
-                               default=Path(__file__).with_name("curated_overrides.yaml"))
+    offline_build.add_argument(
+        "--overrides", type=Path, default=Path(__file__).with_name("curated_overrides.yaml")
+    )
     args = parser.parse_args(argv)
     if args.command == "fetch":
         result = fetch(args.cache, args.user_agent)
     else:
-        result = build_kb(args.cache, args.base_cache, args.old_db, args.parts,
-                          args.output, args.overrides)
+        result = build_kb(
+            args.cache, args.base_cache, args.old_db, args.parts, args.output, args.overrides
+        )
     print(cache.canonical(result).decode())
 
 
