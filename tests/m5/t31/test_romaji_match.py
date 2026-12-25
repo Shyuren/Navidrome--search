@@ -152,3 +152,47 @@ def test_edgeless_recording_competes_before_work_check(snapshot, title, artist):
     credit = facts.FACTS[6]
     assert not match(snapshot(rows[:-1] + [credit]), song).rid
     assert not match(snapshot(rows + [credit], [facts.PIN | {"action": "deny"}]), song).rid
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+def test_indexed_candidate_paths(snapshot, narrow):
+    from app.m5_kb.match import prepare
+
+    rows = single("Believe", album=True)
+    other = "vgmdb:track:2"
+    rows.extend([
+        rows[2] | {"id": other},
+        rows[5] | {"rid": other, "album": "Another", "track": 2},
+    ])
+    if narrow:
+        for number in range(3, 68):
+            extra = f"vgmdb:track:{number}"
+            rows.extend([rows[2] | {"id": extra}, rows[3] | {"rid": extra}])
+    db = snapshot(rows)
+    statements = []
+    db.set_trace_callback(statements.append)
+    try:
+        song = Song("Believe", "EGOIST", "Another")
+        assert prepare(db, song)[2] == ([] if narrow else sorted([RID, other]))
+        assert prepare(db, replace(song, artist=""))[2] == [other]
+        if not narrow:
+            assert prepare(db, replace(song, album=""))[2] == [RID]
+        assert match(db, replace(song, album="Stars OST")).rid == RID
+        assert not match(db, replace(song, artist="Other")).rid
+    finally:
+        db.set_trace_callback(None)
+
+    plans = [
+        row[3] for sql in statements if sql.lstrip().upper().startswith("SELECT")
+        for row in db.execute("EXPLAIN QUERY PLAN " + sql)
+    ]
+    for index, prefix in (
+        ("lookup", "form=? AND norm=? AND kind=?"),
+        ("artists", "pid=? AND rid=?"),
+        ("albums", "album_norm=? AND rid=?"),
+    ):
+        assert any(f"COVERING INDEX {index} ({prefix})" in plan for plan in plans), plans
+    assert not any(
+        "sqlite_autoindex_alias_1 (kind=?)" in plan or plan.startswith("SCAN ")
+        for plan in plans
+    ), plans

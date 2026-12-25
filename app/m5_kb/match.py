@@ -94,7 +94,7 @@ def _artist_scores(db, raw):
     scores = {}
     strong = set()
     for uid, form, name, ambiguous, priority in db.execute(
-        f"""SELECT entity_id,form,norm,ambiguous,priority FROM alias
+        f"""SELECT entity_id,form,norm,ambiguous,priority FROM alias INDEXED BY lookup
             WHERE kind='person' AND form IN ('norm','hans','hant','pinyin','hepburn')
               AND norm IN ({marks})""", names
     ):
@@ -160,12 +160,12 @@ def candidates(db, s, rid, pid, artists):
     cat = "SELECT rid FROM release_track WHERE catalog_no=? AND disc=? AND track_no=?"
     cat_args = (catalog, s.disc, s.track)
     by_catalog = catalog and s.disc and s.track
-    by_album = "SELECT rid FROM release_track WHERE album_norm=?"
-    title_sql = """SELECT entity_id AS rid FROM alias WHERE kind='recording'
+    by_album = "SELECT rid FROM release_track INDEXED BY albums WHERE album_norm=?"
+    title_sql = """SELECT entity_id AS rid FROM alias INDEXED BY lookup WHERE kind='recording'
                    AND form IN ('norm','hans','hant','pinyin','hepburn') AND norm=?"""
     ids = [pid] if pid else list(artists)
     marks = ",".join("?" for _ in ids)
-    by_artist = f"SELECT rid FROM performer WHERE pid IN ({marks})"
+    by_artist = f"SELECT rid FROM performer INDEXED BY artists WHERE pid IN ({marks})"
 
     def lookup(narrow=False):
         found = set()
@@ -181,16 +181,17 @@ def candidates(db, s, rid, pid, artists):
             return found
         paths, args = [], [title]
         if ids:
-            paths.append(f"entity_id IN ({by_artist})")
+            paths.append(by_artist + " AND rid=alias.entity_id")
             args.extend(ids)
         if album:
-            paths.append(f"entity_id IN ({by_album})")
+            paths.append(by_album + " AND rid=alias.entity_id")
             args.append(album)
         if narrow and by_catalog:
-            paths.append(f"entity_id IN ({cat})")
+            paths.append(cat + " AND rid=alias.entity_id")
             args.extend(cat_args)
-        join = " AND " if narrow else " OR "
-        sql = title_sql + " AND (" + join.join(paths) + ")"
+        if not narrow:
+            paths = [" UNION ALL ".join(paths)]
+        sql = title_sql + " AND " + " AND ".join(f"EXISTS ({path})" for path in paths)
         found.update(row[0] for row in db.execute(sql + " GROUP BY entity_id LIMIT 65", args))
         if len(found) > 64:
             return found
