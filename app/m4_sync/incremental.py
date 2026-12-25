@@ -1,3 +1,9 @@
+"""M4 增量扫描衔接层：把 M3 catalog_delta 的变更闭包转成有序、可重放的 sidecar 事件流。
+
+核心职责是守住两道门禁：水位只进不退（带 2 秒回看重叠），以及所有 delete 事件必须附带
+与当前代次清单匹配的完整盘点证明，否则拒绝生成删除事件并强制触发全量重建。
+"""
+
 import sqlite3
 from contextlib import closing
 from datetime import timedelta
@@ -9,11 +15,11 @@ OVERLAP_SECONDS = 2
 
 
 def inventory_matches(inventory, current_proof):
-    # The flat deletion manifest cannot assign nonempty ID lists to multiple libraries.
+    # 扁平盘点清单只带按 kind 分组的 ID 列表，无法把非空列表拆回多个曲库，因此多曲库场景直接拒绝
     ids = inventory["ids"]
     libraries = inventory["libraries"]
     if not any(ids.values()) and "inventory_digest" not in inventory["before"]:
-        # A digest-bearing generation must never downgrade to legacy evidence.
+        # 已带 inventory_digest 的新代次绝不允许降级接受无摘要的旧格式盘点证明
         return (
             "inventory_digest" not in current_proof
             and current_proof.get("scan") == inventory["before"]["scan"]
@@ -59,7 +65,7 @@ def changed(previous, records, edges):
 
 
 async def scan(source, checkpoint, deadline, **options):
-    # The M3 adapters also read a wider safety window. Never regress the committed cursor.
+    # 下层 M3 适配器还会额外扩展安全窗口；无论回看窗口拉到什么，绝不让已提交水位倒退
     cursor = checkpoint.get("updated_at")
     window = dict(checkpoint)
     if cursor:
@@ -72,7 +78,7 @@ async def scan(source, checkpoint, deadline, **options):
 
 
 def events_for(delta, current, start, *, enrich=None, isolation_aliases=None):
-    """Convert an M3 closure to complete, deterministic per-key replacements."""
+    """把一轮已核验的 M3 增量闭包转成按键有序、整组覆盖的 put/delete 事件序列。"""
     from app.catalog_delta import record_ref
 
     from .docs import MAX_PART_BYTES, ProjectionRefused, docs, encode, project, validate

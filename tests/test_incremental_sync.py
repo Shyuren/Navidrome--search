@@ -14,7 +14,9 @@ from app.config import Settings
 from app.index_db import IndexWriter
 from app.indexer import IndexerError, SearchIndexer
 from app.proxy import create_app
-from tests.test_indexer import library as library  # noqa: PLC0414
+from tests import test_indexer
+
+library = test_indexer.library
 
 
 def stamp(day):

@@ -1,8 +1,8 @@
-"""Optional OpenAI-compatible alias suggestions with an isolated durable cache.
+"""可选的 OpenAI 兼容 AI 别名扩词与独立 SQLite 持久化缓存。
 
-No credentials, provider response bodies or exception text are logged. Only
-locally verified strings can become upstream search terms; records still come
-from Navidrome under the caller's authentication.
+仅在配置了 API Key、查询含中文且本地曲库命中偏少时触发，并受并发、滑动窗口预算、
+失败退避和 single-flight 保护。严禁记录 Key、模型响应体或异常详情；模型返回的候选
+必须先通过本地真实元数据核验，最终曲目记录仍由调用者自己的凭据向 Navidrome 拉取。
 """
 
 import asyncio
@@ -39,6 +39,11 @@ _PROMPT = (
 
 
 class AliasCache:
+    """按 source 指纹隔离的 AI 别名缓存库（WAL 模式）。
+
+    有真实曲库命中的候选永久缓存（但每次读出后仍要重新核验曲库）；
+    无命中的空结果负缓存 7 天，避免冷门词反复烧外部额度；网络或解析故障绝不写负缓存。
+    """
     def __init__(self, path, namespace):
         self.path = Path(path)
         self.namespace = namespace
@@ -91,6 +96,7 @@ def _candidates(values):
 
 
 def _response_candidates(payload, wire_api):
+    """兼容 chat/completions 与 responses 两种线协议，严格校验并抽出 0~5 个候选词。"""
     if wire_api == "responses":
         if payload.get("status") != "completed" or payload.get("error"):
             raise ValueError("Incomplete AI response")
@@ -123,6 +129,7 @@ def _response_candidates(payload, wire_api):
 
 
 class AIAliases:
+    """AI 别名查询门面：负责去重合并并发请求（single-flight）、限流退避与本地核验。"""
     def __init__(self, settings, indexer, *, transport=None):
         self.settings = settings
         self.indexer = indexer
@@ -149,8 +156,8 @@ class AIAliases:
         if not _CHINESE.search(query) or len(query) > 256 or self._closing:
             return []
         key = _simplified(query)
-        # All admission is on this event loop, before the first await. Slots
-        # belong to tasks (including their threads), never to cancelled callers.
+        # 所有准入判断必须在首个 await 前在事件循环线程同步完成；
+        # 并发名额绑定在后台 _run 任务（含其工作线程）生命周期上，即使调用方超时取消也不提前释放
         task = self._flights.get(key)
         if task is None:
             if len(self._flights) >= self.settings.ai_alias_max_concurrent:
@@ -172,6 +179,7 @@ class AIAliases:
         return (await self._worker(self.indexer.status))["ready"]
 
     def _admit_request(self):
+        """滑动窗口请求预算与失败退避闸门，防止上游故障或突发流量打爆外部 API。"""
         now = time.monotonic()
         while self._requests and self._requests[0] <= now - self.settings.ai_alias_budget_window_seconds:
             self._requests.popleft()
@@ -206,8 +214,8 @@ class AIAliases:
             verified = await self._worker(self.indexer.verify_candidates, cached)
             if verified:
                 return verified
-            # A previously valid mapping can go stale. Do not turn an unavailable
-            # index into a negative result; rediscover only with budget available.
+            # 过去命中的缓存可能因删歌/改标签而失效：索引未就绪时绝不落负缓存，
+            # 只有索引就绪且预算允许时才重新向模型探测
             if not await self._ready():
                 return []
         if not self._admit_request():
@@ -248,7 +256,7 @@ class AIAliases:
         verified = await self._worker(self.indexer.verify_candidates, candidates)
         if not await self._ready():
             return []
-        # Validation exceptions escape to _run and never become negative cache.
+        # verify_candidates 或就绪检查若抛异常，直接冒泡给 _run 静默降级，绝不写进负缓存
         try:
             await self._worker(self.cache.put, query, verified)
         except (OSError, sqlite3.Error):

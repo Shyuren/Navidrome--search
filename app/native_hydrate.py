@@ -1,4 +1,9 @@
-"""One bounded caller-authorized Native batch, with no shared cookie state."""
+"""网页端 Native API 按 ID 批量回源水合（hydrate）工具。
+
+本地检索只产出候选 ID，真正返回给前端的实体必须携调用者自己的认证头向 Navidrome 拉取，
+由上游执行权限裁决。本模块把单批 ID 控制在 64 个和 4 KiB URL 以内，并隔离 cookie jar，
+防止多用户共用 httpx 连接池时串用认证 Cookie。
+"""
 
 import asyncio
 import json
@@ -22,7 +27,7 @@ class NativeHydrateResult:
 
 
 class BorrowedTransport(httpx.AsyncBaseTransport):
-    """Borrow routing and connections, never their ownership or cookie jar."""
+    """借用共享 client 的底层连接池与路由，但不接管连接生命周期，也不共享 cookie jar。"""
 
     def __init__(self, client):
         self.client = client
@@ -45,7 +50,7 @@ def native_url(base_url, path, params=()):
 
 
 async def wait_for_cleanup(cleanup):
-    """Finish cleanup before propagating task or ASGI cancellation."""
+    """在屏蔽取消的作用域里等清理任务跑完，再重新抛出原本的 CancelledError，防连接泄露。"""
     with anyio.CancelScope(shield=True):
         cancelled = None
         try:
@@ -65,7 +70,7 @@ async def close_upstream(upstream):
 
 
 class ShieldedCloseStream(httpx.AsyncByteStream):
-    """Keep the transport close running even when HTTPX's reader is cancelled."""
+    """包一层屏蔽取消的 close：HTTPX 读到 EOF 取消时若直接放弃 aclose，连接会从池里漏掉。"""
 
     def __init__(self, stream):
         self.stream = stream
@@ -79,6 +84,10 @@ class ShieldedCloseStream(httpx.AsyncByteStream):
 
 async def native_get(client, *, url, headers, max_response_bytes=2 * 1024 * 1024,
                      strip_auth_headers=DEFAULT_STRIPPED_AUTH_HEADERS, auth_terminal=None):
+    """过滤 hop-by-hop 与剥离的代理认证头后发 GET，并在 2 MiB 上限内流式读完响应体。
+
+    遇到 401/403 时把状态、头和已读 body 记进 auth_terminal，方便上层直接透传鉴权失败。
+    """
     excluded = {"host", "connection", "keep-alive", "proxy-authenticate",
                 "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
     excluded.update(name.lower() for name in strip_auth_headers)
@@ -93,7 +102,7 @@ async def native_get(client, *, url, headers, max_response_bytes=2 * 1024 * 1024
                                  trust_env=False)
     try:
         response = await isolated.send(request, stream=True, auth=None, follow_redirects=False)
-        # HTTPX marks the response closed before awaiting the stream at EOF.
+        # HTTPX 在流读到 EOF 前会先把 response 标记关闭，套一层屏蔽取消的流保证底层连接能归还
         response.stream = ShieldedCloseStream(response.stream)
         if response.status_code in {401, 403} and auth_terminal is not None:
             auth_terminal.update(status=response.status_code, headers=response.headers, body=b"")
@@ -122,6 +131,11 @@ async def hydrate_native_by_ids(
     budget=None, max_response_bytes=2 * 1024 * 1024, preserve_order=False,
     auth_terminal=None, complete=True,
 ) -> NativeHydrateResult:
+    """携调用者凭据按候选 ID 列表回源拉取 Native 实体，并严格校验返回的每个对象都在请求集内。
+
+    若候选与请求原 id 过滤器交集为空且召回完整，仍需调一次 /api/keepalive/ 验证调用者会话有效，
+    避免把未登录用户的 401 误返回成空数组 200。
+    """
     from app.native_search import encode_envelope, parse_envelope
 
     paths = {"songs": "/api/song", "albums": "/api/album", "artists": "/api/artist"}

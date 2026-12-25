@@ -1,4 +1,8 @@
-"""Backend interfaces and the shared configuration/factory registry."""
+"""检索引擎协议定义、后端工厂注册表以及 SQLite 读一致性守卫。
+
+上层 proxy / native_search / subsonic 路由只依赖 SearchBackend 协议，
+不直接耦合 SQLite 或 Rust Tantivy sidecar 的具体实现。
+"""
 
 from __future__ import annotations
 
@@ -26,6 +30,7 @@ if TYPE_CHECKING:
 
 
 class CatalogBuildSession(Protocol):
+    """一次目录代次构建会话的写接口，由 sync 层按批次写入并在校验通过后发布。"""
     def apply_batch(self, batch) -> None: ...
     def upsert_songs(self, songs: Iterable[SongProjection]) -> None: ...
     def upsert_albums(self, albums: Iterable[AlbumProjection]) -> None: ...
@@ -40,6 +45,7 @@ class CatalogBuildSession(Protocol):
 
 
 class SearchBackend(Protocol):
+    """检索引擎统一契约：负责代次发布/回滚、候选召回与删除墓碑标记。"""
     def begin_generation(self, source_identity: SourceIdentity) -> CatalogBuildSession: ...
     def resume_generation(self, stage_id) -> tuple[CatalogBuildSession, dict, dict]: ...
     def publish_generation(self, session: CatalogBuildSession) -> GenerationManifest: ...
@@ -52,6 +58,7 @@ class SearchBackend(Protocol):
 
 
 def _sqlite(settings: Settings) -> SearchBackend:
+    """按上游 URL、索引账号与本地库路径计算 SHA-256 来源指纹，隔离不同实例的代次目录。"""
     from app.sqlite_backend import SQLiteSearchBackend
 
     path = Path(settings.index_db_path).resolve()
@@ -89,7 +96,11 @@ def create_search_backend(settings: Settings) -> SearchBackend:
 
 @contextmanager
 def sqlite_commit_guard(reader, candidates):
-    """Pin the verified SQLite generation until response encoding completes."""
+    """在响应编码完成前钉住已校验的 SQLite 代次，防止切代或删除导致返回幽灵记录。
+
+    持非阻塞共享目录锁 + 读租约，逐条复核每个候选所属的来源指纹、代次/修订号、
+    missing 标记以及删除墓碑；任一校验失败直接抛 ValueError，由上层降级回源。
+    """
     from app.query_work import QueryBudget
     from app.search_recall import RecallControl
     from app.sqlite_backend import _directory_lock

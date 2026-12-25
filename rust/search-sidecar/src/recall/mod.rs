@@ -1,6 +1,16 @@
 #[cfg(test)]
+mod dense_filter;
+#[cfg(test)]
 #[path = "../work_kb/engine_checks.rs"]
 mod engine_checks;
+#[cfg(test)]
+mod native_cap;
+#[cfg(test)]
+mod partial_series;
+mod projections;
+#[cfg(test)]
+pub(crate) mod soft_budget;
+mod typo;
 use crate::{
     analysis::{self as text, analyze, compact, short, Analysis, Span},
     index::{self, Record},
@@ -9,20 +19,26 @@ use crate::{
     Retrieval,
 };
 use std::{
+    cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
     ops::Bound::*,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use tantivy::TantivyDocument;
 use tantivy::{
-    query::{BooleanQuery, EnableScoring, Query, RangeQuery, TermQuery, TermSetQuery},
-    schema::{IndexRecordOption, Value},
-    DocAddress, DocSet, Index, Searcher, TantivyDocument, Term, TERMINATED,
+    query::{
+        BooleanQuery, ConstScoreQuery, EnableScoring, Query, RangeQuery, TermQuery, TermSetQuery,
+    },
+    schema::IndexRecordOption,
+    DocAddress, DocSet, Index, Searcher, Term, TERMINATED,
 };
 pub const QUOTAS: [(usize, usize); 5] = [(100, 128), (80, 128), (60, 112), (40, 96), (30, 48)];
+const KINDS: [Kind; 3] = [Kind::Album, Kind::Artist, Kind::Song];
 const LANES: [Lane; 5] = [
     Lane::Literal,
     Lane::Combination,
@@ -43,6 +59,8 @@ fn quota(n: usize, kb: bool) -> (usize, usize) {
 pub struct Engine {
     work_kb: crate::work_kb::WorkKbHandle,
     searcher: Searcher,
+    kinds: typo::Kinds,
+    projections: OnceLock<projections::Projections>,
     gen: String,
     rev: u64,
     seq: u64,
@@ -453,6 +471,54 @@ fn evaluate(rec: &Record, plan: &Plan, lane: Lane, clock: &Clock) -> Result<Vec<
     }
     Ok(results)
 }
+// The pinned Tantivy 0.25 store encodes our sole stored field as
+// VInt(1), little-endian Field, Bytes, VInt(length), payload. Borrow the
+// payload instead of deserializing Vec<u8> byte by byte into a temporary
+// TantivyDocument. Accept only an exact frame, including canonical length.
+fn record_payload(raw: &[u8], field: tantivy::schema::Field) -> Result<&[u8], Error> {
+    let mut rest = raw
+        .strip_prefix(&[0x81])
+        .and_then(|r| r.strip_prefix(&field.field_id().to_le_bytes()))
+        .and_then(|r| r.strip_prefix(&[4]))
+        .ok_or(Error::Corrupt)?;
+    let mut len = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, tail) = rest.split_first().ok_or(Error::Corrupt)?;
+        rest = tail;
+        if shift == 63 && byte != 0x81 {
+            return Err(Error::Corrupt);
+        }
+        len |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 != 0 {
+            if len != rest.len() as u64 || (shift != 0 && byte == 0x80) {
+                return Err(Error::Corrupt);
+            }
+            return Ok(rest);
+        }
+    }
+    Err(Error::Corrupt)
+}
+
+fn keep_best<T: Ord>(heap: &mut BinaryHeap<Reverse<T>>, cap: usize, item: T) {
+    // Broad typo postings can consume the soft deadline before longtail runs.
+    // Compare the full key (including the address tie-break) before sifting.
+    if heap.len() < cap {
+        heap.push(Reverse(item));
+    } else if let Some(mut worst) = heap.peek_mut() {
+        if item > worst.0 {
+            *worst = Reverse(item);
+        }
+    }
+}
+
+type CandidateHeap = BinaryHeap<Reverse<(u32, Reverse<DocAddress>)>>;
+fn ordered(heap: CandidateHeap) -> Vec<DocAddress> {
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((_, Reverse(addr)))| addr)
+        .collect()
+}
+
 type BoxQuery = Box<dyn Query>;
 impl Engine {
     pub fn memory(docs: Vec<Doc>) -> Result<Self, Error> {
@@ -466,9 +532,12 @@ impl Engine {
         }
         analyze("warm");
         rank::features("", Version::Unknown);
+        let searcher = index.reader().map_err(|_| Error::Unready)?.searcher();
         Ok(Self {
+            kinds: typo::Kinds::load(&searcher)?,
             work_kb: crate::work_kb::WorkKbHandle::disabled(),
-            searcher: index.reader().map_err(|_| Error::Unready)?.searcher(),
+            projections: Default::default(),
+            searcher,
             gen,
             rev,
             seq,
@@ -480,14 +549,40 @@ impl Engine {
             c.remove(lease);
         }
     }
-    pub fn attach_work_kb(mut self, handle: crate::work_kb::WorkKbHandle) -> Result<Self, Error> {
+    pub fn attach_work_kb(self, handle: crate::work_kb::WorkKbHandle) -> Result<Self, Error> {
+        let engine = self.bind_work_kb(handle)?;
+        engine
+            .projections
+            .get_or_init(|| projections::build(&engine.searcher, &engine.work_kb));
+        Ok(engine)
+    }
+    pub(crate) fn bind_work_kb(
+        mut self,
+        handle: crate::work_kb::WorkKbHandle,
+    ) -> Result<Self, Error> {
         if handle.identity().is_some_and(|i| {
             i.generation != self.gen || i.revision != self.rev || i.sequence != self.seq
         }) {
             return Err(Error::Stale);
         }
+        self.projections = OnceLock::new();
         self.work_kb = handle;
         Ok(self)
+    }
+    pub(crate) fn handle(&self) -> &crate::work_kb::WorkKbHandle {
+        &self.work_kb
+    }
+    pub(crate) fn prepare_projections(
+        &self,
+        identity: &crate::work_kb::Identity,
+    ) -> Option<impl FnOnce() + '_> {
+        if self.work_kb.identity() != Some(identity) || self.projections.get().is_some() {
+            return None;
+        }
+        let cache = projections::build(&self.searcher, &self.work_kb);
+        Some(move || {
+            let _ = self.projections.set(cache);
+        })
     }
     pub fn search_cancel(&self, r: Search, cancel: &AtomicBool) -> Result<SearchReply, Error> {
         self.search_at(r, cancel, &Instant::now)
@@ -574,27 +669,25 @@ impl Engine {
         };
         rank::run(ctx, r, &self.work_kb, || clock.check())
     }
-    fn candidates(
-        &self,
-        r: &Search,
-        k: Kind,
-        probes: &[(&str, String)],
-        cap: usize,
-        clock: &Clock,
-    ) -> Result<Vec<DocAddress>, Error> {
+    fn probe_query(&self, r: &Search, probes: &[(&str, String)]) -> (Vec<BoxQuery>, BooleanQuery) {
         let s = self.searcher.schema();
         let f = |name| s.get_field(name).unwrap();
         let term = |name, v: &str| Term::from_field_text(f(name), v);
         let query = |n, v: &str| {
             Box::new(TermQuery::new(term(n, v), IndexRecordOption::WithFreqs)) as BoxQuery
         };
-        let mut filters = vec![query("kind", index::kind(k))];
+        let mut filters: Vec<BoxQuery> = vec![];
         for (name, values) in [
             ("library", &r.libraries),
             ("id", &r.filters.ids),
             ("genre", &r.filters.genres),
         ] {
-            if !values.is_empty() {
+            // TermSetQuery materializes a bitset of the entire library for
+            // every kind and lane. A single posting list can seek directly
+            // to matches and contributes the same constant filter score.
+            if let [value] = values.as_slice() {
+                filters.push(Box::new(ConstScoreQuery::new(query(name, value), 1.0)));
+            } else if !values.is_empty() {
                 filters.push(Box::new(TermSetQuery::new(
                     values.iter().map(|v| term(name, v)),
                 )))
@@ -607,114 +700,135 @@ impl Engine {
                 r.filters.year_max.map_or(Unbounded, year),
             )))
         }
-        filters.push(Box::new(BooleanQuery::union(
-            probes.iter().map(|(n, v)| query(n, v)).collect(),
-        )));
+        let union = BooleanQuery::union(probes.iter().map(|(n, v)| query(n, v)).collect());
+        (filters, union)
+    }
+    fn candidates(
+        &self,
+        r: &Search,
+        k: Kind,
+        probes: &[(&str, String)],
+        cap: usize,
+        clock: &Clock,
+    ) -> Result<Vec<DocAddress>, Error> {
+        let (mut filters, union) = self.probe_query(r, probes);
+        let term = |name, v: &str| {
+            Term::from_field_text(self.searcher.schema().get_field(name).unwrap(), v)
+        };
+        filters.insert(
+            0,
+            Box::new(TermQuery::new(
+                term("kind", index::kind(k)),
+                IndexRecordOption::WithFreqs,
+            )),
+        );
+        // Only the single-library, unfiltered short-character union has two
+        // simple posting filters. Other shapes retain Tantivy's intersection.
+        let scoring = EnableScoring::enabled_from_searcher(&self.searcher);
+        let dense = if filters.len() == 2
+            && r.libraries.len() == 1
+            && probes.iter().any(|(field, _)| *field == "short")
+        {
+            let kind = term("kind", index::kind(k));
+            let bm25 =
+                tantivy::query::Bm25Weight::for_terms(&self.searcher, std::slice::from_ref(&kind))
+                    .map_err(|_| Error::Corrupt)?;
+            Some((
+                kind,
+                term("library", &r.libraries[0]),
+                bm25,
+                union.weight(scoring).map_err(|_| Error::Corrupt)?,
+            ))
+        } else {
+            None
+        };
+        filters.push(Box::new(union));
         let weight = BooleanQuery::intersection(filters)
             .weight(EnableScoring::enabled_from_searcher(&self.searcher))
             .map_err(|_| Error::Corrupt)?;
-        let mut heap = BinaryHeap::new();
+        let mut heap = BinaryHeap::with_capacity(cap);
         for (ord, seg) in self.searcher.segment_readers().iter().enumerate() {
             clock.check()?;
+            let mut collect = |id, score: f32| {
+                if !seg.is_deleted(id) {
+                    keep_best(
+                        &mut heap,
+                        cap,
+                        (score.to_bits(), Reverse(DocAddress::new(ord as u32, id))),
+                    );
+                }
+                Ok(())
+            };
+            if let Some((kind, library, bm25, union)) = &dense {
+                let mut probes = union.scorer(seg, 1.).map_err(|_| Error::Corrupt)?;
+                if scan_dense(
+                    seg,
+                    probes.as_mut(),
+                    kind,
+                    library,
+                    bm25,
+                    clock,
+                    &mut collect,
+                )? {
+                    continue;
+                }
+            }
             let mut scorer = weight.scorer(seg, 1.).map_err(|_| Error::Corrupt)?;
             while scorer.doc() != TERMINATED {
                 clock.check()?;
-                let id = scorer.doc();
-                if !seg.is_deleted(id) {
-                    heap.push(std::cmp::Reverse((
-                        scorer.score().to_bits(),
-                        std::cmp::Reverse(DocAddress::new(ord as u32, id)),
-                    )));
-                    if heap.len() > cap {
-                        heap.pop();
-                    }
-                }
+                collect(scorer.doc(), scorer.score())?;
                 scorer.advance();
             }
         }
-        Ok(heap
-            .into_sorted_vec()
-            .into_iter()
-            .map(|std::cmp::Reverse((_, std::cmp::Reverse(a)))| a)
-            .collect())
+        Ok(ordered(heap))
     }
     fn knowledge_row(
         &self,
         pk: &str,
+        store: &mut Option<(usize, tantivy::store::StoreReader)>,
         request: &Search,
         clock: &Clock,
     ) -> Result<Option<Row>, Error> {
-        let schema = self.searcher.schema();
-        let term = Term::from_field_text(schema.get_field("pk").unwrap(), pk);
-        for (ordinal, segment) in self.searcher.segment_readers().iter().enumerate() {
-            clock.check()?;
-            let inverted = segment
-                .inverted_index(term.field())
-                .map_err(|_| Error::Corrupt)?;
-            let Some(mut postings) = inverted
-                .read_postings(&term, IndexRecordOption::Basic)
-                .map_err(|_| Error::Corrupt)?
-            else {
-                continue;
-            };
-            while postings.doc() != TERMINATED && segment.is_deleted(postings.doc()) {
+        let projections::Base { doc, name } =
+            if let Some(bytes) = self.projections.get().and_then(|cache| cache.get(pk)) {
+                serde_json::from_slice(bytes).map_err(|_| Error::Corrupt)?
+            } else {
+                let Some(addr) = projections::address(&self.searcher, pk, || clock.check())? else {
+                    return Ok(None);
+                };
                 clock.check()?;
-                postings.advance();
-            }
-            if postings.doc() == TERMINATED {
-                continue;
-            }
-            clock.check()?;
-            let stored: TantivyDocument = self
-                .searcher
-                .doc(DocAddress::new(ordinal as u32, postings.doc()))
-                .map_err(|_| Error::Corrupt)?;
-            let bytes = stored
-                .get_first(schema.get_field("record").unwrap())
-                .and_then(|value| value.as_bytes())
-                .ok_or(Error::Corrupt)?;
-            #[derive(serde::Deserialize)]
-            struct Base {
-                doc: Doc,
-                name: Name,
-            }
-            #[derive(serde::Deserialize)]
-            struct Name {
-                simple: String,
-            }
-            let Base { doc, name } = serde_json::from_slice(bytes).map_err(|_| Error::Corrupt)?;
-            let filters = &request.filters;
-            if (!filters.genres.is_empty()
-                && !doc
-                    .genres
-                    .iter()
-                    .any(|genre| filters.genres.contains(genre)))
-                || filters
-                    .year_min
-                    .is_some_and(|min| doc.year.is_none_or(|year| year < min))
-                || filters
-                    .year_max
-                    .is_some_and(|max| doc.year.is_none_or(|year| year > max))
-            {
-                return Ok(None);
-            }
-            let (base, versions) = rank::features(&name.simple, doc.version);
-            return Ok(Some(Row {
-                hit: Hit {
-                    key: doc.key.clone(),
-                    library: doc.library.clone(),
-                    score: 0,
-                    mask: 0,
-                    evidence: vec![],
-                },
-                doc,
-                base,
-                versions,
-                points: vec![],
-                kb: None,
-            }));
+                projections::read(&self.searcher, addr, store)?
+            };
+        let filters = &request.filters;
+        if (!filters.genres.is_empty()
+            && !doc
+                .genres
+                .iter()
+                .any(|genre| filters.genres.contains(genre)))
+            || filters
+                .year_min
+                .is_some_and(|min| doc.year.is_none_or(|year| year < min))
+            || filters
+                .year_max
+                .is_some_and(|max| doc.year.is_none_or(|year| year > max))
+        {
+            return Ok(None);
         }
-        Ok(None)
+        let (base, versions) = rank::features(&name.simple, doc.version);
+        Ok(Some(Row {
+            hit: Hit {
+                key: doc.key.clone(),
+                library: doc.library.clone(),
+                score: 0,
+                mask: 0,
+                evidence: vec![],
+            },
+            doc,
+            base,
+            versions,
+            points: vec![],
+            kb: None,
+        }))
     }
     fn retrieve(&self, r: &Search, clock: &Clock) -> Result<(Context, Vec<Cut>), Error> {
         let mut ctx = Context {
@@ -735,9 +849,12 @@ impl Engine {
         ctx.required = plan.required.clone();
         ctx.intent = plan.intent;
         let field = self.searcher.schema().get_field("record").unwrap();
+        // Reuse one decompressed block per active segment within a request.
+        let mut stores = HashMap::new();
         let mut total = 0;
         let mut lookup: HashMap<String, usize> = HashMap::new();
         let mut kb_triggered = false;
+        let mut kb_timed_out = false;
         let mut run = || -> Result<(), Error> {
             for (n, lane) in LANES.into_iter().enumerate() {
                 clock.check()?;
@@ -758,6 +875,7 @@ impl Engine {
                             || r.filters.year_min.is_some()
                             || r.filters.year_max.is_some();
                         let mut eligible = HashMap::new();
+                        let mut store = None;
                         let candidates = self.work_kb.lookup_filtered(
                             &r.q,
                             &r.libraries,
@@ -771,7 +889,9 @@ impl Engine {
                                 {
                                     return Ok(true);
                                 }
-                                let Some(row) = self.knowledge_row(key, r, &kb_clock)? else {
+                                let Some(row) =
+                                    self.knowledge_row(key, &mut store, r, &kb_clock)?
+                                else {
                                     return Ok(false);
                                 };
                                 eligible.insert(key.to_owned(), row);
@@ -785,7 +905,7 @@ impl Engine {
                             let mut fresh = if filtered {
                                 eligible.remove(&key)
                             } else if previous.is_none() {
-                                self.knowledge_row(&key, r, &kb_clock)?
+                                self.knowledge_row(&key, &mut store, r, &kb_clock)?
                             } else {
                                 None
                             };
@@ -840,7 +960,12 @@ impl Engine {
                     };
                     match integrate() {
                         Ok(()) => (),
-                        Err(Error::Deadline) => clock.check()?,
+                        Err(Error::Deadline) => {
+                            // Keep the validated prefix and continue cheaper lanes.
+                            // The request may still have time after the KB slice expires.
+                            clock.check()?;
+                            kb_timed_out = true;
+                        }
                         Err(error) => return Err(error),
                     }
                     if kb_triggered {
@@ -873,15 +998,21 @@ impl Engine {
                     },
                     ..*clock
                 };
-                let mut lists = vec![];
-                for k in [Kind::Album, Kind::Artist, Kind::Song] {
-                    if r.kinds.contains(&k) && !(lane == Lane::Combination && k == Kind::Artist) {
-                        lists.push(
-                            self.candidates(r, k, &probes, quota * 2, &scan)?
-                                .into_iter(),
-                        );
+                let mut lists = if lane == Lane::Typo {
+                    self.typo_candidates(r, &probes, quota * 2, &scan)?
+                } else {
+                    let mut lists = vec![];
+                    for k in KINDS {
+                        if r.kinds.contains(&k) && !(lane == Lane::Combination && k == Kind::Artist)
+                        {
+                            lists.push(
+                                self.candidates(r, k, &probes, quota * 2, &scan)?
+                                    .into_iter(),
+                            );
+                        }
                     }
-                }
+                    lists
+                };
                 let mut count = 0;
                 'round: loop {
                     let mut found = false;
@@ -890,14 +1021,23 @@ impl Engine {
                         found = true;
                         clock.check()?;
                         scan.check()?;
-                        let d: TantivyDocument =
-                            self.searcher.doc(addr).map_err(|_| Error::Corrupt)?;
-                        let rec: Record = serde_json::from_slice(
-                            d.get_first(field)
-                                .and_then(|v| v.as_bytes())
-                                .ok_or(Error::Corrupt)?,
-                        )
-                        .map_err(|_| Error::Corrupt)?;
+                        if stores.len() >= 8 && !stores.contains_key(&addr.segment_ord) {
+                            stores.clear();
+                        }
+                        let store = match stores.entry(addr.segment_ord) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                                self.searcher
+                                    .segment_reader(addr.segment_ord)
+                                    .get_store_reader(1)
+                                    .map_err(|_| Error::Corrupt)?,
+                            ),
+                        };
+                        let raw = store
+                            .get_document_bytes(addr.doc_id)
+                            .map_err(|_| Error::Corrupt)?;
+                        let rec: Record = serde_json::from_slice(record_payload(&raw, field)?)
+                            .map_err(|_| Error::Corrupt)?;
                         if rec
                             .related
                             .iter()
@@ -1002,12 +1142,15 @@ impl Engine {
             }
             other => other?,
         }
+        if kb_timed_out && !cuts.contains(&Cut::Soft) && !cuts.contains(&Cut::Hard) {
+            cuts.push(Cut::Soft);
+        }
         // Prefer a complete multi-field proof before cutting to the requested page.
         let mut rows: Vec<_> = ctx
             .rows
             .drain(..)
             .map(|mut row| {
-                let (score, high) = rank::provisional(&row, &ctx.required);
+                let (score, high) = rank::provisional(&row, &ctx.required, ctx.intent);
                 row.hit.score = score;
                 (high, row)
             })
@@ -1074,6 +1217,106 @@ impl Retrieval for Engine {
     fn rank(&self, r: Rank) -> Result<RankReply, Error> {
         self.rank_cancel(r, &AtomicBool::new(false))
     }
+}
+
+fn align_filter(filter: &mut impl DocSet, target: u32) -> u32 {
+    // SegmentPostings::seek binary-searches a compressed block even for
+    // adjacent IDs. Walk short gaps and retain skip data for longer jumps.
+    if target - filter.doc() > 8 {
+        return filter.seek(target);
+    }
+    while filter.doc() < target {
+        filter.advance();
+    }
+    filter.doc()
+}
+
+fn scan_dense(
+    segment: &tantivy::SegmentReader,
+    probes: &mut dyn tantivy::query::Scorer,
+    kind: &Term,
+    library: &Term,
+    bm25: &tantivy::query::Bm25Weight,
+    clock: &Clock,
+    mut collect: impl FnMut(u32, f32) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    use tantivy::postings::Postings;
+    let read = |term: &Term| {
+        segment
+            .inverted_index(term.field())
+            .map_err(|_| Error::Corrupt)?
+            .read_postings(term, IndexRecordOption::WithFreqs)
+            .map_err(|_| Error::Corrupt)
+    };
+    let (Some(mut kinds), Some(mut libraries)) = (read(kind)?, read(library)?) else {
+        return Ok(true);
+    };
+    // Tantivy 0.25 sorts stably by size_hint. When the library covers
+    // the segment its posting cannot reject or move a candidate. Omit
+    // those seeks, but keep its score at the original addition position.
+    let all = libraries.size_hint() == segment.max_doc();
+    let kind_first = kinds.size_hint() <= probes.size_hint();
+    if !all && (kind_first || kinds.size_hint() > libraries.size_hint()) {
+        return Ok(false);
+    }
+    let library_second = probes.size_hint() >= libraries.size_hint();
+    let norms = segment
+        .get_fieldnorms_reader(kind.field())
+        .map_err(|_| Error::Corrupt)?;
+    let start = probes.doc().max(kinds.doc()).max(libraries.doc());
+    let mut id = if kind_first {
+        align_filter(&mut kinds, start)
+    } else {
+        probes.seek(start)
+    };
+    // Time the private scan in small blocks, including rejected probes.
+    // Cancellation stays per probe. Recheck the deadline before committing
+    // any segment result, including the final partial block.
+    let mut steps = 0u32;
+    while id != TERMINATED {
+        if steps.is_multiple_of(16) {
+            clock.check()?;
+        } else if clock.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Deadline);
+        }
+        steps += 1;
+        // Preserve the union's seek targets and advance order. Reordering
+        // the buffered union can change f32 ties when a posting ends.
+        if kind_first {
+            let next = probes.seek(id);
+            if next > id {
+                id = align_filter(&mut kinds, next);
+                continue;
+            }
+        } else {
+            let next = align_filter(&mut kinds, id);
+            if next > id {
+                id = probes.seek(next);
+                continue;
+            }
+            if !all {
+                let next = align_filter(&mut libraries, id);
+                if next > id {
+                    id = probes.seek(next);
+                    continue;
+                }
+            }
+        }
+        let kind_score = bm25.score(norms.fieldnorm_id(id), kinds.term_freq());
+        let score = if library_second {
+            (kind_score + 1.0) + probes.score()
+        } else {
+            (probes.score() + kind_score) + 1.0
+        };
+        collect(id, score)?;
+        id = if kind_first {
+            kinds.advance()
+        } else {
+            probes.advance()
+        };
+    }
+    clock.check()?;
+    Ok(true)
 }
 
 #[cfg(test)]

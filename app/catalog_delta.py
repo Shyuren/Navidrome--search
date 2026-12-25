@@ -1,4 +1,9 @@
-"""Conservative small-round synchronization of the v5 catalog."""
+"""私有 v5 目录的保守小轮增量同步（delta）与可见性探针。
+
+每次增量只读取带 5 分钟回看重叠窗口的变更集合，受闭包容积（max_closure）与总时限保护；
+一旦检测到来源清单漂移、超闭包上限、距上次全量盘点超 72 小时或上游 403/分页抖动，
+立刻返回 complete=False 并置 full_rebuild_required=True，退回全量重建，绝不带着脏水位往前滚。
+"""
 
 from __future__ import annotations
 
@@ -42,15 +47,15 @@ DEFAULT_MAX_CLOSURE = 10_000
 
 
 class GenerationConflict(RuntimeError):
-    """The catalog or its revision changed before publication."""
+    """准备发布增量时，线上代次或修订号已发生变化（并发切代冲突）。"""
 
 
 class ClosureLimit(ValueError):
-    """The affected entities need a separate full traversal."""
+    """受本次变更波及的关联实体闭包超过单轮增量上限，需退回独立全量遍历。"""
 
 
 class ScanRefused(ValueError):
-    """The source did not establish a bounded, stable scan boundary."""
+    """数据源无法给出有界且稳定的扫描边界，本轮增量拒绝落库。"""
 
 
 @dataclass(frozen=True)
@@ -77,6 +82,7 @@ class ManifestDecision:
 
 
 def manifest_difference(previous, observed, *, partial=False):
+    """比对新旧来源身份清单（实例 UUID、URL、库文件、曲库范围、schema 等），返回首个差异字段。"""
     for field in _MANIFEST_FIELDS:
         if partial and field not in previous:
             continue
@@ -89,6 +95,7 @@ def manifest_difference(previous, observed, *, partial=False):
 
 
 def validate_manifest(writer, previous, observed):
+    """来源身份不兼容时立刻禁用当前代次的增量续跑，防止旧代次被异源数据污染。"""
     mismatch = manifest_difference(previous, observed)
     if mismatch is not None:
         writer.disable_delta_generation(reason=mismatch)
@@ -109,7 +116,7 @@ class _Stamp:
     raw: str = dataclass_field(compare=False)
 
     def __sub__(self, overlap: timedelta):
-        # API and SQLite both look back by whole minutes.
+        # API 和 SQLite 增量回看重叠窗口均按整分钟回退，保留纳秒小数位不变
         return _Stamp(self.second - overlap, self.nanos, "")
 
     def strftime(self, fmt):
@@ -117,13 +124,13 @@ class _Stamp:
 
 
 def stamp_time(value):
+    """解析 ISO/SQLite 时间戳到 UTC 整秒 + 纳秒，避免 Python datetime 截断 9 位小数引发边界误判。"""
     match = _STAMP.fullmatch(value) if isinstance(value, str) else None
     if not match:
         raise ScanRefused("invalid_timestamp")
     second, fraction, zone = match.groups()
     try:
-        # SQLite also supplies unzoned UTC. Parse only whole seconds so
-        # datetime never rounds or truncates the fractional component.
+        # SQLite 的无时区时间按 Navidrome 约定视作 UTC；只把整秒交给 fromisoformat，小数单独存纳秒
         utc = datetime.fromisoformat(second + (zone or "Z")).astimezone(UTC)
     except (ValueError, OverflowError) as exc:
         raise ScanRefused("invalid_timestamp") from exc
@@ -154,6 +161,7 @@ def _hash(value):
 
 
 def projection_signatures(records, edges):
+    """为每条投影记录及其关联边生成确定性签名，用于比较本轮增量是否真的发生了内容变更。"""
     grouped = defaultdict(list)
     for edge in edges:
         grouped[EntityRef(edge.entity_kind, edge.entity_id)].append(edge)
@@ -183,7 +191,10 @@ def rebuild_checkpoint(checkpoint, reason, **fields):
 
 async def scan_delta(source, checkpoint, deadline, *, clock=time.monotonic, sleep=asyncio.sleep,
                      on_batch=None, max_closure=DEFAULT_MAX_CLOSURE):
-    """Read the bounded overlap and propose changes against a pinned catalog revision."""
+    """在限定时间和闭包上限内扫描一次增量重叠窗口，并产出待提交的 Delta 提案。
+
+    任何异常或边界漂移都会被收敛成 complete=False 的重建指示，不会让半截增量直接入库。
+    """
     checkpoint = dict(checkpoint or {})
     db = isinstance(source, NavidromeDbSyncSource)
     kind = "db" if db else "api"
@@ -216,8 +227,7 @@ async def scan_delta(source, checkpoint, deadline, *, clock=time.monotonic, slee
                 raise ScanRefused("manifest_" + difference)
         inventory_time = checkpoint.get("last_full_inventory_at")
         if inventory_time is not None:
-            # Persisted builds use Unix seconds. The monotonic clock is injectable
-            # for callers that keep an in-process checkpoint.
+            # 持久化的构建时间戳是 Unix 秒，进程内测试 checkpoint 允许注入单调时钟
             now = time.time() if inventory_time >= 1_000_000_000 else clock()
             if now - inventory_time >= 72 * 3600:
                 raise ScanRefused("inventory_due")
@@ -238,8 +248,7 @@ async def scan_delta(source, checkpoint, deadline, *, clock=time.monotonic, slee
         if difference:
             raise ScanRefused("manifest_" + difference)
         libraries = tuple(proof.get("libraries", ()))
-        # Unknown library is permitted by the full builder. An explicitly
-        # out-of-scope library cannot provide incremental authorization evidence.
+        # 全量构建允许未知曲库（library_id=None）置空入库，但增量绝不接受超出授权曲库清单的显式 library_id
         if any(r.library_id is not None and r.library_id not in libraries for r in records):
             raise ScanRefused("library_evidence")
         if writer is not None:
@@ -280,6 +289,7 @@ async def scan_delta(source, checkpoint, deadline, *, clock=time.monotonic, slee
 
 
 def confirmed_inventory(delta, current):
+    """校验删除墓碑是否附带了前后一致的全量盘点证明，防止局部漏读误把存活曲目打成墓碑。"""
     inventory = delta.watermark.get("inventory") or {}
     before, after = inventory.get("before"), inventory.get("after")
     expected = current["proof"]
@@ -303,18 +313,18 @@ def confirmed_inventory(delta, current):
 
 
 def apply_delta(writer, delta, expected_generation, *, on_phase=None) -> Checkpoint:
-    """Commit projections, dependency evidence and the checkpoint as one revision."""
+    """将本轮投影、关系证据与新水位作为单一修订号原子落库。"""
     return writer.apply_catalog_delta(delta, expected_generation, on_phase=on_phase)
 
 
 def recover_delta(writer) -> Checkpoint:
-    """Retire abandoned shadow stages and read the last published checkpoint."""
+    """清理上次崩溃遗留的影子阶段，返回最近一次已发布的增量水位。"""
     writer.recover_catalog_deltas()
     return writer.delta_checkpoint()
 
 
 def probe_visible(reader, keys, revision, *, absent=()) -> bool:
-    """Search each requested ID by its current indexed name in a pinned revision."""
+    """在指定 revision 的读租约上，用当前索引名实际反查确认应可见与应消失的实体状态。"""
     from app.query_work import QueryBudget
     from app.search_recall import RecallControl, SearchStopped, recall_ids
 
@@ -348,6 +358,7 @@ def probe_visible(reader, keys, revision, *, absent=()) -> bool:
 
 
 def evaluate_delta_latency(source, samples):
+    """验收门禁统计：校核至少 30 轮增量样本的 P95 延迟（DB<=10s，API<=60s）与可见性。"""
     limits = {"db": (1000, 10), "api": (100, 60)}
     size_limit, seconds = limits[source]
     samples = tuple(samples)

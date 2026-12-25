@@ -1,4 +1,9 @@
-"""Explicit, proven full-catalog construction and atomic publication."""
+"""带前后快照一致性证明的全量目录构建与原子发布器。
+
+协调数据源（本地只读 DB 或 Navidrome API）与 SearchBackend 的构建会话：
+先取构建前 proof，再按批写入并维持哈希链，支持进程重启按 stage_id 断点续建；
+只有遍历结束、复核前后 proof 一致且实体去重计数与来源完全吻合时，才原子发布新代次。
+"""
 
 import asyncio
 import hashlib
@@ -14,10 +19,11 @@ from app.sync_sources import CatalogDigest, NavidromeApiSyncSource, SyncBatch, b
 
 
 class CatalogBuildError(RuntimeError):
-    """The source could not prove a complete, stable catalog snapshot."""
+    """数据源未能证明一次完整且在构建期间未漂移的目录快照。"""
 
 
 class CatalogBuilder:
+    """全量目录构建编排器，负责来源探测、续传衔接、隔离过滤与发布前核验。"""
     def __init__(self, settings, *, client=None, source=None):
         self.settings = settings
         self.source_kind = "db" if settings.navidrome_db_path else "api"
@@ -73,8 +79,7 @@ class CatalogBuilder:
             if checkpoint and (checkpoint.get("proof", before) != before or
                                checkpoint.get("proof_hash", proof_hash) != proof_hash):
                 raise CatalogBuildError("Checkpoint belongs to a different source snapshot")
-            # Configuration binds the backend; the upstream identity remains in
-            # the ingestion proof. Never persist the probe's username/credentials.
+            # 后端目录由配置指纹绑定，上游实例身份记在 ingest proof 里；绝不把探测账号或凭据落盘
             if checkpoint and checkpoint.get("stage_id"):
                 session, staged_proof, cursor = self.backend.resume_generation(checkpoint["stage_id"])
                 if staged_proof != before:
@@ -105,6 +110,7 @@ class CatalogBuilder:
                     session.set_projection(projection)
                 next_cursor = {**batch.checkpoint, "chain": ingestion.hexdigest(),
                                "stage_id": session._generation_id, "complete": batch.complete}
+                # 把未出现在本次授权 libraries 里的 library_id 置空，防越权曲库数据混进索引
                 batch = replace(batch, **{
                     kind: tuple(replace(record, library_id=(
                         record.library_id if record.library_id in authorized else None))
@@ -151,8 +157,8 @@ class CatalogBuilder:
             return self.backend.publish_generation(session)
         except BaseException as exc:
             if session is not None:
-                # Keep the registered stage and its last committed boundary for
-                # process restart. No caller can mutate it after releasing its lease.
+                # 失败时只释放 stage 租约而保留已提交边界，方便进程重启后从断点续建；
+                # 释放后当前调用方不能再往这个 stage 写入
                 session.release()
             if not isinstance(exc, Exception):
                 raise

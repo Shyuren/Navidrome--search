@@ -1,4 +1,8 @@
-"""Durable correspondence between each physical revision and a logical event."""
+"""SQLite 影子副本与 Rust sidecar 之间的物理修订号 <-> 逻辑事件序号映射及切流核验。
+
+用于双写/影子追平期间证明两套检索引擎停在同一逻辑事件边界上：通过 tainted 围栏与
+projection_digest 防止只写完一半或磁盘满时放行不安全的灰度切换或回滚。
+"""
 
 import hashlib
 import heapq
@@ -35,12 +39,12 @@ def sqlite_revision(value):
 
 
 def revision_key(value):
-    # INTEGER affinity would round a numeric-looking UUID. Keep all 128 bits.
+    # SQLite 的 INTEGER 亲和性会把纯数字外观的 32 位十六进制 UUID 四舍五入，转成 BLOB 保留全部 128 位
     return bytes.fromhex(value) if sqlite_revision(value) else value
 
 
 def _projection_digest(connection, delta=None):
-    """Stream the logical rows, optionally overlaying the requested batch before publication."""
+    """流式汇总 SQLite 逻辑投影摘要；若传入待发布 delta，先在内存叠加覆盖层算出预期结果摘要。"""
     from app.catalog_delta import projection_signatures, record_ref
 
     changed = set()
@@ -56,8 +60,8 @@ def _projection_digest(connection, delta=None):
             if (kind, identity) not in removed:
                 replacements[kind, identity, library] = (signature, names[kind, identity])
 
-    # The signature covers the source DTO and edges. Also read the actual display
-    # name independently, since a stale signature cannot prove what a search sees.
+    # delta_projection.signature 只覆盖源 DTO 和边，这里额外联查 catalog_entity.name，
+    # 防止签名陈旧时掩盖检索实际看到的展示名差异
     rows = connection.execute("""SELECT p.kind,p.id,p.library,p.signature,e.name
         FROM delta_projection p LEFT JOIN catalog_entity e
         ON e.kind=p.kind AND e.upstream_id=p.id ORDER BY p.kind,p.id,p.library""")
@@ -92,6 +96,7 @@ def _matches(proof):
 
 
 class ShadowMapping:
+    """持久化映射表（revisions / tainted / shadow_proof）：记录每个物理 rev 覆盖的 [first_seq, seq] 区间。"""
     def __init__(self, path):
         self.path = Path(path)
         create = not self.path.exists()
@@ -126,7 +131,7 @@ class ShadowMapping:
                     mismatch = True
             if mismatch or (not proof and tip and tip[2] > 0):
                 db.execute("INSERT INTO tainted VALUES(1)")
-                # Commit with synchronous=FULL before propagating the failure.
+                # 发现不一致后必须以 synchronous=FULL 先把 tainted 刷盘，再抛异常，确保重启后仍锁定
                 db.commit()
                 raise ShadowMismatch
             for mark in watermarks:
@@ -187,8 +192,7 @@ class ShadowMapping:
             return row
 
     def _begin_apply(self, generation, revision, start):
-        # The catalog commits independently. Persist the fence before calling it,
-        # so even a crash or a full disk after publication leaves rollback closed.
+        # 目录发布是独立提交的；调用写库前先持久化 tainted 围栏，哪怕发布后崩溃或盘满也会关闭回滚
         with self.checked() as db:
             if sqlite_revision(revision):
                 baseline = db.execute(
@@ -204,7 +208,7 @@ class ShadowMapping:
             db.execute("INSERT INTO tainted VALUES(1)")
 
     def _finish_apply(self, generation, revision, start, seq, proof):
-        # Read back the committed batch under the same lock that releases the fence.
+        # 在同一写事务内回读刚写入的批次、核验 shadow_proof 与连续性，通过后才摘掉 tainted 围栏
         with self.open(write=True) as db:
             row = db.execute(
                 "SELECT first_seq,seq FROM revisions WHERE gen=? AND rev=?",
@@ -372,6 +376,7 @@ upgrade_allowed = rollback_ready
 
 
 def strict_cut(sidecar, replica, requested, *, mapping, current_epoch, max_lag):
+    """在允许 lag 与同一删除 epoch 下，算出双端共同完整落盘的最大整批逻辑序号，绝不暴露半个批次。"""
     if (
         not unsigned(max_lag)
         or abs(sidecar.seq - replica.seq) > max_lag
@@ -391,7 +396,7 @@ def strict_cut(sidecar, replica, requested, *, mapping, current_epoch, max_lag):
         ):
             raise ShadowMismatch
         prefix = committed_prefix(sidecar, replica, requested)
-        # Never expose half a physical batch, even when both tips cover it.
+        # 只能切在双端同时完整落盘的批次结束点，即使两边尖端都覆盖了某个中间序号也不能暴露半个批次
         result = db.execute(
             """SELECT max(a.seq) FROM revisions a JOIN revisions b ON a.seq=b.seq
             WHERE a.gen=? AND b.gen=? AND a.seq<=?""",

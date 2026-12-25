@@ -1,4 +1,7 @@
-"""Only explicit language tags authorize phonetic expansion."""
+"""作品知识库专用的多语言归一化与音译展开（仅在显式语言标签授权时生成拼音或平文式罗马音）。
+
+未标明语言（und）的词条绝不猜测音译，避免把日语汉字误转成汉语拼音或把英文误当罗马音。
+"""
 
 import re
 import unicodedata as ud
@@ -115,6 +118,7 @@ for first in "きぎしじちにひびぴみり":
 
 
 def hepburn(text):
+    """将纯假名字符串转为 Hepburn 罗马音（处理促音 っ 与长音 ー）；遇到非假名字符直接返回空串。"""
     text = "".join(chr(ord(c) - 96) if "ァ" <= c <= "ヶ" else c for c in text.replace(" ", ""))
     result = ""
     double = False
@@ -142,7 +146,7 @@ def hepburn(text):
 
 def norm(raw):
     text = ud.normalize("NFKC", raw).casefold()
-    # Hepburn's syllabic n separator is optional in search keys.
+    # Hepburn 罗马音里拨音 n 后面的撇号（如 shin'ichi）在检索键中视作可选分隔符直接去掉
     text = re.sub(r"(?<=n)['’](?=[aiueoy])", "", text)
     return " ".join(
         "".join(
@@ -167,6 +171,10 @@ def keys(raw, locale="und"):
 
 
 def dictionary_digest():
+    """把本文件与 pypinyin/zhconv 词典字节一起哈希作 norm_version。
+
+    注意：改动本文件（包含注释）都会改变 norm_version，导致 open_kb 拒绝加载旧快照，需重新 build。
+    """
     digest = sha256((ud.unidata_version + version("pypinyin") + version("zhconv")).encode())
     for path in [
         Path(__file__),

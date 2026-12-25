@@ -1,4 +1,9 @@
-"""Anonymous finite-label metrics and a separate loopback management app."""
+"""有限标签 Prometheus 观测指标与独立的本机回环管理面应用。
+
+所有指标标签（protocol/operation/stage/outcome/reason/size_bucket）均受固定白名单约束，
+绝不把用户输入、曲目名或错误文本放进标签，避免高基数内存膨胀和隐私泄露；
+管理面 FastAPI 强制只绑定 loopback，隔离 /readyz 与 /metrics 不暴露到公网。
+"""
 
 import inspect
 import ipaddress
@@ -37,6 +42,7 @@ class Event:
 
 
 class Metrics:
+    """线程安全的无状态聚合计数器与分阶段耗时直方图，输出 Prometheus 文本格式。"""
     def __init__(self):
         self._lock = threading.RLock()
         self._counts = Counter(dict.fromkeys(_COUNTERS, 0))
@@ -148,6 +154,7 @@ def is_loopback_bind(bind):
 
 
 def build_observe_app(*, metrics=None, readiness=None, bind=None):
+    """构建仅绑定本机回环的观测子应用，关闭 Swagger/OpenAPI，只暴露 /readyz 与 /metrics。"""
     from app.config import Settings
 
     bind = bind or Settings().m3_observe_bind

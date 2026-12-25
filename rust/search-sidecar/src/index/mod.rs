@@ -523,11 +523,12 @@ impl Spool {
 }
 
 use std::path::Path;
-use tantivy::directory::MmapDirectory;
+mod store_directory;
+use store_directory::StoreDirectory;
 
 pub fn build_on_disk(path: &Path, docs: Vec<Doc>) -> Result<Index, Error> {
     std::fs::create_dir(path).map_err(|_| Error::Conflict)?;
-    let dir = MmapDirectory::open(path).map_err(|_| Error::Unready)?;
+    let dir = StoreDirectory::open(path).map_err(|_| Error::Unready)?;
     let idx = Index::create(dir, schema(), Default::default()).map_err(|_| Error::Unready)?;
     build(&idx, docs)?;
     sync_index(path)?;
@@ -547,7 +548,7 @@ pub(crate) fn sync_index(path: &Path) -> Result<(), Error> {
     sync().map_err(|_| Error::Corrupt)
 }
 pub fn open_mmap(path: &Path) -> Result<Index, Error> {
-    let dir = MmapDirectory::open(path).map_err(|_| Error::Corrupt)?;
+    let dir = StoreDirectory::open(path).map_err(|_| Error::Corrupt)?;
     let idx = Index::open(dir).map_err(|_| Error::Corrupt)?;
     if idx.schema() != schema() {
         return Err(Error::Schema);

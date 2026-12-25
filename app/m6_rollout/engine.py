@@ -1,4 +1,9 @@
-"""Automatic candidate rollout engine for M6 T-27d."""
+"""M6 自动候选发布编排引擎（RolloutEngine）。
+
+串联增量轮询 -> 队列合并与源状态 CAS -> 作品发现/绑定/候选构建 -> 门禁校验 ->
+多阶段灰度放量（每阶段强校验至少一次轮询与授权探针，遇新变更自动 catch-up 或重建）->
+100% 切代与异常自动回滚，确保任何中途漂移、删除围栏倒退或探针失败都不会把坏代次留在主干。
+"""
 
 from __future__ import annotations
 
@@ -47,12 +52,7 @@ class _RebuildNeeded(Exception):
 
 
 class RolloutEngine:
-    """Consume poll batches, build/verify candidates, promote staged and roll back.
-
-    T-27a discovery, T-27b binding/build and T-27c polling are injected through
-    structural protocols so tests can record calls with deterministic stubs and
-    production can substitute the real implementations.
-    """
+    """驱动一轮完整灰度发布闭环的状态机，通过结构化协议注入发现、绑定、构建与轮询实现。"""
 
     def __init__(
         self,
@@ -721,7 +721,7 @@ class RolloutEngine:
                 self._fault("post_switch", artifact=artifact, outcome=outcome)
                 if on_activated is not None:
                     on_activated(artifact)
-                # The 100% stage must itself observe one poll and authorized probe.
+                # 100% 全量激活后自身也必须通过一轮 poll 与授权探针核验，失败则直接触发回滚
                 self._observe_stage(artifact, stage_label="100")
                 stages_seen.append("100")
                 probe_events = [
@@ -865,7 +865,7 @@ class RolloutEngine:
         rows=None,
         record: bool = True,
     ) -> SearchResponse:
-        """Authorized cross-entry read pinned to one generation/epoch ticket."""
+        """在单张代次/epoch 票据下执行跨入口授权检索，确保 enrich 与作品展开读到同一快照。"""
         if not authorized:
             raise RolloutError("unauthorized")
         if self.runtime is None:
@@ -945,7 +945,7 @@ class RolloutEngine:
         deletions=(),
         seeds=(),
     ):
-        """Consume optional affected albums and return a verified staged candidate."""
+        """消费受影响专辑并循环构建直到通过完成态 CAS 复核，返回已校验的候选产物。"""
         self.reconciler.require_incremental_allowed()
         if affected is None and plan is not None:
             affected = plan
@@ -984,7 +984,7 @@ class RolloutEngine:
         return artifact
 
     def switch(self, candidate=None, *, timeout: float = 3.0):
-        """Promote an explicit candidate or run the current queue to switch."""
+        """放量切换指定候选产物（或直接驱动当前队列跑完一轮自动发布）；切后失败自动回滚。"""
         if candidate is None:
             return self.run_cycle(auto_promote=True)
         artifact = coerce_artifact(candidate)
@@ -1239,7 +1239,7 @@ class RolloutEngine:
         for key, task in tasks.items():
             current = self.queue.task(key)
             if current is None:
-                # A deletion or quarantine canceled the task while building.
+                # 构建期间若收到删除或隔离撤单事件，推进删除围栏并标 stale 逼迫下轮重建
                 if self.queue.deletion_version > self.deletion_fence:
                     self._bump_deletion_fence()
                 stale = True
@@ -1275,7 +1275,7 @@ class RolloutEngine:
         return self.reconciler.schedule(candidate, now=now, **checks)
 
 
-# Friendly aliases for callers that import the engine under a rollout name.
+# 保留别名方便按不同语义名导入同一个发布引擎
 AutoRollout = RolloutEngine
 CandidateRollout = RolloutEngine
 RolloutManager = RolloutEngine

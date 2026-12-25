@@ -1,4 +1,8 @@
-"""Build and publish an immutable public snapshot from a frozen local manifest."""
+"""从冻结的本地公开缓存离线构建并发布不可变作品知识库快照（work_kb.db）。
+
+构建全程挂上 sys.addaudithook 禁止任何网络 socket 或子进程执行（100% 离线可复现）；
+按确定性逻辑内容哈希生成 kb_version，置 0444 只读并以内容寻址目录 + 原子替换 CURRENT 发布。
+"""
 
 import os
 import re
@@ -41,6 +45,7 @@ _active = 0
 
 
 def _audit(event, args):
+    # offline() 上下文激活期间，任何网络 socket 或外部进程调用都会被审计钩子当场拦死
     if _active and (
         event.startswith("socket.")
         or event in ("subprocess.Popen", "os.system", "os.posix_spawn", "os.exec")
@@ -68,7 +73,7 @@ def public(value):
 
 
 def response_fields(seed, raw):
-    """Check source types before adapters discard falsey optional values."""
+    """在适配器丢弃空可选字段之前，先对原始公开接口 JSON 做字段类型校验。"""
     source, route = seed["source"], seed["route"]
     if route == "dump":
         return
@@ -221,7 +226,7 @@ def facts(db):
 
 
 def entities(db):
-    # Cross-links alone determine identity. Never merge by title or participation.
+    # 仅允许显式 link 交叉链接做并查集合并同一实体，绝不靠同名标题或共同参演盲目合并
     parent = {}
 
     def resolve(key):
@@ -284,7 +289,7 @@ def entities(db):
     db.executemany("INSERT INTO identity VALUES(?,?)", ((k, resolve(k)) for k in known))
     db.execute("""UPDATE alias SET ambiguous=1 WHERE (form,norm,kind) IN
                    (SELECT form,norm,kind FROM alias GROUP BY form,norm,kind HAVING count(DISTINCT entity_id)>1)""")
-    # A literal name can also be the simplified or traditional form of another PID.
+    # 同一人名的原名、简体或繁体只要撞到另一个人物实体，即标为 ambiguous=1，禁止弱名直接绑录音
     db.execute("""UPDATE alias SET ambiguous=1
                   WHERE kind='person' AND form IN ('norm','hans','hant') AND norm IN (
                       SELECT norm FROM alias
@@ -409,6 +414,10 @@ def checksum(path):
 
 
 def rules_digest():
+    """汇总构库/匹配核心源码的 SHA-256 作为 rules_version。
+
+    注意：改动所列文件（含注释）都会改变 rules_version，open_kb 打开旧快照时会因不匹配而拒绝，需重建快照。
+    """
     root = Path(__file__).parent
     return digest(
         [
@@ -429,6 +438,7 @@ def rules_digest():
 
 
 def build(cache, root, curated=None, *, strict=False):
+    """离线构建并原子发布不可变 work_kb.db；strict=True 时在封存 meta 前强制校验发布门禁。"""
     with offline():
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
@@ -479,6 +489,7 @@ def build(cache, root, curated=None, *, strict=False):
 
 
 def open_kb(root):
+    """通过 CURRENT 指针只读打开已封存快照，核对文件哈希及 schema/rules/norm 三重版本一致。"""
     root = Path(root)
     pointer = decode((root / "CURRENT").read_bytes())
     key = pointer["sha256"]

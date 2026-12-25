@@ -1,4 +1,8 @@
-"""Check both physical catalog identities before allowing a routing change."""
+"""控制面的双端目录一致性核验器：在放行路由切换或响应提交前校验本地与 sidecar 身份。
+
+负责把 SQLite 代次、Rust sidecar 活跃代次、journal 发布回执和删除墓碑 epoch 串在一起比对，
+避免两个后端出现代次分叉或删除滞后时仍对外宣称就绪。
+"""
 
 import json
 import sqlite3
@@ -59,6 +63,7 @@ class Catalog:
         return self.keeper.check(refs, expected_epoch)
 
     def local(self):
+        """校验本地 SQLite 活跃代次已验证且文件 inode 未漂移，首次见到新代次时做一次只读探活。"""
         pointer = self.scope.pointer()
         gen = pointer["active"]
         if (
@@ -80,6 +85,7 @@ class Catalog:
         return gen, pointer["revision"], self.keeper.check([])["epoch"]
 
     def check_pending(self, sync, pending):
+        """恢复挂起的 publish 前，确认 sidecar、本地 SQLite、rollback.json 与影子映射四方完全对齐。"""
         from app.m4_sync.shadow import ShadowMapping, recover
 
         gen, _, _, raw = pending
@@ -129,6 +135,7 @@ class Catalog:
             self.query.call("release", lease=lease["lease"])
 
     def remote(self):
+        """校验 Rust sidecar 的 readyz、最新 publish 回执、哈希链与读租约序列号是否与本地日志一致。"""
         sync = self.sync or self.bind()
         if not sync.ready:
             pending = sync.log.pending()
@@ -187,7 +194,7 @@ class Catalog:
             if backend == "sqlite":
                 gen, rev, self.deletion_epoch = self.local()
                 return gen, rev, self.sequence, 0
-            # Once a shadow exists its deletion fence remains mandatory.
+            # 一旦检测到影子 SQLite 代次存在，此后始终强制双端删除 epoch 对齐，防止退化成单边校验
             if self.shadow_required or self.warm or self.scope.pointer()["active"]:
                 self.shadow_required = True
                 _, _, local_epoch = self.local()
@@ -215,7 +222,7 @@ class Catalog:
                 raise ControlUnavailable
 
     def proven(self):
-        """Offline cut requires the verifier's paired evidence, including the SQLite UUID."""
+        """回切 SQLite 的硬门禁：要求校验器产出的 rollback.json 精确匹配双端代次、序列号、摘要与删除 epoch。"""
         try:
             with self.guard:
                 proof = self.root / "rollback.json"

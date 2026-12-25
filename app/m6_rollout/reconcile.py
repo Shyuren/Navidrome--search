@@ -1,4 +1,8 @@
-"""Daily and 72-hour full reconciliation scheduling for M6 rollout."""
+"""M6 周期全量对账调度器：每 24 小时触发一次全量核验，超过 72 小时未成功对账则禁用增量。
+
+只有计数、摘要、隔离、断边、覆盖率、删除围栏和双端一致性全部通过时才推进 last_full_at；
+一旦检测到任何漂移，保留上次成功时间戳不变并触发后台全量对账。
+"""
 
 from __future__ import annotations
 
@@ -56,13 +60,7 @@ def _int_counts(value) -> dict[str, int]:
 
 
 class ReconciliationScheduler:
-    """Check daily full inventory and refuse incremental work after 72 hours.
-
-    A successful full reconciliation advances ``last_full_at`` only after every
-    count, signature, isolation, edge, coverage, ambiguity, deletion fence and
-    dual-index/shadow check passes.  Any drift triggers a background full run
-    and leaves the previous successful timestamp untouched.
-    """
+    """管理 24h 日常全量对账与 72h 增量硬过期闸门，并在发现漂移时拉起全量回调。"""
 
     def __init__(
         self,
@@ -300,7 +298,7 @@ class ReconciliationScheduler:
         now: float | None = None,
         **checks,
     ) -> ReconcileReport | None:
-        """Run reconciliation only when a daily full check is due."""
+        """仅当距上次成功全量对账已满周期时才执行核验，否则返回 None 跳过。"""
         now = self.clock() if now is None else float(now)
         if not self.due(now):
             return None

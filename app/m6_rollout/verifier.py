@@ -1,4 +1,8 @@
-"""Independent candidate verification gate for tuple, digests and isolation."""
+"""切换前的独立候选产物门禁校验器（无副作用，任一不变量失败立即抛 CandidateRejected）。
+
+集中校验六元组格式、三类 SHA-256 摘要、零歧义/零隔离泄露/零跨库/零断边/零覆盖缺口，
+以及双端（candidate/shadow 或 sidecar/rust）索引元组完全一致。
+"""
 
 from __future__ import annotations
 
@@ -170,7 +174,7 @@ def verify_candidate(candidate, expected_tuple=None, digests=None) -> RolloutTup
 
 
 class CandidateVerifier:
-    """Strict, side-effect-free verification gate before switch."""
+    """严格、无副作用的切流前候选校验门禁。"""
 
     def verify(self, candidate, expected_tuple=None, digests=None) -> RolloutTuple:
         return verify_candidate(candidate, expected_tuple, digests)

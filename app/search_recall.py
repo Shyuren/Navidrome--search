@@ -1,4 +1,9 @@
-"""Bounded ID recall over a single verified v5 reader lease."""
+"""在单个已校验 v5 SQLite 读租约上执行有界多路 ID 召回。
+
+按字面 -> 多词组合 -> 拼音 -> 低优先级（子串 / 代表曲 / 错字同音 / 长尾别名）的顺序
+逐路推进，每一路都有独立的候选数和展开形态上限，并随时响应 SQLite progress handler 的
+取消与软/硬超时中断，把召回耗时和内存控制在固定界内。
+"""
 
 from __future__ import annotations
 
@@ -32,7 +37,7 @@ from app.search_text import (
 )
 
 KINDS = ("song", "album", "artist")
-# Each entry is (total results, initial results per kind, distinct forms).
+# 每路配置：(该路总候选上限, (song, album, artist) 初始配额, 该路最多打开的 lexeme_form 数)
 ROUTES = {
     "literal": (100, (50, 25, 25), 128),
     "combination": (80, (40, 20, 20), 128),
@@ -47,7 +52,7 @@ _LITERAL_TYPES = ("original", "simplified", "traditional", "segmented")
 _MAX_ANCHORS = 12
 _MAX_MAIN_ARTISTS = 3
 
-# Relevance features shared by provisional ordering and authorized ranking.
+# 召回期初排与 search_rank 授权精排共用的基础分值表
 MATCH_POINTS = {
     "exact": 100, "simplified": 96, "traditional": 96, "alias": 78,
     "prefix": 60, "pinyin": 54, "mixed": 54, "fuzzy-pinyin": 46,
@@ -73,6 +78,7 @@ class SearchStopped(Exception):
 
 
 class RecallControl:
+    """把 QueryBudget 桥接到 SQLite set_progress_handler，实现 SQL 执行中途可打断。"""
     def __init__(self, budget):
         self.budget = budget
         self.low_priority = False
@@ -146,7 +152,8 @@ def _json(values):
 
 
 def _prefix_end(value):
-    # SQLite BINARY orders UTF-8 in code point order.
+    """计算 UTF-8 码点序前缀范围查询的开区间上界，配合 B-tree 范围扫描替代 LIKE 'x%'。"""
+    # SQLite BINARY 排序与 UTF-8 码点顺序一致，跳过 UTF-16 代理区 U+D800..U+DFFF
     for index in range(len(value) - 1, -1, -1):
         code = ord(value[index])
         if code < 0x10FFFF:
@@ -212,6 +219,7 @@ class _Part:
 
 
 def _strongest(kind, evidence):
+    """按查询 span 压缩证据：每个 span 最多留 2 条不同字段/曲库的最强证明，控住候选体量。"""
     by_span = defaultdict(list)
     for item in evidence:
         by_span[item.span].append(item)
@@ -227,6 +235,7 @@ def _strongest(kind, evidence):
 
 
 class _Recall:
+    """单次召回的状态机，在同一读租约内缓存已展开形态、归属实体与墓碑检查结果。"""
     def __init__(self, lease, request, control, query):
         self.lease = lease
         self.request = request
@@ -263,6 +272,7 @@ class _Recall:
             return results
 
     def visible_entities(self, entities):
+        """过滤已被运行时墓碑标记删除的实体；手动测试源允许更新的 source_version 复活旧墓碑。"""
         unknown = {(entity.kind, entity.id) for entity in entities
                    if (entity.kind, entity.id) not in self.deletion_cache}
         if unknown:
@@ -325,6 +335,7 @@ class _Recall:
         return tuple(self.visible_entities([_Entity(*row) for row in rows]))
 
     def forms(self, route, source, condition, params, *, order, kind=None, limit=None):
+        """统一受控地从 lexeme_form 取形态，扣减全局 MAX_FORMS 和分路配额，触顶时记 stop_reason='cap'。"""
         key = (route, source, condition, params, kind, limit)
         if key in self.form_cache:
             return self.form_cache[key]
@@ -376,6 +387,7 @@ class _Recall:
                           params, order="f.form,f.lexeme_id", kind=kind, limit=limit)
 
     def substrings(self, route, value, kind, limit):
+        """子串召回：1~2 字符走 short_posting 编码表，3 字符及以上走 FTS5 trigram，绝不退回全表 LIKE。"""
         types = _json(_LITERAL_TYPES)
         if len(value) < 3:
             return self.forms(route, """FROM short_posting p CROSS JOIN lexeme_form f
@@ -433,6 +445,7 @@ class _Recall:
             conditions=(("el.lexeme_id=?", (form.lexeme,)), *conditions))
 
     def phonetic(self, term, kind, route, limit, *, partial=True):
+        """全拼、首字母、中英混拼及平翘舌/前后鼻音模糊拼音召回，均须通过 aligned_pinyin 逐字核验。"""
         text = term.text.replace(" ", "")
         if (not text.isascii() and not HAN.search(text)) or not text.isalpha() or len(text) < 2:
             return
@@ -459,6 +472,11 @@ class _Recall:
                     yield _Match(form, "fuzzy-pinyin", "pinyin", 2)
 
     def approximate(self, term, kind, route, limit, *, corroborated=False):
+        """基于删字邻域（SymSpell 思路）与低频 2-gram 的 1~2 步错字/同音纠错召回。
+
+        长度>=5 时才放开距离 2，且要求命中至少一个低频（df<=24）共有双字切片；
+        两字纯汉字高频同音词在无多词佐证（corroborated=False）时跳过，防止噪音泛滥。
+        """
         value = _simplified(term.text)
         length = len(value)
         if not 2 <= length <= 32 or not value.isalnum():
@@ -671,6 +689,7 @@ class _Recall:
                              conditions=((checks, (anchor.pk,)), *conditions))
 
     def proof_matches(self, entity, parts):
+        """反查命中的组合实体是否在同一曲库下真正满足所有切分片段，且多片段必须命中至少两个字段。"""
         artists = {pk for part in parts for pk, (owner, _) in part.owners.items()
                    if owner.kind == "artist"}
         albums = {pk for part in parts for pk, (owner, _) in part.owners.items()
@@ -714,6 +733,7 @@ class _Recall:
         return _strongest(entity.kind, evidence)
 
     def combination(self, kind, quota, *, mode="literal"):
+        """多词组合召回：挑文档频次最低的片段做驱动锚点，其余片段下推为 SQL 过滤条件求交。"""
         if kind == "artist":
             return
         if mode == "representative":
@@ -766,8 +786,8 @@ class _Recall:
             execute(self.kinds[0], total)
             return
         allocation = dict(zip(KINDS, initial, strict=True))
-        # The global floor takes the first five overflow positions of each of
-        # the smaller literal groups when those groups can fill them.
+        # literal 路先给 album 和 artist 留足保底名额（GROUP_FLOOR），避免海量单曲把歌手/专辑挤出总配额；
+        # 首轮用不完的名额在下面第二轮再按需回补给已经吃满的分组
         order = ("album", "artist", "song") if route == "literal" else KINDS
         remaining = total - sum(len(self.route_ids[route, kind]) for kind in self.kinds)
         for kind in order:
@@ -797,6 +817,7 @@ class _Recall:
         return all(high_confidence[kind] >= requested for kind in self.kinds)
 
     def discover(self):
+        """按优先级执行各路召回：高置信路由跑完后切换 low_priority，受 soft 超时约束按需跳过长尾。"""
         proof = self.rows("SELECT source_key,source_kind FROM ingest_checkpoint LIMIT 1")
         if proof and proof[0][1] != "manual":
             self.instance = proof[0][0]
@@ -822,10 +843,11 @@ class _Recall:
             self.stop("cap")
 
     def add_recording_proof(self, entity, hit):
+        """为选中的歌曲补齐主歌手与完整正式专辑元数据证据，供 search_rank 折叠同录音使用。"""
         if entity.kind != "song" or entity.library is None:
             return hit
-        # The source edges also retain credits that could not be resolved in this library.
-        # Count those and read one extra row so neither filtering nor the cap can hide a credit.
+        # pending_edge 保留了本曲库里所有声明过的主歌手（含未能解析的）；
+        # 多读 1 行并与解析成功数对比，才能确定 main_artists_complete 没被上限或过滤偷偷截断
         rows = self.rows("""SELECT a.pk,a.kind,a.upstream_id,a.name,p.library_id,a.source_version,
                 NULL,NULL,NULL,NULL,NULL,NULL
             FROM pending_edge p INDEXED BY pending_entity
@@ -862,6 +884,7 @@ class _Recall:
         return replace(hit, main_artists=main_artists, release=release, main_artists_complete=complete)
 
     def select(self, *, hard=False):
+        """按初排顺序截取候选并保障多类型查询的每类保底名额；hard 超时后只留完整覆盖的高置信命中。"""
         def sort_key(pair):
             entity, evidence = pair
             strongest = max(evidence_points(entity.kind, e) for e in evidence)
@@ -911,6 +934,7 @@ class _Recall:
 
 
 def recall_ids(lease, request, control):
+    """召回入口：校验请求、驱动分路召回、补齐录音证据并在 hard 超时时收口为高置信子集。"""
     if lease.manifest is None:
         return CandidateSet(stop_reason="unavailable")
     control.check()

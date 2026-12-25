@@ -1,4 +1,8 @@
-"""Frozen public seed inventory and content addressed cache. No private inputs."""
+"""公开数据抓取种子的冻结清单与内容寻址本地缓存（严禁混入任何私有曲库输入）。
+
+每页原始响应按 SHA-256 存盘并用 NFC 规范 JSON 校验重复键与 NaN，确保 build 阶段
+只读到经 manifest.json 锁定、未被篡改的公开页面。
+"""
 
 import json
 import os

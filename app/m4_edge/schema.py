@@ -1,4 +1,7 @@
-"""Frozen v1 wire definitions generated from contracts/m4/v1.schema.json for app-only images."""
+"""从 contracts/m4/v1.schema.json 冻结导出的 v1 sidecar 线协议路由、错误码与 DTO 定义。
+
+供仅含应用代码的镜像在无外部契约文件时做严格入参/出参校验；切勿手工零散修改，需与 Rust 侧同步更新。
+"""
 
 SCHEMA = "34506330c02f9c0da6749dadd25488424251eb1311098e7529137f1a582f7c38"
 ROUTES = {

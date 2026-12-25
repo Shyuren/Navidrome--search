@@ -1,1 +1,1 @@
-"""Offline public facts and private projection bindings."""
+"""M5 作品知识库包：离线的公开事实快照构建、录音匹配与私有投影绑定。"""

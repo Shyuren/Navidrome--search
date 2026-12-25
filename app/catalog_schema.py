@@ -1,4 +1,8 @@
-"""The private v5 catalog format; source databases are never migrated."""
+"""私有 v5 目录代次库的 SQLite 表结构定义与校验逻辑。
+
+每次全量或增量发布都在独立代次库上构建，不迁移也不修改 Navidrome 源库；
+通过 application_id + user_version=5 识别合法库文件，防止误打开无关 SQLite 文件。
+"""
 
 from app.index_db import INDEX_DB_APPLICATION_ID
 
@@ -16,7 +20,7 @@ ROLES = frozenset((ROLE_MAIN, ROLE_FEATURED, ROLE_ALBUM_ARTIST, ROLE_WRITER, ROL
 
 
 class CatalogSchemaError(RuntimeError):
-    """A file is not a complete private v5 catalog."""
+    """目标文件不是完整的私有 v5 目录库（版本、标识或必需表缺失）。"""
 
 SCHEMA = f"""
 PRAGMA application_id={INDEX_DB_APPLICATION_ID};
@@ -122,6 +126,7 @@ CREATE TABLE catalog_deletion (
 
 
 def create_schema(connection):
+    """仅允许在空库上初始化 v5 表结构，拒绝覆写已有数据的文件。"""
     if connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
         raise CatalogSchemaError("Refusing to overwrite a nonempty database")
     connection.executescript(SCHEMA)
@@ -129,6 +134,7 @@ def create_schema(connection):
 
 
 def validate_schema(connection):
+    """核对 application_id、user_version 与核心表集合，确保代次库结构完整。"""
     if (connection.execute("PRAGMA application_id").fetchone()[0] != INDEX_DB_APPLICATION_ID
             or connection.execute("PRAGMA user_version").fetchone()[0] != CATALOG_SCHEMA_VERSION):
         raise CatalogSchemaError("Catalog identity or version differs")

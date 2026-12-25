@@ -1,8 +1,8 @@
-"""Change-triggered, resumable metadata synchronization and local search.
+"""变更触发、可断点续传的元数据同步器与旧版查询扩词入口。
 
-HTTP prefers native paginated APIs and falls back to Subsonic traversal. Sources
-share a batch/checkpoint writer so a future same-host readonly source can plug in.
-SQLite and normalization run in workers; no full-library snapshot is retained.
+默认走 HTTP 同步：优先登录 Navidrome 原生分页 API（按需按 updated_at 增量，失败降级按 id /
+created_at / default 全量），登录或接口不可用时自动回退 Subsonic 遍历。
+所有 SQLite 读写与文本归一化都在工作线程执行，进程内绝不常驻全库歌曲列表。
 """
 
 from __future__ import annotations
@@ -42,12 +42,12 @@ _PROGRESS_INTERVAL = 5000
 
 
 class IndexerError(RuntimeError):
-    """A Subsonic API error or an invalid metadata response."""
+    """上游接口返回协议错误或非法元数据；消息经过脱敏，允许直接记录到日志。"""
 
 
 async def _worker(function, *args):
-    # to_thread cannot stop an already running SQLite operation. Wait for it
-    # before rolling back or closing the writer, including on cancellation.
+    # asyncio.to_thread 无法中断正在跑的 SQLite 调用；取消时必须等线程返回再回滚或关连接，
+    # 否则多线程并发操作同一写连接会直接炸掉
     task = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
         return await asyncio.shield(task)
@@ -103,11 +103,10 @@ def _timestamp(value: Any) -> str | None:
 
 
 class SyncSource(Protocol):
-    """Extension point: source-owned traversal, writer-owned durable checkpoints.
+    """可插拔数据源契约：数据源只管遍历拉取，IndexWriter 统一负责批次提交和断点持久化。
 
-    A future readonly navidrome.db adapter implements this interface, writes
-    bounded batches and updates writer.progress['cursor'] before commit_batch().
-    It must provide a stable change marker before supporting offset resumption.
+    实现方须在每次 commit_batch() 前更新 writer.progress['cursor']；只有上游能提供稳定
+    扫描标记时才允许启用偏移续传。
     """
 
     name: str
@@ -116,14 +115,15 @@ class SyncSource(Protocol):
 
 
 class _NativePaginationError(IndexerError):
-    """An offset is no longer safe to resume without restarting this kind."""
+    """上游总数突变、重复翻页或漏页，当前偏移已不安全，必须将该实体类重置回 0 重扫。"""
 
 
 class _NativeSortError(IndexerError):
-    """This kind does not honor the requested timestamp ordering."""
+    """上游未按请求的时间戳顺序返回记录，需要降级到更稳妥的排序方式。"""
 
 
 class NativeApiSource:
+    """使用 Navidrome 原生 /api/{artist,album,song} 分页接口同步元数据，支持排序逐级降级。"""
     name = "navidrome"
 
     async def _request_page(self, kind: str, offset: int, sort: str) -> httpx.Response:
@@ -194,8 +194,7 @@ class NativeApiSource:
         return page, total
 
     async def _reset_kind(self, writer: IndexWriter, kind: str, sort: str) -> None:
-        # Keep other kinds and committed rows. Clear the unsafe offset, total,
-        # page signature and provisional watermark together, durably for retries.
+        # 保留其他实体类的进度与已提交行；只清空本类不安全的偏移、总数、页签名和临时水位并立即落盘
         progress = writer.progress
         cursor = progress["cursor"]
         for key in list(cursor):
@@ -203,8 +202,7 @@ class NativeApiSource:
                 del cursor[key]
         cursor[f"{kind}_sort"] = sort
         if progress["full"]:
-            # Rows committed before a total change must be seen again before
-            # cleanup can keep them; other kinds retain their own generations.
+            # 总数变化后为本类单独换新 generation，逼迫后续清理只保留本轮重扫见到的行，不影响其他类
             progress.setdefault("generations", {})[kind] = uuid4().hex
         progress["high_watermarks"].pop(kind, None)
         if sort == "updated_at" and kind in progress["watermarks"]:
@@ -219,8 +217,7 @@ class NativeApiSource:
                 continue
             sort = cursor.get(f"{kind}_sort")
             if sort not in {"id", "updated_at", "created_at", "default"}:
-                # Qualified primary keys in older checkpoints were ignored by
-                # the upstream whitelist. Discard only this kind's unsafe offset.
+                # 旧版 checkpoint 存过带表前缀的 *.id 排序键，上游白名单会忽略它导致偏移漂移，这里单独重置
                 if isinstance(sort, str) and sort.endswith(".id"):
                     sort = "created_at"
                 else:
@@ -289,8 +286,7 @@ class NativeApiSource:
                         previous_id = source_id
                 if stamp is None:
                     cursor[f"{kind}_no_watermark"] = True
-                # Validate the whole page's ordering, including rows below the
-                # inclusive cutoff, before committing any part of this page.
+                # 整页先校验完排序单调性（包括低于水位边界的行）再提交，避免半页乱序数据入库
                 if cutoff is not None and stamp < cutoff:
                     stopped = True
                 if not stopped:
@@ -380,14 +376,14 @@ class SearchIndexer:
         self.max_query_variants = max_query_variants
         self.custom_aliases_path = Path(custom_aliases_path) if custom_aliases_path else None
         self._query_aliases = QueryAliases(self.custom_aliases_path)
-        # Do not persist usernames, passwords, tokens or upstream response bodies.
+        # 仅用 SHA-256 指纹绑定来源，不把用户名、密码、令牌或上游响应体写进数据库
         source_key = hashlib.sha256(f"{self.base_url}\n{username}".encode()).hexdigest()
         self._database = IndexDatabase(db_path, source_key)
         self._refresh_lock = asyncio.Lock()
         self._sync_status = "idle"
 
     async def build_catalog(self, *, client=None, checkpoint=None):
-        """Explicit v5 build entry; legacy query expansion keeps its own index."""
+        """显式触发 v5 目录代次构建；旧版 v3 扩词索引仍保持独立运行。"""
         from app.catalog_build import build_catalog
         from app.config import Settings
 
@@ -429,8 +425,7 @@ class SearchIndexer:
         for kind, group in groups.items():
             entries: dict[str, tuple[str, ...]] = {}
             for canonical, alternatives in group.items():
-                # Match either a canonical tag or one of its translated spellings.
-                # Aliases remain scoped to their metadata kind.
+                # 同组别名在各自实体类型内双向互查（原标签与译名互搜），不跨歌手/专辑/歌曲串用
                 names = (canonical, *alternatives)
                 forms = tuple(dict.fromkeys(form for name in names for form in _variants(name)))
                 for name in names:
@@ -466,8 +461,7 @@ class SearchIndexer:
         if envelope.get("status") != "ok":
             error = envelope.get("error")
             if isinstance(error, dict):
-                # Upstream free-form messages may echo authentication parameters.
-                # Keep only a validated error code so IndexerError stays loggable.
+                # 上游自由文本错误可能回显 URL 里的认证参数，这里只保留整型错误码确保可安全写日志
                 code = error.get("code")
                 detail = f"error code {code}" if type(code) is int else "unknown error code"
             else:
@@ -476,11 +470,11 @@ class SearchIndexer:
         return envelope
 
     async def initialize(self) -> None:
-        """Open the persisted index without rebuilding it or contacting Navidrome."""
+        """启动期仅打开或初始化本地索引库，不扫全库也不主动请求 Navidrome。"""
         await _worker(self._database.initialize)
 
     def status(self) -> dict:
-        """Safe public status; call in a worker, just like resolve_query."""
+        """返回供 /readyz 使用的安全状态摘要；须在工作线程中调用，避免阻塞事件循环。"""
         return {**self._database.status(), "sync_status": self._sync_status}
 
     def close(self) -> None:
@@ -518,8 +512,7 @@ class SearchIndexer:
         return {"lastScan": last_scan, "count": count}
 
     def _local_source(self) -> SyncSource | None:
-        # Intentionally reserved: do not read an unversioned live Navidrome DB.
-        # A future readonly adapter can be returned here or injected as source=.
+        # 旧版 v3 索引器有意不直接打开未定型的 Navidrome 实时库，本地只读源由 v5 CatalogBuilder 接管
         if self.navidrome_db_path is None:
             _LOGGER.debug("NAVIDROME_DB_PATH not configured; using HTTP API synchronization")
         else:
@@ -549,15 +542,14 @@ class SearchIndexer:
             self._next_progress = (count // _PROGRESS_INTERVAL + 1) * _PROGRESS_INTERVAL
 
     async def refresh(self) -> None:
-        """Check for changes, then commit resumable metadata/FTS batches."""
+        """检测上游变更并按有界事务批次同步，支持断点续传、协议回退与代次清理。"""
         async with self._refresh_lock:
             self._sync_status = "syncing"
             writer = None
             self._warnings.clear()
             self._next_progress = _PROGRESS_INTERVAL
             try:
-                # Query dictionaries are independent of the metadata checkpoint.
-                # Keep the legacy column for compatibility with version-3 indexes.
+                # 别名词典已改为查询期热加载，不再触发重扫；保留 aliases_hash 列仅作 v3 兼容
                 state = await _worker(self._database.sync_state)
                 async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0),
                                              trust_env=False) as client:
@@ -571,8 +563,7 @@ class SearchIndexer:
                         _LOGGER.info("Search index unchanged; skipping synchronization")
                         return
                     source = self._source or self._local_source() or await self._http_source(client)
-                    # begin() persists immediately: resume Subsonic before a native attempt
-                    # can replace its durable cursor.
+                    # 上轮若停在 Subsonic 断点，必须先续跑 Subsonic，防止 native begin() 覆盖掉持久化游标
                     if (state["progress"] or {}).get("backend") == "subsonic" and self._source is None:
                         source = SubsonicApiSource(self, client)
                     full = (not state["ready"] or due or scan is None
@@ -602,9 +593,8 @@ class SearchIndexer:
                         if end_scan is None:
                             raise IndexerError("Upstream scan unavailable after synchronization; retrying")
                         if end_scan != scan:
-                            # Publish the traversal, but keep unseen rows until a
-                            # stable full reconciliation. No completed marker means
-                            # the next refresh must fetch changes using our watermarks.
+                            # 同步中途上游发生了新扫描：发布已拉取的记录但跳过旧代次清理，
+                            # 且清空 scan 标记，迫使下一轮刷新继续用高水位补齐期间变更
                             writer.progress["skip_generation_cleanup"] = True
                             writer.progress["scan"] = None
                             _LOGGER.warning("Upstream scan marker changed during synchronization; "
@@ -612,10 +602,10 @@ class SearchIndexer:
                                             "next refresh will synchronize changes")
                         else:
                             writer.progress["scan"] = end_scan
-                    # An incomplete full traversal must retry without a successful scan marker.
+                    # 发生过子项截断或跳过清理的全量遍历不能记为完成态 scan，下轮继续补扫
                     if writer.progress.get("skip_generation_cleanup"):
                         writer.progress["scan"] = None
-                    # Enumeration completed: only now can safe cleanup begin.
+                    # 全部枚举完成后才允许开始分批删除旧代次与孤立实体
                     writer.progress["enumerated"] = True
                     await _worker(writer.commit_batch)
                     while not await _worker(writer.cleanup_batch):
@@ -711,7 +701,7 @@ class SearchIndexer:
             try:
                 await self.refresh()
             except Exception as exc:  # noqa: BLE001 -- retry all refresh failures without secrets
-                # HTTP exception text can contain the token-bearing request URL.
+                # httpx 异常消息里可能带着含 token 的完整请求 URL，绝不能直接打日志
                 if isinstance(exc, IndexerError):
                     detail = str(exc)
                     detail = re.sub(r"https?://\S+", "[REDACTED]", detail,
@@ -728,7 +718,11 @@ class SearchIndexer:
             await asyncio.sleep(self.refresh_interval)
 
     def resolve_query(self, raw_query: str, *, kind: str | None = None) -> list[str]:
-        """Return the original query and bounded FTS-ranked real metadata values."""
+        """返回原查询及有限个经 FTS 排序的真实曲库元数据候选。
+
+        对单英文字母、超 256 字符、空查询或不安全输入直接原样返回；
+        查询前后比对 read_version，防止跨库版本切换导致别名和实查读到不一致快照。
+        """
         from app.m4_sync.isolation import safe
 
         if not safe(raw_query):
@@ -747,7 +741,7 @@ class SearchIndexer:
         return [name for name in values if safe(name)]
 
     def _resolve_query(self, raw_query: str, query: str, *, kind: str | None) -> list[str]:
-        # Do not abbreviate input: "Lemonade" must not match every "l" initial.
+        # 只对输入做简繁/去空格变体，绝不把输入缩成首字母，避免 "Lemonade" 命中所有 "l" 开头词条
         self._query_aliases.custom_path = self.custom_aliases_path
         groups = self._query_aliases.expand_by_kind(query, kind=kind, limit=self.max_query_variants)
         result = [raw_query]
@@ -800,7 +794,7 @@ class SearchIndexer:
         return self._database.resolve("", forms, limit=self.max_query_variants, kind=kind)[1:]
 
     def verify_candidates(self, candidates: list[str]) -> list[str]:
-        """AI strings are usable only when literal spellings match real metadata."""
+        """过滤 AI 建议词：只有字面拼写能在就绪的本地真实曲库中命中的候选才允许回源查询。"""
         verified = []
         for candidate in candidates[:5]:
             forms = tuple(dict.fromkeys(form for spelling in _spellings(candidate)

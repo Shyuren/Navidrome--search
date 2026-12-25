@@ -1,4 +1,8 @@
-"""M6 T-27d automatic candidate rollout engine and verification helpers."""
+"""M6 自动候选代次发布（rollout）子包。
+
+串联轮询（Poller）、受影响专辑队列（RolloutQueue）、候选构建与独立门禁校验
+（CandidateVerifier）、分阶段灰度路由与熔断回滚（RolloutRouter）及周期全量对账。
+"""
 
 from .engine import (
     AutoRollout,

@@ -4,6 +4,8 @@ Catalog aliases are bound by bind_catalog_aliases during publication. Querying
 their immutable alias_target rows on the lease avoids dictionary/version races.
 """
 
+# 在单次 v5 SQLite 读租约上做曲库隔离的 ID 召回，并对上游水合核验后的记录重排。
+# 查询期只认已随代次落库的 alias_target，绝不额外做未绑定词典的文本扩词，防止与发布版本错位。
 import asyncio
 import time
 from contextvars import ContextVar
@@ -48,6 +50,7 @@ def recall(reader, *, aliases=None, batch_enabled=False):
         if not scope.target <= scope.allowed:
             return None
         if scope.target != scope.allowed and not batch_enabled:
+            # 未开启批量 resolve 时无法把单库过滤精确下推给旧水合口，直接返回 None 交回透传
             return None
 
         def collect():
@@ -79,6 +82,7 @@ def recall(reader, *, aliases=None, batch_enabled=False):
                     if (found.generation_id != lease.generation_id
                             or found.revision != lease.revision
                             or found.stop_reason in {'hard', 'unavailable'}):
+                        # 租约内代次/修订号漂移或触发硬超时，整次放弃本地召回退回上游原搜索
                         return None
                     projected = []
                     for hit in found.hits:
@@ -158,6 +162,7 @@ def rank_verified(rows, scope, budget=None, *, candidates=()):
     if originals:
         catalogs = [c.catalog for c in originals]
         if len({(c.generation_id, c.revision) for c in catalogs}) != 1:
+            # 候选混杂了不同代次或修订号时拒绝重排，防止跨快照拼出错位证据
             return None
         hits = []
         for candidate in originals:

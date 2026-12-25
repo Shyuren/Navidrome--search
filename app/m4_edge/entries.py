@@ -1,6 +1,7 @@
 """Current caller only. Never use the index to fill an upstream response."""
 
 import json
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
 
@@ -14,6 +15,7 @@ from app.subsonic_codec import ENTITY_FIELDS
 from .wire import has_credentials, require
 
 
+# 递归检查键值与嵌套容器，命中控制字符或凭据痕迹即标不安全，防旧副本带出脏字
 def unsafe_copy(value):
     if isinstance(value, Mapping):
         return any(unsafe_copy(k) or unsafe_copy(v) for k, v in value.items())
@@ -22,6 +24,7 @@ def unsafe_copy(value):
     return isinstance(value, str) and (CONTROL.search(value) or has_credentials(value))
 
 
+# 回填单行逐字段核验：只认同代审批，S 态须按安全名/别名命中，无法证安直接抛错丢弃整次增强
 def public_payload(reader, catalog, hit, payload, *, native_album=False):
     snap = reader.snapshot(catalog)
     current = [item for item in snap.approvals if (
@@ -59,6 +62,7 @@ def public_payload(reader, catalog, hit, payload, *, native_album=False):
     return row
 
 
+# 专处理 inner10x3 歌曲回源 XML：确认三个 U+0010 恰在 title 内替换后，再反核 ID、库号与同代审批
 def verified_xml(reader, catalog, body):
     from defusedxml.ElementTree import fromstring
 
@@ -90,6 +94,7 @@ def dependencies(kind, row, roles):
     return refs
 
 
+# 核对召回证据与回填实体的关联归属，关系证据必须在实体的专辑 ID 或角色边中对上
 def proofs(hit, row, roles):
     valid = []
     for i, e in enumerate(hit.evidence):
@@ -111,6 +116,7 @@ def proofs(hit, row, roles):
     return tuple(valid)
 
 
+# 裁剪掉非渲染扩展字段并经 public_payload 清洗后，再交 Rust 按验证通过的证据排序
 def rank_rows(reader, catalog, rows):
     accepted = []
     by_key = {}
@@ -138,6 +144,34 @@ def rank_rows(reader, catalog, rows):
     return tuple(by_key[r.kind, r.upstream_id] for r in order.ids), refs
 
 
+# 跨类配额截断时拆成歌曲与非歌曲两路同代重查；两路都未截断且覆盖原命中集合才替换
+async def split_quota(reader, request, windows, state):
+    """Replace a shared cut only with two complete, generation-pinned searches."""
+    original = state["snapshot"]
+    anchor = reader.snapshot(original)
+    parts = []
+    state["parts"] = parts
+    for kinds in (["song"], [k for k in windows if k != "song"]):
+        part = await reader.run(reader.search_candidates, request, kinds=kinds)
+        parts.append(part)
+        if part.truncated or (part.generation_id, part.revision) != (
+            original.generation_id, original.revision
+        ):
+            return None
+        snap = reader.snapshot(part)
+        if (snap.sequence, snap.epoch, snap.route, snap.source, snap.approvals) != (
+            anchor.sequence, anchor.epoch, anchor.route, anchor.source, anchor.approvals
+        ):
+            return None
+    # Keep the original catalog until both replacement leases have been checked.
+    reader.snapshot(original)
+    recovered = {(h.kind, h.entity_id, h.library_id) for part in parts for h in part.hits}
+    if any((h.kind, h.entity_id, h.library_id) not in recovered for h in original.hits):
+        return None
+    return parts
+
+
+# 按各组必需页窗口召回候选并按余量补最多 2 条拒权位；超读预算或非 soft/forms 缺页即回退
 async def recall(reader, req, scope, batch, state, *, wide=False):
     if scope.target != scope.allowed and not batch:
         return None
@@ -167,19 +201,40 @@ async def recall(reader, req, scope, batch, state, *, wide=False):
     if catalog.truncated and (not wide or not catalog.hits):
         return None
     required = {k: n - 2 for k, n in windows.items()}
+    cut = reader.snapshot(catalog).cut if catalog.truncated else frozenset()
+    catalogs = [catalog]
+    if catalog.truncated and not cut:
+        return None
+    # 先拿原命中估算各组必需读取下界，已超 cap 直接回退，避免白做两次 split_quota 查询
+    if wide and cut == {"quota"} and "song" in windows and len(windows) > 1:
+        # A valid split must retain every original hit. If even this lower
+        # bound exceeds the read budget, two more searches cannot recover it.
+        seen = Counter(h.kind for h in catalog.hits)
+        if sum(min(seen[k], end) for k, end in required.items()) > cap:
+            return None
+        catalogs = await split_quota(reader, request, windows, state)
+        if not catalogs:
+            return None
+        cut = frozenset()
+    hits = [(part, hit) for part in catalogs for hit in part.hits]
     if wide:
-        spare = max(0, cap - sum(required.values()))
+        # 稀疏分组只占用实际候选数。先保留偏移前缀和整页，再分配拒权补位，
+        # 避免大页挤掉其他分组的必需读取。截断证明仍在选取及排序后分别检查。
+        available = Counter(hit.kind for _, hit in hits)
+        windows = {k: min(n, available[k]) for k, n in required.items()}
+        spare = cap - sum(windows.values())
+        if spare < 0:
+            return None
         for k in windows:
-            extra = min(2, spare)
-            windows[k] = min(24, required[k] + extra)
+            extra = min(2, available[k] - windows[k], spare)
+            windows[k] += extra
             spare -= extra
     # Only soft/forms allow sparse groups. Local overflow still requires a
     # full window before and after authorization and rank.
-    cut = reader.snapshot(catalog).cut if catalog.truncated else frozenset()
     sparse = bool(cut) and cut <= {"soft", "forms"}
-    state["required"] = required.copy() if catalog.truncated and not sparse else {}
+    state["required"] = required.copy() if cut and not sparse else {}
     candidates = []
-    for i, h in enumerate(catalog.hits):
+    for i, (part, h) in enumerate(hits):
         if windows[h.kind] <= 0:
             state["required"][h.kind] = required[h.kind]
             continue
@@ -187,7 +242,7 @@ async def recall(reader, req, scope, batch, state, *, wide=False):
             return None
         windows[h.kind] -= 1
         c = _Candidate(h.kind, h.entity_id, None, (h.library_id,), i, 0.0)
-        object.__setattr__(c, "catalog", catalog)
+        object.__setattr__(c, "catalog", part)
         object.__setattr__(c, "source", reader.source_identity)
         object.__setattr__(c, "hit", h)
         candidates.append(c)
@@ -196,6 +251,7 @@ async def recall(reader, req, scope, batch, state, *, wide=False):
     return tuple(candidates)
 
 
+# 核对原生回填行的单库归属并拒绝多库字段；仅单库配置下允许艺人行省略库号
 def native_proof(row, hit, configured, requested):
     libraries = [str(row[k]) for k in ("musicFolderId", "libraryId", "library_id") if k in row]
     require(not {"libraries", "libraryIds", "library_ids", "musicFolderIds", "library"} & row.keys())
@@ -208,6 +264,7 @@ def native_proof(row, hit, configured, requested):
     return roles, dependencies(hit.kind, row, roles)
 
 
+# 原生增强入口：排序前后双回填比对实体一致性，最后在 commit_guard 围栏内序列化输出
 async def native(reader, client, settings, spec, headers, terminal, budget):
     libraries = tuple(settings.m3_library_ids or ()) or None
     for k, v in spec.params:
@@ -241,6 +298,7 @@ async def native(reader, client, settings, spec, headers, terminal, budget):
     try:
         visible = []
         if not catalog.hits:
+            # 空命中若带显式库过滤或结果被截断，不能靠 keepalive 证明空页，直接抛错回退
             require(not spec.has_library_filter and not catalog.truncated)
             status, _, response_headers = await native_get(
                 client, url=native_url(settings.navidrome_url, "/api/keepalive/"), **common

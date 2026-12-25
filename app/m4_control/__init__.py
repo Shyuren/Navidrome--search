@@ -1,4 +1,8 @@
-"""One durable routing authority per state directory, with shared commit fences."""
+"""每个状态目录唯一的持久化路由权威（Control）与共享提交围栏。
+
+通过排他目录锁确保单进程独占 control.db，维护单调递增的路由 epoch，并通过 commit.lock
+（读共享、切换排他）把后端切换与 Edge 响应提交隔离开；回切 SQLite 前必须核验 rollback 证据。
+"""
 
 import fcntl
 import os
@@ -77,6 +81,7 @@ class Lease:
 
 
 class Worker:
+    """在控制面注册的单个 Edge 工作进程视图，跟踪其已确认的 epoch、隔离状态与读租约。"""
     def __init__(self, control, name, auto_ack):
         self.control, self.name, self.auto_ack = control, name, auto_ack
         self.closed = self.isolated = False
@@ -121,6 +126,7 @@ class Worker:
 
     @contextmanager
     def commit(self, *, wait=True, epoch=None):
+        """以共享锁进入提交围栏，并确认当前仍处于预期 epoch 且 worker 未过期或被隔离。"""
         expected = self.epoch if epoch is None else epoch
         with self.control.fence(fcntl.LOCK_SH, wait):
             if type(expected) is not int or expected != self.control.epoch:
@@ -154,6 +160,7 @@ class Worker:
 
 
 class Control:
+    """M4 控制面核心状态机：管理后端路由切换、周期健康广播与 worker 确认/隔离。"""
     def __init__(
         self,
         state_dir,
@@ -333,7 +340,7 @@ class Control:
 
     @contextmanager
     def switch_lock(self, start):
-        # Never wait out an unbounded writer or a stuck commit on the signal path.
+        # 切换路由走信号路径，绝不能无限死等慢写者或卡死的提交锁；超过预算即自锁 blocked=True
         with ExitStack() as locks:
             if not self.switching.acquire(blocking=False):
                 raise ControlUnavailable
@@ -355,6 +362,7 @@ class Control:
             yield publication
 
     def switch(self, backend, *, reason="manual", wait=ACK_TIMEOUT_S):
+        """推进 epoch 并切换活动后端；回切 sqlite 前若未通过 proven() 校验则拒绝并置 blocked。"""
         if backend not in BACKENDS:
             raise ControlUnavailable
         start = time.monotonic()
@@ -377,16 +385,14 @@ class Control:
             self.cv.notify_all()
             if refused:
                 return {"switched": False, "reason": "rollback_not_ready", "backend": self.backend}
-            # The new epoch is durable and old leases are cancelled. Keep
-            # switches serialized, but let current watches and commits take SH.
+            # 新 epoch 已落盘且旧租约全部取消；放开排他提交锁让新请求可拿共享锁，切换本身仍由 switching 串行
             publication.close()
             deadline = min(start + SWITCH_BUDGET_S, time.monotonic() + min(wait, ACK_TIMEOUT_S))
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                # The owner loop awaits reload_config, so drive its normal
-                # health checks here while waiting for missing ACKs.
+                # owner 主循环此时阻塞在 reload_config 上，等待 worker ACK 期间顺手驱动周期健康刷新
                 if self.cv.wait_for(
                     lambda: all(w.closed or w.epoch == self.epoch for w in live),
                     timeout=min(remaining, BROADCAST_INTERVAL_S),

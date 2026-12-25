@@ -1,3 +1,9 @@
+"""协调器状态目录的来源归属绑定（owner.json）。
+
+把 SourceIdentity 与首次 bootstrap 生成的随机 instance_key 折合成不可变的 owner 指纹，
+重启时若上游 URL/账号/源指纹发生变化直接抛 OwnerChanged，禁止跨来源复用旧同步日志。
+"""
+
 import json
 import secrets
 from dataclasses import asdict, dataclass
@@ -28,6 +34,7 @@ def owner_fingerprint(identity, instance_key):
 
 
 class OwnerStore:
+    """排他目录锁保护的 owner.json 读写器：首次绑定即锁定，后续只校验一致不覆盖。"""
     def __init__(self, path):
         self.path = Path(path)
 

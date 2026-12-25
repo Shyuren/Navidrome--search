@@ -96,6 +96,7 @@ def _check_count(value, *, name):
     return value
 
 
+# 仅解析并保留不可逆的 id_digest 与 full_digest，绝不把明文标题或原始 ID 带进内存
 def _binding_entries(entries, *, kind: str, expected_count: int) -> tuple[dict, ...]:
     if not isinstance(entries, (list, tuple)) or len(entries) != expected_count:
         raise QuarantineError(f"binding_{kind}_count")
@@ -264,6 +265,7 @@ class QuarantineGate:
         *,
         api_key: str | None = None,
         source_key: str | None = None,
+        journal_identity=None,
         owner_fingerprint: str | None = None,
         instance: str | None = None,
         canonical_url: str | None = None,
@@ -285,6 +287,7 @@ class QuarantineGate:
         if api_key is not None and api_key != self.api_key:
             raise QuarantineFrozen("api_key")
         self.source_key = source_key
+        self.journal_identity = journal_identity
         self.owner_fingerprint = owner_fingerprint
         self.instance = instance
         self.canonical_url = canonical_url.rstrip("/") if isinstance(canonical_url, str) else None
@@ -341,6 +344,31 @@ class QuarantineGate:
             if scoped != {self.library}:
                 raise QuarantineFrozen("cross_library")
 
+    def verify_owner(self, identity):
+        from .owner import owner_fingerprint
+
+        journal = self.journal_identity if self.journal_identity is not None else identity
+        if (
+            not self.instance
+            or identity.source_key != self.api_key
+            or journal.source_key != (self.source_key or self.api_key)
+            or owner_fingerprint(journal, self.instance) != self.owner_fingerprint
+        ):
+            raise QuarantineFrozen("owner")
+
+    def api_proof(self, proof):
+        """Unbind a persisted journal manifest for the API scanner only."""
+        key = proof.get("source_key")
+        if key != self.api_key and (
+            key != self.source_key or not key or proof.get("api_source_key") != self.api_key
+        ):
+            raise QuarantineFrozen("source_key")
+        if proof.get("api_source_key", self.api_key) != self.api_key:
+            raise QuarantineFrozen("source_key")
+        result = dict(proof, source_key=self.api_key)
+        result.pop("api_source_key", None)
+        return result
+
     def verify_proof(self, proof, *, source_key=None, baseline=True) -> None:
         if not isinstance(proof, Mapping):
             raise QuarantineFrozen("proof")
@@ -348,13 +376,11 @@ class QuarantineGate:
         if api_key is not None and api_key != self.api_key:
             raise QuarantineFrozen("source_key")
         proof_key = proof.get("source_key")
-        allowed = {self.api_key, self.source_key, source_key} - {None}
-        if api_key is not None and proof_key not in (None, self.api_key, source_key):
-            # A bound manifest may persist a derived catalog key alongside the
-            # original upstream API key in ``api_source_key``.
-            if self.source_key is None and source_key is None:
-                raise QuarantineFrozen("source_key")
-        if proof_key not in allowed:
+        if source_key and self.source_key and source_key != self.source_key:
+            raise QuarantineFrozen("source_key")
+        if proof_key != self.api_key and (
+            not proof_key or proof_key != (self.source_key or source_key) or api_key != self.api_key
+        ):
             raise QuarantineFrozen("source_key")
         libraries = proof.get("libraries")
         if libraries is None or not isinstance(libraries, (list, tuple)) or not libraries:
@@ -395,6 +421,7 @@ class QuarantineGate:
             self.begin_pass(full=not self.partial)
         return self._active
 
+    # 命中手工绑定后须复核全文摘要与形态特征，再仅改标 missing=True 以保物理计数并退出公开图
     def _mark_record(self, kind: str, record):
         if not (kind == "artist" and record.library_id is None) and (
             type(record.library_id) is not int or record.library_id != self.library
@@ -579,6 +606,7 @@ class QuarantineGate:
                 return True
         return False
 
+    # 发往 Rust 批次或整代发布前的最后一道零泄露闸门，逐行核查实体自身及全部出边目标
     def check_public_rows(self, rows, *, hidden=(), library: int = EXPECTED_LIBRARY) -> dict:
         """Pre-batch/pre-publish zero-leak check for public Doc rows."""
         hidden_set = set(hidden) | set(self.native_d_keys)
@@ -665,13 +693,11 @@ class QuarantineSyncSource(NavidromeApiSyncSource):
         identity, capabilities = await self.source.probe_identity()
         self.authorized_libraries = self.source.authorized_libraries
         self.gate.verify_identity(libraries=self.authorized_libraries, user=identity.navidrome_user)
-        from .owner import owner_fingerprint
-
+        self.gate.verify_owner(identity)
         if (
             not self.gate.instance
             or not self.gate.user
             or not self.gate.canonical_url
-            or self.gate.owner_fingerprint != owner_fingerprint(identity, self.gate.instance)
             or self.source.delta_identity()[1]["canonical_url"] != self.gate.canonical_url
             or identity.source_key != self.gate.api_key
         ):
@@ -686,6 +712,7 @@ class QuarantineSyncSource(NavidromeApiSyncSource):
             raise QuarantineFrozen("authoritative_count")
         return proof
 
+    # 全量拉取时同步跑本地投影，核对原生 D 集合恰为 5 项且前后不变，异常即中止当前 pass
     async def iter_full_batches(self, *args, expected_totals=None, **kwargs):
         from .isolation import Projection
 
@@ -739,6 +766,7 @@ class QuarantineSyncSource(NavidromeApiSyncSource):
                 self.gate.end_pass(completed=bool(context.get("completed")), full=False)
 
 
+# 闭环校验全量清单：物理数、原生 missing、手工 3 项、原生 5 项与实发可见计数必须严丝合缝
 def validate_manifest(
     data,
     *,
@@ -790,17 +818,9 @@ def validate_manifest(
         raise QuarantineFrozen("source_key")
     data_source_key = data.get("source_key")
     proof_key = proof.get("source_key")
-    allowed_keys = {None, api_key, gate.source_key, source_key}
-    if data_source_key not in allowed_keys:
-        if not (data_api_key == api_key or proof.get("api_source_key") == api_key):
-            raise QuarantineFrozen("source_key")
+    if data_source_key != proof_key or data_api_key != proof.get("api_source_key"):
+        raise QuarantineFrozen("source_key")
     gate.verify_proof(proof, source_key=source_key)
-    if proof.get("api_source_key") is not None and proof.get("api_source_key") != api_key:
-        raise QuarantineFrozen("source_key")
-    if proof_key not in allowed_keys and not (
-        proof.get("api_source_key") == api_key and (gate.source_key is not None or source_key)
-    ):
-        raise QuarantineFrozen("source_key")
 
     auth_counts = dict(proof.get("authoritative_counts") or {})
     expected_physical = binding.expected_physical
@@ -841,6 +861,7 @@ def validate_manifest(
             physical=physical,
             native_missing_by_kind=native_by_kind,
             by_kind_state=states["by_kind_state"],
+            binding=binding,
         )
     gate.native_d_keys = set(states["native_d_keys"])
     gate.hidden_keys = set(states["hidden_keys"])
@@ -880,6 +901,10 @@ def validate_visible_counts(
             raise QuarantineError("counts") from None
     if len(values) != 3 or any(type(value) is not int or value < 0 for value in values):
         raise QuarantineError("counts")
+    if set(native_missing_by_kind) - set(KINDS) or any(
+        type(value) is not int or value < 0 for value in native_missing_by_kind.values()
+    ):
+        raise QuarantineError("native_missing")
     manual = {"song": MANUAL_SONG_COUNT, "album": 0, "artist": MANUAL_ARTIST_COUNT}
     expected = [
         physical["song"]
@@ -899,7 +924,12 @@ def validate_visible_counts(
         raise QuarantineError("visible_counts")
     if binding is not None and binding.expected_visible is not None:
         configured = [binding.expected_visible[kind] for kind in KINDS]
-        if values != configured:
+        # Older beta manifests pin totals after manual and D exclusions,
+        # before the native missing rows are removed. Require one consistent
+        # convention across all three kinds.
+        pre_missing = [value + native_missing_by_kind.get(kind, 0)
+                       for kind, value in zip(KINDS, values)]
+        if configured not in (values, pre_missing):
             raise QuarantineError("visible_counts")
     return values
 
@@ -938,6 +968,7 @@ def pre_publish_gate(
     }
 
 
+# 区分物理删除与 V->D 隔离转移：原名触发隔离时不能按真删除发 tombstone
 def state_transitions(previous_states, current_states) -> dict:
     """Classify isolation transitions; ``V->D`` is a quarantine, not deletion."""
     previous = {}

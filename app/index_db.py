@@ -1,8 +1,8 @@
-"""Bounded-memory SQLite metadata storage and FTS5 candidate lookup.
+"""有界内存的 v3 SQLite 持久化索引与双 FTS5 候选检索层。
 
-Metadata, FTS terms and resumable progress commit together in bounded WAL batches.
-Readers see complete batches; readiness and successful watermarks advance only
-when a sync finishes. Only the serialized writer crosses worker threads.
+元数据、双 FTS5（trigram + 编码短词）和续传游标在同一 WAL 批次事务内提交；
+读路径按线程复用独立只读连接并在事务结束即 rollback 释放 WAL 快照，
+写路径串行推进并在整轮同步结束后才推进就绪状态、计数与高水位。
 """
 
 from __future__ import annotations
@@ -102,8 +102,8 @@ CREATE INDEX IF NOT EXISTS songs_album ON songs(album_id);
 CREATE INDEX IF NOT EXISTS songs_album_artist ON songs(album_artist_id);
 CREATE TABLE IF NOT EXISTS entity_gc (entity_id INTEGER PRIMARY KEY);
 """
-# Queue the OLD references only when metadata actually changes (generation-only
-# touches must not create a 450k-entry garbage queue on every reconciliation).
+# 仅当实体引用列真正改变时才把旧 entity_id 放进 entity_gc；
+# 全量对账只刷 generation 字段时绝不触发入队，否则每次对账会产生几十万行无用垃圾队列
 for _table, _columns in (
     ("songs", ("title_id", "artist_id", "album_id", "album_artist_id")),
     ("albums", ("entity_id", "artist_id")), ("artists", ("entity_id",)),
@@ -132,7 +132,7 @@ _UNREFERENCED_ENTITY = " AND ".join(
 
 
 class ForeignDatabaseError(RuntimeError):
-    """The file cannot be safely identified as an index owned by this app."""
+    """目标路径文件无法确认归属本代理（如误指到 Navidrome 库或第三方 DB），拒绝覆盖或删除。"""
 
 
 _FTS_TABLES = ("entity_fts", "entity_short_fts")
@@ -145,8 +145,7 @@ _V2_REMOVED_COLUMNS = {
 
 
 def _schema_signature(connection: sqlite3.Connection) -> tuple[dict, dict]:
-    # table_list distinguishes real FTS virtual/shadow tables from ordinary
-    # tables with similar names. Include hidden columns and the FTS definitions.
+    # 用 PRAGMA table_list 区分真实 FTS 虚表/影子表与同名普通表，并连同隐藏列和触发器一并校验
     definitions = {
         (kind, name): tuple(re.findall(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\w+|[^\s\w]", sql))
         for kind, name, sql in connection.execute(
@@ -169,8 +168,7 @@ def _index_signatures() -> tuple[dict, dict, dict, dict]:
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.executescript(_SCHEMA)
         current, triggers = _schema_signature(connection)
-    # c9a75ec is the shipped v2 DDL. Some v2-labelled indexes already use
-    # the complete v3 layout, but missing or extra tables match neither layout.
+    # 兼容历史发布的 v2 表结构；如果发现未知表或残缺表则既不匹配 v3 也不匹配 v2，直接拒删
     historical = {}
     for name, (kind, without_rowid, strict, columns, sql) in current.items():
         if name not in {"sync_progress", "entity_gc"}:
@@ -232,8 +230,8 @@ def _probe_database(path: Path, fd: int, state: tuple):
     header = os.pread(fd, 100, 0)
     if len(header) != 100 or header[:16] != b"SQLite format 3\x00" or journal is not None:
         raise ForeignDatabaseError("Index database lacks a verifiable SQLite header")
-    # immutable=1 safely opens a main file without creating a WAL or modifying
-    # SHM, but it also ignores uncheckpointed frames. Replay those on a copy.
+    # 用 immutable=1 探测主库不会创建 WAL 或改动 SHM，但会忽略未 checkpoint 的 WAL 帧；
+    # 若存在非空 WAL，把主库和 WAL 拷到临时目录再只读打开，做到零副作用验明身份
     if shm is not None:
         with _open_file(_sidecars(path)[1]) as shm_fd:
             shm_version = int.from_bytes(os.pread(shm_fd, 4, 0), sys.byteorder)
@@ -286,6 +284,10 @@ def _has_only_empty_extension_tables(connection: sqlite3.Connection, shape: dict
 
 
 def _inspect_index(connection: sqlite3.Connection, *, previously_owned: bool) -> tuple[int, str]:
+    """核验已有数据库是否确属本应用索引，决定直接打开（open）、补写标识（adopt）还是重建（rebuild）。
+
+    无法确认归属或 quick_check 不通过时一律抛 ForeignDatabaseError，绝不误删用户其他数据库文件。
+    """
     application_id = connection.execute("PRAGMA application_id").fetchone()[0]
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     if application_id not in (0, INDEX_DB_APPLICATION_ID):
@@ -320,9 +322,8 @@ def _same_inode(path: Path, fd: int) -> None:
 
 
 def _short_token(value: str) -> str:
-    # Encode punctuation as well as letters so MATCH always receives a literal
-    # token, never FTS syntax. This companion index handles 1/2-character queries
-    # which SQLite's trigram tokenizer cannot match.
+    # 将每个字符编码为十六进制码点（如 x6b x6b4c），确保标点和特殊字符进 FTS5 MATCH 时
+    # 永远是纯字面词项而非查询语法；专用于补齐 trigram 无法命中的 1~2 字符短查询
     return "".join(f"x{ord(character):x}" for character in value)
 
 
@@ -333,8 +334,8 @@ def _short_terms(forms: Sequence[str]) -> str:
         return character.isascii() or "LATIN" in unicodedata.name(character, "")
 
     for form in forms:
-        # Latin/pinyin runs need only a two-character prefix. Keep sliding
-        # windows for CJK and word-character pairs crossing script boundaries.
+        # 拉丁/拼音片段只留开头 2 字符前缀避免倒排爆炸；中日韩保留 1~2 字滑窗，
+        # 同时保留跨中英边界的双字对（如 "k歌"、"a梦"）
         for is_latin, characters in groupby(form, key=latin):
             text = "".join(characters)
             if is_latin:
@@ -369,8 +370,7 @@ class IndexDatabase:
 
     def connect(self, *, writer: bool = False, readonly: bool = False) -> sqlite3.Connection:
         path = self.path.resolve().as_uri() + "?mode=ro" if readonly else self.path
-        # Cached readers stay on their owning thread; cross-thread access is
-        # enabled only so close/rebuild can reclaim idle worker connections.
+        # 缓存的只读连接常规只在所属线程复用；放开 check_same_thread 仅为了 close/rebuild 能回收空闲连接
         connection = sqlite3.connect(path, timeout=15, uri=readonly,
                                      check_same_thread=not (writer or readonly))
         try:
@@ -387,8 +387,7 @@ class IndexDatabase:
         return connection
 
     def _close_readers(self) -> None:
-        # Caller holds the lifecycle lock. Independent readers do not share a
-        # query lock; closing waits for each in-flight transaction to finish.
+        # 调用方已持有生命周期锁；每个只读连接有独立锁，这里逐个等在途查询结束后再关闭
         for connection, lock in self._readers:
             with lock:
                 connection.close()
@@ -425,8 +424,7 @@ class IndexDatabase:
             yield connection
         finally:
             try:
-                # In particular, early returns and failed MATCH queries must
-                # release the WAL snapshot before this connection is reused.
+                # 哪怕提前 return 或 FTS MATCH 报错，也必须清掉 progress handler 并 rollback 释放 WAL 快照
                 connection.set_progress_handler(None, 0)
                 connection.rollback()
                 if deadline is not None:
@@ -528,8 +526,8 @@ class IndexDatabase:
                 if _inspect_index(probe, previously_owned=previously_owned) != (version, "rebuild"):
                     raise ForeignDatabaseError("Index database ownership changed before rebuild")
 
-            # Obtain SQLite's exclusive lock as well as the directory lock.
-            # This ensures an independently open WAL snapshot blocks replacement.
+            # 除了目录锁之外还必须拿 SQLite 排他锁并 TRUNCATE WAL，
+            # 防止有独立打开的 WAL 读快照在替换文件时发生状态撕裂
             uri = path.as_uri() + "?mode=rw"
             with closing(sqlite3.connect(uri, timeout=0, uri=True)) as connection:
                 _require_state(path, fd, state)
@@ -553,8 +551,7 @@ class IndexDatabase:
                 raise ForeignDatabaseError("Index sidecars changed during checkpoint")
             replacement = _path_state(staged)[:2]
             if previously_owned:
-                # Keep a recoverable link until retiring the cache names and
-                # installing the replacement under the directory lock.
+                # 替换前先用硬链接备份旧库与 sidecar，中途失败可原样 link 恢复
                 backup = staging / "previous.db"
                 files = (path, *_sidecars(path)[:2])
                 backups = (backup, *_sidecars(backup)[:2])
@@ -578,8 +575,8 @@ class IndexDatabase:
                             os.link(saved, filename)
                     raise
             else:
-                # Take custody of the original before checking its identity.
-                # link() will never replace a file arriving at the public name.
+                # 首次接管磁盘旧库：先 rename 移入私有暂存再校验 inode，再用 os.link 独占安装，
+                # 避免替换掉并发冒出的其他文件
                 original = staging / "previous.db"
                 os.rename(path, original)
                 try:
@@ -639,10 +636,8 @@ class IndexDatabase:
         connection: sqlite3.Connection, forms: Sequence[str], *, limit: int, kind: str | None,
         strict_kind: bool = False,
     ) -> list:
-        # One form at a time lets the existing (form, entity_id) primary key
-        # supply entity_id order without a temporary GROUP BY / ORDER BY tree.
-        # CROSS JOIN pins the small term lookup before the entity primary-key
-        # probes; an ordinary JOIN can instead walk every entity of this kind.
+        # 逐词查 entity_forms 可直接利用 (form, entity_id) 主键顺序，免去临时排序；
+        # 用 CROSS JOIN 强制从词表驱动再去点查 entities 主键，避免优化器反过来全扫某类实体
         kinds = ((kind,) if strict_kind else
                  ("songs", "artists", "albums") if kind == "songs" else
                  ("artists", "albums", "songs") if kind is None else (kind,))
@@ -657,9 +652,7 @@ class IndexDatabase:
                     (form, exact_kind, limit),
                 ).fetchall()
                 by_id.update((row[0], row) for row in rows)
-            # The union's first K IDs are within each form's first K IDs.
-            # Deduplicate only the bounded candidates, preserving the previous
-            # per-kind ID ordering and native song-before-artist preference.
+            # 多个形态并集的前 K 个最小 ID 必然落在各自前 K 个之内，只对有界结果集去重归并
             matches.extend(by_id[entity_id] for entity_id in sorted(by_id)[:limit])
             if kind == "songs" and len(matches) >= limit:
                 return matches[:limit]
@@ -684,8 +677,7 @@ class IndexDatabase:
                 return cached
             lookup_kind = match_kind or kind
             scope = " AND e.kind=?" if match_kind or kind in {"artists", "albums"} else ""
-            # Bound each kind separately before sharing the output slots. A
-            # global song-first LIMIT can hide even exact artist/album matches.
+            # 按类型分别限额精确检索后再混排，避免大曲库里大量重名歌曲把精确命中的歌手/专辑挤掉
             exact = self._exact_matches(connection, forms, limit=candidate_limit, kind=lookup_kind,
                                         strict_kind=match_kind is not None)
             if match_kind:
@@ -697,8 +689,8 @@ class IndexDatabase:
                     result.append(name)
 
             def collect(matches: list) -> None:
-                # Only the native song endpoint needs artist/album matches
-                # expanded into titles. Subsonic can search those names itself.
+                # 仅网页端查 /api/song 时需要把命中的歌手/专辑展开成单曲名；
+                # Subsonic search 接口本身就会同时返回歌手/专辑/歌曲，直接返回原名即可
                 if kind == "songs":
                     for _, entity_kind, name in matches:
                         if entity_kind == "songs":
@@ -744,8 +736,7 @@ class IndexDatabase:
                 expression = f"{column}:({expression})"
                 if scope:
                     expression += f' AND kind:"{lookup_kind}"'
-                # rank is FTS5's BM25 score, ascending. LIMIT bounds all Python
-                # materialization even for broad matches in a large library.
+                # FTS5 的 rank 为 BM25 分数（越小越相关），加 LIMIT 兜底避免热门词拉爆 Python 内存
                 partials.extend(connection.execute(
                     f"SELECT e.id, e.kind, e.name FROM {table} "
                     f"JOIN entities e ON e.id={table}.rowid "
@@ -797,11 +788,10 @@ class IndexDatabase:
 
 
 class IndexWriter:
-    """Serialized, bounded writer with durable batch checkpoints.
+    """串行、有界批次的索引写入器，将元数据写入与断点进度绑定在同一事务。
 
-    Only the uncommitted batch rolls back on close. Successful watermarks and
-    readiness never advance until commit(); generation cleanup is deferred until
-    all source pages have been read successfully.
+    中途失败或取消只回滚当前未提交批次；就绪标记、总数与高水位只在 commit() 推进，
+    旧代次删除和孤立实体回收推迟到全量拉取成功后才按主键分批推进。
     """
 
     def __init__(self, database: IndexDatabase, forms: Callable[[str, str], tuple[str, ...]]):
@@ -833,7 +823,7 @@ class IndexWriter:
         ).fetchone()
         previous = json.loads(saved[0]) if saved else None
         identity = ("backend", "page_size", "full", "watermarks")
-        # Empty scans advance lastScan without invalidating committed offsets.
+        # 空扫描会推进 lastScan 但 count 不变，只要曲库总数和同步参数一致即可安全续传
         if (options.get("scan") is not None and previous and previous.get("scan") is not None
                 and previous["scan"]["count"] == options["scan"]["count"]
                 and all(previous.get(key) == options.get(key) for key in identity)):
@@ -877,8 +867,8 @@ class IndexWriter:
 
     def _delete_fts(self, row: tuple) -> None:
         entity_id, kind, terms, short_terms = row
-        # External-content FTS5 requires the OLD text before touching its source
-        # row. Both indexes, exact forms and the source mutate in one transaction.
+        # 外部内容（external-content）FTS5 表必须在改删源行前，用旧文本写入 'delete' 命令，
+        # 否则 FTS 倒排项会变成悬挂条目，后续查询报错或触发完整性校验失败
         self.connection.execute(
             "INSERT INTO entity_fts(entity_fts, rowid, terms, kind) VALUES('delete', ?, ?, ?)",
             (entity_id, terms, kind),
@@ -1012,7 +1002,7 @@ class IndexWriter:
         self.connection.commit()
 
     def cleanup_batch(self, size: int = 500) -> bool:
-        """Scan each primary-key range once; never repeatedly scan 450k live rows."""
+        """按主键游标分批清理过期代次和无引用实体，避免每次重复扫描几十万存活行。"""
         if self.progress.get("cleanup_done"):
             return True
         cursor = self.progress.setdefault("cleanup", {})
@@ -1051,8 +1041,8 @@ class IndexWriter:
                     cursor[f"{table}_done"] = True
                 self.commit_batch()
                 return False
-        # First select a bounded ID range, then test references inside it. A
-        # LIMIT on orphan matches alone would rescan all earlier live entities.
+        # 先取一段固定大小的主键范围再在区间内过滤孤立实体；
+        # 若直接对孤立条件加 LIMIT，每次都会从头重扫前面已经检查过的存活实体
         ids = self.connection.execute(
             "SELECT id FROM entities WHERE id>? ORDER BY id LIMIT ?",
             (cursor.get("entities", 0), size),

@@ -1,4 +1,9 @@
-"""Staged candidate router, circuit breakers, request pinning and rollback."""
+"""分阶段灰度路由器（shadow -> 1% -> 10% -> 100%）、熔断器、请求钉死与回滚控制。
+
+负责按 request_key 的确定性哈希把灰度比例流量钉到候选代次，并把每个请求包装成绑定
+epoch 与代次的票据；一旦出现延迟超标、错误率超限、错绑、隔离泄露或跨库访问，
+立刻熔断并自动回滚到已验证的上一代，回滚不可用时直接进入 fail-closed。
+"""
 
 from __future__ import annotations
 
@@ -81,13 +86,10 @@ class BreakerConfig:
 
 
 class RolloutRouter:
-    """Route pinned requests to old/candidate generations with staged rollout.
+    """管理旧代次与候选代次的灰度放量、请求票据生命周期与自动熔断回滚。
 
-    ``shadow`` leaves production on the old generation while probes exercise the
-    candidate.  The ``1`` and ``10`` stages pin a deterministic percentage of
-    requests to the candidate generation without changing the active slot.  At
-    ``100`` the runtime performs the short serial activation, retaining the old
-    verified generation for rollback.
+    shadow 阶段线上流量全走旧代次，仅探针走候选；1%/10% 按哈希稳定切流但不改 Runtime 活跃槽；
+    升到 100% 时触发 Runtime 串行短切，并将原活跃代次保留为 rollback_generation。
     """
 
     def __init__(
@@ -307,7 +309,7 @@ class RolloutRouter:
         ok: bool = True,
         trigger_rollback: bool = True,
     ) -> bool:
-        """Record one observed request/probe outcome; return False if it tripped."""
+        """记录单次请求或探针观测结果；硬错误（错绑/泄露/跨库/序列错位）立即熔断，返回是否仍健康。"""
         with self._condition:
             if self._fail_closed:
                 return False
@@ -372,7 +374,7 @@ class RolloutRouter:
             return self.old_generation
 
     def select_stage(self, request_key: str = "") -> str:
-        """Return the effective canary stage for routing decisions."""
+        """返回用于分流展示的有效灰度阶段（old / 1 / 10 / candidate）。"""
         with self._condition:
             if not self.candidate_generation or self.stage == "shadow":
                 return "old"
@@ -452,7 +454,8 @@ class RolloutRouter:
         trigger_rollback: bool = True,
         record: bool = True,
     ) -> bool:
-        # Activation holds the routing lock while runtime drains old requests.
+        # 关键锁顺序：切代（_activate）在持 self._condition 期间会阻塞等 Runtime 排空旧票据，
+        # 因此这里必须先调用 runtime.finish_request 归还票据，再获取 self._condition，否则会死锁
         if self.runtime is not None:
             with self._ticket_lock:
                 runtime_ticket = self._runtime_tickets.pop(ticket.number, ticket)
@@ -510,7 +513,7 @@ class RolloutRouter:
         return STAGES[index + 1]
 
     def advance(self, *, timeout: float = 3.0) -> SwitchOutcome | None:
-        """Advance one observation-qualified stage; activate at 100%."""
+        """在当前阶段已满足至少一次 poll 与一次授权探针且回滚就绪时，推进到下一灰度阶段（100% 触发激活）。"""
         with self._condition:
             if self._fail_closed:
                 raise CircuitOpen("fail_closed")

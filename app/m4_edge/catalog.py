@@ -1,4 +1,9 @@
-"""Coordinator-side durable staging, replay and publication fences."""
+"""协调器侧的 sidecar 本地暂存日志（journal）、断点续传、重放校验与发布围栏。
+
+构建新代次时先把所有文档与边落盘到私有 SQLite（stages/docs/parts/deleted），
+再分批上传到 Rust sidecar 并逐段校验 SHA-256 哈希链，断网或重启都能幂等重放，
+并保证回滚旧代次时不会把已经标删（deleted）的实体重新带回线上。
+"""
 
 import fcntl
 import hashlib
@@ -19,6 +24,7 @@ KINDS = ("song", "album", "artist")
 
 
 def document(kind, row):
+    """把窄投影行转为满足冻结 Doc Schema 的 sidecar 文档对象（歌曲自动挂上专辑边）。"""
     ident = getattr(row, kind + "_id")
     require(type(row.library_id) is int and row.library_id > 0 and not row.missing)
     tags = getattr(row, "version_tags", ())
@@ -76,7 +82,7 @@ class Catalog:
                 db.execute("BEGIN IMMEDIATE")
                 if "sent" not in {r[1] for r in db.execute("PRAGMA table_info(docs)")}:
                     db.execute("ALTER TABLE docs ADD COLUMN sent INTEGER NOT NULL DEFAULT 0")
-                    # Legacy partial stages lack per-row receipts. Refuse ambiguous replay.
+                    # 老版本遗留的半截 stage 没有按行发送回执，置 sent=-1 拒绝模糊重放
                     db.execute("""
                         UPDATE docs SET sent=-1 WHERE stage IN (
                             SELECT stage FROM parts JOIN stages USING(stage) WHERE manifest IS NULL
@@ -132,7 +138,7 @@ class Catalog:
 
     @contextmanager
     def read_lease(self, *, allow_disabled=False):
-        """Supply CatalogBuilder's DB identity probe with bounded previous anchors."""
+        """用内存库组装轻量历史锚点（前 64 首曲目的 MBID/ISRC），供 CatalogBuilder 探测 DB 身份复用。"""
         from app.catalog_schema import CATALOG_SCHEMA_VERSION
 
         require(allow_disabled)
@@ -236,7 +242,7 @@ class Catalog:
         session = Session(self, stage_id, row[0] if row else stage_id)
         state = session.status()
         if not row:
-            # Remote-only stages cannot be written without local ownership proof.
+            # 仅存在远端而本地无归属记录的 stage 不能继续写入，立即关闭会话
             session.release()
             return session, {}, {}
         with self.db() as db:
@@ -270,7 +276,7 @@ class Catalog:
             try:
                 reply = self.admin.call("publish", **payload)
             except OSError:
-                # The first response may have been lost after a durable switch.
+                # 首轮 publish 响应可能丢在网络上但服务端已完成切代；先查 status 核对摘要再幂等重发
                 remote = self.admin.call("status", tx=session.tx)
                 require(remote["state"] in {"verified", "published"})
                 session.compare(db, remote)
@@ -298,7 +304,7 @@ class Catalog:
                 "SELECT stage,proof,evidence FROM stages JOIN state ON stage=previous"
             ).fetchone()
             require(row)
-            # Never import a tombstoned projection into the restored generation.
+            # 禁止回滚到包含已墓碑删除实体的旧代次，防已删曲目复活
             require(
                 not db.execute(
                     """SELECT 1 FROM docs d JOIN deleted t
@@ -412,7 +418,7 @@ class Session:
     def store(self, db, kind, records):
         for row in records:
             if kind == "artist" and row.library_id is None:
-                # Wait for explicit membership or a same-library credit.
+                # 无曲库归属的 API 歌手先暂存到 artists 表，等 reconcile 阶段由同曲库歌曲/专辑边绑定
                 require(not row.missing)
                 db.execute(
                     "INSERT INTO artists VALUES(?,?,?)",
@@ -448,7 +454,7 @@ class Session:
                     "batch", tx=self.tx, part=part, sha256=digest, rows=rows
                 )
             except OSError:
-                # Only the same idempotency key and unchanged rows may be replayed.
+                # 网络异常只允许用同一 part 幂等键和完全相同的行重放，不允许悄悄跳段
                 state = self.status()
                 require(state["next_part"] in (part, part + 1))
                 response = self.backend.admin.call(
@@ -477,7 +483,7 @@ class Session:
         require(not self.closed and not self.manifest)
         with self.backend.db(True) as db:
             docs = self.store(db, kind, rows)
-            # Scoped artists have no outgoing credits. Songs and albums may gain edges later.
+            # 带曲库归属的歌手没有出边可以直接流式发送；歌曲和专辑可能后续追加边，留到 verify 统一发送
             if kind == "artist":
                 self.send(db, docs)
             else:
@@ -551,7 +557,7 @@ class Session:
         groups = load_groups(paths + ([Path(aliases)] if aliases else []))
         with self.backend.db(True) as db:
             stage = self._generation_id
-            # Only a typed credit can bind an unscoped API artist to a library.
+            # 只有明确指向该歌手的同曲库关系边，才能把无曲库归属的 API 歌手绑定到对应曲库
             rows = db.execute(
                 """SELECT DISTINCT a.data,d.library FROM docs d,
               json_each(CAST(d.data AS TEXT),'$.edges') e JOIN artists a

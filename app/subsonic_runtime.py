@@ -5,7 +5,7 @@ import json
 import os
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from urllib.parse import urlsplit
@@ -28,6 +28,7 @@ _deadline = ContextVar("m3_transport_deadline", default=None)
 _request = ContextVar("m3_request_state", default=None)
 
 
+# 生产侧 Subsonic 增强运行时：串联召回、回填、并发降级、审批终态与回环管理面
 class Runtime:
     def __init__(self, settings, online_pool, reader):
         if reader is None or not callable(online_pool):
@@ -64,24 +65,35 @@ class Runtime:
                 raise ValueError("M3 batch requires verified source and mTLS configuration") from None
         self._recall = build_recall(reader, batch_enabled=bool(self.batch))
 
+        # sidecar 模式下拦截含 U+0010 的 XML 做核验，401/403 记为 terminal 阻断普通回退
         async def transport(outbound):
             wire = await online_pool(outbound, budget=decode_budget.get(), deadline=_deadline.get())
             if self.sidecar and b'\x10' in wire.body and wire.body.lstrip().startswith(b'<'):
                 from app.m4_edge.entries import verified_xml
 
-                wire = replace(wire, body=verified_xml(reader, _request.get()["snapshot"], wire.body))
+                state = _request.get()
+                songs = state.get("parts", [state["snapshot"]])[0]
+                wire = replace(wire, body=verified_xml(reader, songs, wire.body))
             if self.sidecar and wire.status in {401, 403} and _request.get() is not None:
                 _request.get().setdefault("terminal", wire)
             return wire
 
         self.sidecar = settings.search_backend == "tantivy_sidecar"
 
+        # 按同代分片逐组清洗并排序；若排序期间审批清单已变则直接置 503 终态
         async def rank(rows):
             from app.m4_edge.entries import rank_rows
 
             state = _request.get()
             try:
-                verified, refs = await reader.run(rank_rows, reader, state["snapshot"], rows)
+                verified = []
+                for index, catalog in enumerate(state.get("parts", [state["snapshot"]])):
+                    group = rows
+                    if "parts" in state:
+                        group = [row for row in rows if (row.kind == "song") == (index == 0)]
+                    ranked, refs = await reader.run(rank_rows, reader, catalog, group)
+                    verified.extend(ranked)
+                    state["refs"].update(refs)
             except ValueError:
                 if reader.approvals_changed(state["snapshot"]):
                     state["terminal"] = Wire(503, (), b"")
@@ -91,8 +103,7 @@ class Runtime:
             for kind, end in state.get("required", {}).items():
                 if sum(row.kind == kind for row in verified) < end:
                     return None
-            state["refs"] = refs
-            return verified
+            return tuple(verified)
 
         self._transport = transport
         profile = os.environ.get("M3_DEPLOYMENT_PROFILE", "wan")
@@ -115,6 +126,7 @@ class Runtime:
         self.management_app = build_observe_app(metrics=self.metrics, readiness=self.readiness,
                                                 bind=settings.m3_observe_bind)
 
+    # 并发超过 1 时按 DEGRADE_ORDER 逐级关掉 AI、弱召回、构建直至旁路，保护尾部延迟
     @property
     def degradation(self):
         with self._lock:
@@ -149,6 +161,7 @@ class Runtime:
         self.metrics.observe(Event("subsonic", op, "total", outcome, "unavailable",
                                    max(0, (time.monotonic() - start) * 1000), "0"))
 
+    # 单请求统一准入与截止时间；退出时无论成败都释放槽位并回收全部 Rust 快照租约
     @asynccontextmanager
     async def request(self, req, deadline, *, entered=None):
         """One admission and one absolute deadline for the entire enhancement."""
@@ -188,6 +201,8 @@ class Runtime:
             query_deadline.reset(query)
             _deadline.reset(timer)
             _request.reset(token)
+            for part in state.get("parts", ()):
+                await self.reader.discard(part)
             if "snapshot" in state:
                 await self.reader.discard(state["snapshot"])
 
@@ -227,12 +242,13 @@ class Runtime:
         finally:
             weak_recall_enabled.reset(token)
 
+    # 在提交围栏内完成最终渲染与校验，确保输出字节与校验时刻的代次及审批一致
     def _commit(self, req, scope, candidates, result, deadline):
         """Commit immutable bytes under the same fence as final validation."""
         def encode():
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            wire = render(req, scope.envelope, result)
+            wire = render(req, scope.envelope, result, standard_xml=self.sidecar)
             groups = visible_groups(req, result)
             if time.monotonic() >= deadline:
                 raise TimeoutError
@@ -240,7 +256,9 @@ class Runtime:
 
         if self.sidecar:
             state = _request.get()
-            with self.reader.commit_guard(state["snapshot"], state["refs"]):
+            with ExitStack() as guards:
+                for catalog in state.get("parts", [state["snapshot"]]):
+                    guards.enter_context(self.reader.commit_guard(catalog, state["refs"]))
                 return encode()
         from app.search_backend import sqlite_commit_guard
 
@@ -262,6 +280,7 @@ class Runtime:
             if not isinstance(result, Result) or not result.complete:
                 return result
             start = time.monotonic()
+            # 回填完成后二次鉴权，防执行期间目录权限收缩或信封漂移；不符立刻返 70 拒绝
             try:
                 from app.subsonic_auth import authorize
 
@@ -348,6 +367,7 @@ class Runtime:
         self.metrics.set_sync_lag(lag)
         self._sync_observation = (source, revision, libraries, successful)
 
+    # 综合近故障窗口、同步延迟与持久化覆库证明判断就绪，杜绝测试夹具伪造在线状态
     async def readiness(self):
         def check():
             if self.sidecar:
@@ -469,6 +489,7 @@ def create_app(settings=None, **kwargs):
 
     app.router.lifespan_context = lifespan
 
+    # 屏蔽公网端口上的 /readyz 与 /metrics，仅允许通过独立回环管理面访问
     @app.middleware("http")
     async def private_management(request, call_next):
         from starlette.responses import Response

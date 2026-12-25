@@ -245,3 +245,24 @@ def test_network_failure_is_cached_with_retry_at_and_retried_later(tmp_path):
     assert fourth.reason == "candidate"
     assert calls == ["奥特曼", "奥特曼"]
     cache.close()
+
+
+def test_unlisted_child_uses_exact_external_identity_and_local_parent():
+    root = PublicWork(provider="tmdb", names=("假面骑士",), media="tv", public_ids={"tmdb": "1"})
+    local = LocalPublicFactStore([root])
+    child = PublicWork(
+        provider="tmdb",
+        names=("假面骑士电王", "仮面ライダー電王"),
+        media="tv",
+        public_ids={"tmdb": "2"},
+    )
+    stub = StubClient((child,))
+    facts = discover(
+        make_seed("假面骑士电王 主題歌"), local_facts=local, tmdb_client=stub, environ={}
+    )
+    assert stub.calls == ["假面骑士电王"]
+    assert facts.parent_wid == "tmdb:tv:1"
+    assert facts.verified_names == child.names
+    for title in ("私库 新作 电视剧原声带", "New World BEST", "New World CD-BOX"):
+        discover(make_seed(title), local_facts=local, tmdb_client=stub, environ={})
+    assert stub.calls == ["假面骑士电王"]

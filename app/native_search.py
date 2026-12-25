@@ -1,4 +1,8 @@
-"""Conservative Native query parsing and authorization-aware result ordering."""
+"""Navidrome 网页端 /api/{song,album,artist} 查询解析与授权后重排。
+
+解析采取保守策略：遇到不支持的参数、重复分页字段、畸形 JSON envelope 或非法排序时
+一律返回 None 让代理原样透传给上游，宁可不增强也绝不改变客户端原有过滤语义。
+"""
 
 import json
 import re
@@ -25,12 +29,13 @@ class NativeSearch:
 
 
 def encode_envelope(data):
+    """序列化 _filters JSON 时转义 + 和 %，避免经过再次 URL 解码时被当成空格或百分号转义。"""
     return json.dumps(data, ensure_ascii=False).replace("+", r"\u002b").replace("%", r"\u0025")
 
 
 def parse_envelope(value):
-    # Plain JSON preserves literal + and %. Only encoded envelopes receive the
-    # extra decode; malformed escapes are rejected unless '%' is literal text.
+    # 纯 JSON 允许直接包含字面量 + 和 %；只有外层仍带 URL 编码时才补一次 unquote_plus，
+    # 同时拒绝畸形百分号转义，防止上游和代理对同一过滤参数解析出不同含义
     try:
         data = json.loads(value)
     except ValueError:
@@ -45,6 +50,7 @@ def parse_envelope(value):
 
 
 def parse_search(path, method, query):
+    """保守识别可增强的 Native 搜索 GET 请求，抽出搜索词、分页、排序和原过滤条件。"""
     match = re.fullmatch(r"/api/(song|album|artist)/?", path)
     if method != "GET" or not match:
         return None
@@ -121,8 +127,8 @@ def parse_search(path, method, query):
             if name in envelopes:
                 value = encode_envelope({k: v for k, v in envelopes[name].items() if k != key})
             params.append((name, value))
-        # 0.64.2 ignores singular envelopes. Mirror unambiguous restrictions
-        # for hydration while retaining the client's legacy parameter.
+        # Navidrome 0.64.2 会忽略单数名 filter/_filter envelope；这里把无歧义的非文本过滤镜像到
+        # _filters 供回源水合生效，同时保留客户端原参数以便降级透传时原样转发
         fallback_filters = None
         if len(envelopes) == 1 and "_filters" not in envelopes:
             data = next(iter(envelopes.values()))
@@ -138,8 +144,13 @@ def parse_search(path, method, query):
 
 
 def ordered_entities(candidates, entities, spec, budget):
+    """按用户请求的排序或授权相关性重排水合后的实体列表。
+
+    若客户端指定了 title/name/id 排序，则尊重上游排序并只对同键值片段按 id 稳定归并；
+    若是 relevance 排序，则只用上游实际返回的 libraryId / albumId / artists 校验过的证据重排。
+    """
     if spec.sort and spec.sort != "relevance":
-        # Retain upstream comparison semantics. Only resolve equal-key runs.
+        # 保留上游数据库的排序语义（如区域化/大小写规则），只对相邻同键值组按 id 打破平局
         if any(spec.sort not in row or row[spec.sort] is None for row in entities):
             return entities
         ordered = []
@@ -175,7 +186,7 @@ def ordered_entities(candidates, entities, spec, budget):
             return False
         if hit.kind == "album":
             return True
-        # Recording folding requires proof of every main credit on both sides.
+        # 同录音折叠要求本地索引与上游水合返回的主歌手集合完全一致，缺一不可
         return hit.main_artists_complete and set(actual) == {
             item.relation_id for item in hit.main_artists}
 
@@ -185,7 +196,6 @@ def ordered_entities(candidates, entities, spec, budget):
         raise ValueError("Ranking deadline")
     if any(hit.evidence for hit in candidates.hits):
         return [visible[ref.upstream_id] for ref in ranked.ids]
-    # Evidence-free candidate providers define their own stable preselection;
-    # they receive no relationship scores or recording folding.
+    # 不带证据的候选提供方（如某些简化适配层）自带稳定预选顺序，不做关系打分或录音折叠
     return [visible[value] for value in dict.fromkeys(hit.entity_id for hit in candidates.hits)
             if value in visible]

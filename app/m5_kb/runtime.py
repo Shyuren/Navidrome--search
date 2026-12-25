@@ -1,4 +1,9 @@
-"""Explicit T20 injection seams, epoch fencing and verified M4 rollback."""
+"""作品知识库运行时：负责多代次（slot）热切换、请求票据排空、文档增强与回滚围栏。
+
+作为 Python 侧注入到 T20/Edge 与同步链路的桥接层：每次请求通过 begin_request 拿票据，
+切代（activate_generation / rollback_generation / disable）时递增 epoch 并等待旧票据排空，
+确保单次请求内查 KB、读 bindings 和回源水合都锚定在同一个不可变快照上。
+"""
 
 import os
 import threading
@@ -22,14 +27,14 @@ def base_doc(row):
 
 @dataclass(frozen=True)
 class Frame:
-    """Reuse raw verbatim for retries, including the fixed request id."""
+    """预编码好的单帧报文；重试时直接复用原始 raw 字节（含固定 rid），防止二次编码产生差异。"""
 
     body: dict
     raw: bytes
 
 
 def frames(items, envelope, *, field="rows", max_rows=None, isolate=None):
-    """Split on full encoded envelopes; never silently drop an oversized event."""
+    """按完整编码后的 8 MiB 信封边界切分 batch/delta 帧；单条超限时绝不静默丢弃事件。"""
     limit = 512 if field == "events" else 2048
     max_rows = limit if max_rows is None else max_rows
     if field not in {"rows", "events"} or not 1 <= max_rows <= limit:
@@ -61,8 +66,8 @@ def frames(items, envelope, *, field="rows", max_rows=None, isolate=None):
                 raise Refused("sequence")
             previous = item["seq"]
         size = len(docs.encode(item))
-        # Empty envelope includes [] and a fixed length batch hash. Only the
-        # decimal part/from can change; calculate it for this prospective frame.
+        # 空信封已包含固定长度的 batch sha256 和空数组，只有十进制 part/from 位数会随分片递增微调，
+        # 因此对当前候选帧现算信封开销，确保整帧字节数严格不超过 MAX_BYTES
         overhead = len(frame([] if field == "rows" else [item]).raw)
         if field == "events":
             overhead -= size
@@ -116,7 +121,7 @@ class SwitchTiming:
 
 @dataclass(frozen=True)
 class GenerationSpec:
-    """Immutable rollout generation identity consumed by Runtime."""
+    """Runtime 消费的不可变灰度代次描述：绑定代次/修订号、KB 版本、bindings 摘要与删除围栏。"""
 
     generation: str
     revision: int | str
@@ -151,7 +156,7 @@ class _Slot:
 
 
 class Runtime:
-    """Inject enrich/select_entry/kb_version into T20; hold tickets through replies."""
+    """管理单/多代次 KB 与 bindings 的生命周期、请求票据排空、文档 enrich 与受控回滚。"""
 
     def __init__(self, settings, *, clock=time.monotonic):
         self.settings = settings
@@ -239,7 +244,7 @@ class Runtime:
             return valid
 
     def work_ids_for_query(self, query, *, ticket):
-        """Resolve series against the same immutable KB as the request's bindings."""
+        """在与本次请求绑定完全相同的不可变 KB 快照上展开作品/系列查询，拒绝跨 epoch 迟到请求。"""
         from .m6_album import expand_work_query
 
         with self._condition:
@@ -279,9 +284,8 @@ class Runtime:
         db = self.bindings.db
         db.execute("BEGIN")
         try:
-            # BEGIN alone is deferred: acquire the read snapshot before
-            # certifying its bytes, and keep it until projection completes.
-            # This fences rollback-journal writers; identity rejects WAL.
+            # SQLite 的 BEGIN 是延迟开启快照的：先做一次读查询真正拿到读快照，
+            # 再核对 bindings_digest 并持有到整批投影完成，挡住 rollback-journal 并发写入（WAL 会被 identity 拒掉）
             db.execute("SELECT 1 FROM binding LIMIT 1").fetchall()
             if (self._pinned_bindings is not None
                     and self.identity()["bindings_digest"] != self._pinned_bindings):
@@ -330,7 +334,7 @@ class Runtime:
             db.rollback()
 
     def manifest(self, *, generation, base, source_digest):
-        """Freeze before begin; private paths never enter the wire Begin."""
+        """在 begin 之前冻结本轮增强清单；私有文件路径绝不进入发往 Rust 的线协议报文。"""
         with self._condition:
             if not self.enabled:
                 return None
@@ -347,7 +351,7 @@ class Runtime:
             return dict(prior)
 
     def identity(self):
-        """Same immutable identity consumed by Rust WorkKbConfig/BindingLookup."""
+        """生成与 Rust WorkKbConfig / BindingLookup 完全一致的不可变身份摘要（拒绝存在非空 WAL）。"""
         with self._condition:
             if not self.enabled:
                 return None
@@ -362,7 +366,7 @@ class Runtime:
             if (before.st_ino, before.st_size, before.st_mtime_ns) != (
                     after.st_ino, after.st_size, after.st_mtime_ns):
                 raise Refused("bindings_changed")
-            # Rust consumes a standalone immutable DB; never certify an unchecked WAL.
+            # Rust 侧以只读单文件消费 bindings.db，绝不放行带未合并 WAL 的文件
             wal = Path(str(path) + "-wal")
             if wal.exists() and wal.stat().st_size:
                 raise Refused("bindings_wal")
@@ -454,7 +458,7 @@ class Runtime:
             raise
 
     def stage_generation(self, spec):
-        """Open and validate an immutable candidate without touching the active slot."""
+        """预加载并校验候选代次到独立 slot，不干扰当前在线代次，且禁止候选复用在线 bindings 文件。"""
         slot = self._load_slot(spec)
         with self._condition:
             if self._fail_closed:
@@ -477,7 +481,7 @@ class Runtime:
             return spec
 
     def adopt_generation(self, spec):
-        """Attach an already verified baseline generation to a fresh Runtime."""
+        """启动时为尚未激活的 Runtime 直接挂载一个已校验的基线代次。"""
         slot = self._load_slot(spec)
         with self._condition:
             if self._active_generation is not None:
@@ -521,7 +525,7 @@ class Runtime:
             return generation in self._slots
 
     def rollback_generation(self, generation=None, *, safe_probe=None, timeout=3):
-        """Cut to a retained verified generation, pinning and draining requests."""
+        """切回已保留的上一代验证槽位：先查删除围栏不回退且水位一致，切后跑探针并排空旧 epoch 票据。"""
         command = self.clock()
         deadline = command + min(timeout, 3)
         with self._condition:
@@ -587,7 +591,7 @@ class Runtime:
             return timing
 
     def activate_generation(self, generation, *, rollback_ready=True, timeout=3):
-        """Short serial cut: drain old-epoch tickets, then activate one generation."""
+        """串行短切：先排空旧 epoch 在途票据再切换活跃代次，并把旧代次留作回滚槽位。"""
         command = self.clock()
         deadline = command + min(timeout, 3)
         drained = 0
@@ -640,7 +644,7 @@ class Runtime:
         return SwitchTiming(command, completed, drained)
 
     def fail_closed(self):
-        """Refuse all further reads when no verified rollback copy exists."""
+        """无可用回滚副本时进入 fail-closed，递增 epoch 并拒绝一切后续读取。"""
         with self._condition:
             self._fail_closed = True
             self._retired = self.enabled or self._retired
@@ -651,7 +655,7 @@ class Runtime:
             self._condition.notify_all()
 
     def freeze_manifest(self, path, **fields):
-        """Durably pin a private transaction manifest before Coordinator.begin."""
+        """在 Coordinator.begin 前把私有事务清单以 O_EXCL + fsync 持久化并钉住 bindings 摘要。"""
         with self._condition:
             value = self.manifest(**fields)
             if value is None:
@@ -709,7 +713,7 @@ class Runtime:
             return last
 
     def rollback(self, sidecar, replica, *, mapping, safe_response, timeout=3):
-        """safe_response(ticket, deadline) completes the first authorized SQLite reply."""
+        """经 shadow.rollback_ready 核验后回退到 SQLite，由 safe_response 产出首个授权响应并排空旧票据。"""
         from app.m4_sync.shadow import rollback_ready
 
         command = self.clock()

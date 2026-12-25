@@ -38,7 +38,7 @@ def test_trilingual_shell_stripping_matches_golden(raw, expected, group_key):
     [
         ("奥特曼 OST", "奥特曼", "ultraman"),
         ("奥特曼 电视原声带", "奥特曼", "ultraman"),
-        ("奥特曼 主題歌 オリジナル・サウンドトラック", "奥特曼 主題歌", "ultraman"),
+        ("奥特曼 主題歌 オリジナル・サウンドトラック", "奥特曼", "ultraman"),
         ("奥特曼 Original Motion Picture Score/Soundtrack", "奥特曼", "ultraman"),
         ("奥特曼 COMPLETE CD-BOX", "奥特曼", "ultraman"),
         ("奥特曼 SONG BEST BOX", "奥特曼", "ultraman"),
@@ -124,7 +124,7 @@ def test_bare_roots_and_non_soundtrack_pop_are_rejected():
         assert result.reason == "series-root-only"
     assert analyze_l1("合成夜曲").reason == "ordinary-pop"
     assert analyze_l1("CD-BOX").reason == "empty-shell"
-    assert analyze_l1("合成原声带").reason == "no-series-root"
+    assert analyze_l1("合成原声带").ok
 
 
 def test_compilation_cover_and_multiple_roots_are_rejected():
@@ -144,7 +144,7 @@ def test_lexicon_is_extensible_with_custom_group():
     assert result.status == "ok"
     assert result.root_key == "custom"
     assert result.verified_names == ("测试作品", "テスト作品", "Test Work")
-    assert analyze_l1("测试作品 OST").reason == "no-series-root"
+    assert analyze_l1("测试作品 OST").ok
 
 
 def test_normalization_handles_fullwidth_and_dash_variants():
@@ -155,3 +155,48 @@ def test_normalization_handles_fullwidth_and_dash_variants():
     assert combo.status == "ok"
     assert combo.root_key == "zi_o"
     assert combo.parent_root_key == "kamen_rider"
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "テーマ曲",
+        "ソングコレクション",
+        "ソングベスト",
+        "テーマソングコレクション",
+        "劇伴",
+        "サントラ",
+        "ボーカルアルバム",
+        "キャラクターソング",
+        "挿入歌",
+        "TVサイズ",
+        "BGM",
+        "主题曲",
+        "片头曲",
+        "片尾曲",
+        "插曲",
+        "影视原声",
+        "电视剧原声",
+        "电影原声",
+        "网剧原声",
+        "动画原声",
+        "游戏原声",
+        "原声音乐",
+        "原声集",
+        "配乐",
+        "Theme Song",
+        "Song Collection",
+        "Music Collection",
+        "Vocal Album",
+        "Original Score",
+    ],
+)
+def test_commercial_soundtrack_shells(wrapper):
+    core, _, soundtrack = strip_l1_shells("仮面ライダージオウ " + wrapper)
+    assert core == "仮面ライダージオウ" and soundtrack
+
+
+def test_media_context_can_discover_without_release_score():
+    result = analyze_l1("New World Television Series")
+    assert result.ok and result.cleaned_name == "New World"
+    assert not result.soundtrack_evidence

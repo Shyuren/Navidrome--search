@@ -1,4 +1,6 @@
 """Caller-only first-hop authorization; no cached or inferred library scope."""
+# 每次 Subsonic 搜索增强前都必须用调用者自己的凭据现查 getMusicFolders.view，
+# 绝不缓存或推断曲库权限；401/403 与 status=failed 原样透传，避免把鉴权失败吞成空结果。
 import asyncio
 import re
 from dataclasses import replace
@@ -39,6 +41,7 @@ async def authorize(req, transport, deadline):
         requested = req.filters.get('library_ids')
         for library in requested or ():
             if library not in allowed:
+                # 显式请求了无权访问或不存在的曲库时，按 Subsonic 规范返回错误码 70，绝不降级放行
                 return fail(meta, 70, f'Library {library} not found or not accessible', req.format)
         return Scope(allowed, frozenset(requested) if requested is not None else allowed,
                      requested is not None, meta)

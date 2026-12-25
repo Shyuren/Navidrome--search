@@ -1,4 +1,8 @@
-"""Single owner, one serialized read slot and local check-only clients."""
+"""单 owner 进程的删除墓碑守门服务（DeletionKeeper）及只读核验客户端。
+
+把 deletions.db 的打开权集中到唯一 owner 进程，并通过同 UID Unix Socket 为工作进程提供
+只读 check 接口；若检测到 journal 里仍有未结清的 delta/publish 或正在恢复，则直接报 unready。
+"""
 
 import json
 import os
@@ -191,7 +195,7 @@ __all__ = [
 
 
 def serve(directory, path, index_identity, source_key, stop):
-    """Entry point for a spawned owner process. Bootstrap is always explicit."""
+    """独立 owner 进程入口：用排他 .keeper.lock 防止双开，bootstrap 必须提前显式完成。"""
     import fcntl
 
     fd = os.open(Path(directory) / ".keeper.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)

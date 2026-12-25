@@ -73,6 +73,7 @@ MAX_FORM_BYTES = 64 * 1024
 _native_state = ContextVar("m3_native_state", default=None)
 
 
+# 过滤 HTTP 逐跳头与 Connection 动态声明头；改写响应体时同步去掉旧长度和校验头防截断
 def clean_headers(headers, *, changed=False, request=False):
     """Preserve repeated headers, stripping hop-by-hop and Connection tokens."""
     excluded = HOP_HEADERS.copy()
@@ -180,6 +181,7 @@ class Search:
             items[:] = rewritten
         if direct or self.filter_data is None:
             replace(target, self.key, term)
+        # 回源前把分页归零并拉满到原窗口终点，等扩词结果按 ID 合并去重后再切回原分页
         if self.kind == "native":
             replace(query, "_start", 0)
             replace(query, "_end", limit)
@@ -240,6 +242,7 @@ class Search:
             return default
 
 
+# 识别需增强的搜索请求；空查询、去引号后为空或超长查询直接返回 None 原样透传
 def detect_search(path, method, query, form):
     if method not in {"GET", "POST"}:
         return None
@@ -431,6 +434,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                        "host", "remote-user", "forwarded", "x-forwarded-for",
                        "x-forwarded-host", "x-forwarded-proto", "accept-encoding"}]
         headers.append(("accept-encoding", "identity"))
+        # 用 BorrowedTransport 借底层连接但不共享 cookie jar，避免不同调用者的 Set-Cookie 串号
         async with httpx.AsyncClient(transport=BorrowedTransport(app.state.client),
                                     timeout=settings.request_timeout_seconds,
                                     trust_env=False, follow_redirects=False) as isolated:
@@ -647,6 +651,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
         response.raw_headers = clean_headers(upstream.headers.raw)
         return response
 
+    # sidecar 模式下回退透传的 200 搜索响应也须先缓冲复检敏感特征，命中宁可返 503 不泄出
     async def search_response(upstream, deadline):
         if not sidecar or upstream.status_code != 200:
             return stream_response(upstream, deadline)
@@ -763,6 +768,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                 if (await request.receive())["type"] == "http.disconnect":
                     return
 
+        # 原请求被客户端断开时及时取消在途回源并关闭上游流，返回 499 避免占用连接池
         work = asyncio.create_task(native_enhancement(request, body))
         watcher = asyncio.create_task(disconnected())
         try:
@@ -874,6 +880,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                         incomplete = result.truncated or not complete
                         if status == 200 and incomplete and len(entities) < spec.end:
                             raise ValueError("Native window cannot fill page")
+                    # 401/403 属于上游鉴权终态，原样透传给调用者，绝不走 fallback 掩盖拒绝结果
                     if status in {401, 403}:
                         response = Response(data, status_code=status)
                         response.raw_headers = clean_headers(headers.raw, changed=True)
@@ -1115,6 +1122,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                         form = parse_qsl(body.decode("utf-8"), keep_blank_values=True)
                     except UnicodeDecodeError:
                         search_path = False
+        # 仅在未启用新版 ids 模式或非 sidecar 的旧路径下走扩词合并；并发满载直接透传原请求
         spec = detect_search(request.url.path, request.method,
                              list(request.query_params.multi_items()), form) if search_path and not sidecar else None
         admitted = False
@@ -1175,6 +1183,7 @@ def create_app(settings=None, *, indexer=None, transport=None, ai_transport=None
                                     await close_upstream(upstream)
                                     raise ValueError("Expanded search failed")
                                 return parse_payload(await buffered(upstream), spec.kind)
+                        # AI 扩词属尽力而为，单项回源失败忽略；本地索引候选失败则回退原结果保一致
                         except Exception:
                             if term in ai_terms:
                                 return None

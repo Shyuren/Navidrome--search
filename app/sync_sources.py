@@ -1,4 +1,9 @@
-"""Bounded catalog batches from Navidrome's public metadata APIs."""
+"""通过 Navidrome 公开原生 API 与 Subsonic 接口拉取有界目录批次的数据源实现。
+
+负责把原始 JSON 行校验并收窄为 Song/Album/ArtistProjection 与 ArtistEdge，
+并用磁盘去重表 + 页签名 + 总数校验守住“遍历期间上游数据变动或分页漂移”的风险，
+保证传给 CatalogBuilder / catalog_delta 的每一批数据都是可复核的。
+"""
 
 import asyncio
 import hashlib
@@ -35,8 +40,7 @@ USER_AGENT = "NavidromeSearchProxy/1.0"
 def _created_key(row, entity_id):
     from app.catalog_delta import stamp_time
 
-    # Preserve ID-only rows and legacy decimal sort tokens. A traversal
-    # cannot switch between these and timestamp ordering.
+    # 兼容缺少 createdAt 的旧行和十进制排序 token；同一次遍历内不允许混用不同排序键类型
     if "createdAt" not in row and "created_at" not in row:
         return None, entity_id
     value = _field(row, "created_at", "createdAt")
@@ -46,7 +50,7 @@ def _created_key(row, entity_id):
 
 
 class CatalogDigest:
-    """A resumable hash chain over projected records and role evidence."""
+    """可断点续算的 SHA-256 哈希链，用于核对全量构建前后吐出的投影与关系完全一致。"""
 
     def __init__(self, state=None):
         self.state = bytes.fromhex(state) if state else bytes(32)
@@ -68,7 +72,7 @@ def batch_digest(batch, digest):
 
 
 class Inventory:
-    """Disk-backed distinct source identities, including non-public rows."""
+    """基于临时 SQLite 的磁盘去重清单，统计全量唯一实体数与指纹而不把百万级 ID 塞爆内存。"""
 
     def __init__(self, db):
         self.db = db
@@ -76,7 +80,7 @@ class Inventory:
                    "PRIMARY KEY(kind,id,library)) WITHOUT ROWID")
 
     def add(self, kind, ident, library):
-        # Preserve unscoped records separately from any authorized library.
+        # 用 -1 单独记录无曲库归属的行，不与任何授权 library_id 混在一起
         self.db.execute("INSERT OR IGNORE INTO inventory VALUES(?,?,?)",
                         (kind, ident, library if library is not None else -1))
 
@@ -175,7 +179,7 @@ def missing_flag(row):
 
 
 def role_edges(row, kind, *, scalar_lists=False):
-    """Only documented ID fields establish relations; display names never do."""
+    """仅根据显式 ID 字段构建歌手关联边，绝不靠展示名字符串做猜测归并。"""
     if kind not in {"song", "album"}:
         return ()
     library = _field(row, "library_id", "libraryId")
@@ -290,7 +294,7 @@ class NavidromeApiSyncSource:
         self._delta_clock = None
         self._delta_forbidden = False
         self._dedicated_worker = dedicated_worker
-        # Native endpoints live at the server root; Subsonic honors the configured prefix.
+        # Navidrome 原生接口挂在站点根路径 /api，Subsonic 接口则沿用配置的基础路径前缀
         url = urlsplit(self.base_url)
         self.api_url = f"{url.scheme}://{url.netloc}/api"
 
@@ -313,7 +317,7 @@ class NavidromeApiSyncSource:
                 await asyncio.sleep(wait)
             self._delta_clock = time.monotonic
             self._delta_next_request = time.monotonic() + 1
-        # Stream and enforce the decoded byte budget before parsing or retaining a page.
+        # 流式读取并在解码前先卡死字节预算，防止恶意压缩包（gzip 炸弹）或超大单页撑爆内存
         async with client.stream(method, url, headers=headers, **kwargs) as response:
             if self._dedicated_worker and response.status_code == 429:
                 retry = self._retry_delay(response.headers.get("retry-after"))
@@ -334,6 +338,7 @@ class NavidromeApiSyncSource:
             return payload
 
     async def _read_page(self, response, bounded_encoding):
+        """流式读单页响应体；开启 bounded_encoding 时自己接管 gzip 解压，同时限制压缩前和解压后字节数。"""
         content = bytearray()
         encoding = response.headers.get("content-encoding", "identity").lower()
         limit = min(self.max_page_bytes, 8 * 1024 * 1024) if bounded_encoding else self.max_page_bytes
@@ -413,7 +418,7 @@ class NavidromeApiSyncSource:
         return dict(self._proof)
 
     async def refresh_proof(self, *, reprobe_libraries=False):
-        # Hashes detect drift; only an authoritative total proves coverage.
+        # 哈希链能发现数据漂移，但只有接口返回的权威 X-Total-Count 才能证明没有缺页漏扫
         digest = CatalogDigest()
         libraries = set()
         high = ""
@@ -454,6 +459,11 @@ class NavidromeApiSyncSource:
             return 1.0
 
     async def iter_delta_batches(self, checkpoint, deadline, *, clock, sleep):
+        """按 updated_at DESC 扫增量回看窗口（5 分钟重叠，至多 20 页，带 1 req/s 节流和 429 退避）。
+
+        因为偏移分页没有服务端快照隔离，跨越多页时结束后必须重查每一页签名与总数，
+        只要中途发生页漂移或总数缩水就立刻拒收，退回全量构建。
+        """
         from app.catalog_delta import ScanRefused, canonical_stamp, stamp_time
 
         cutoff = checkpoint.get("updated_at")
@@ -573,8 +583,7 @@ class NavidromeApiSyncSource:
                         offset = end
                         if below or end == total:
                             break
-                    # Offset pages have no server-side snapshot token. Recheck
-                    # each consumed boundary when crossing a page boundary.
+                    # 偏移分页无服务端快照 token，跨页时重拉已读各页校验签名，确认分页边界未漂移
                     if len(boundaries) > 1:
                         for index, signature in enumerate(boundaries):
                             payload, total = await page(kind, index * page_size)
@@ -604,6 +613,7 @@ class NavidromeApiSyncSource:
             self._delta_lock.release()
 
     def _capture_delta_instance(self, payload):
+        """从响应体抓取 instanceUuid / idGeneration；专用后台同步账号若意外是管理员则直接拒用。"""
         payload = payload.get("subsonic-response", payload)
         if not isinstance(payload, dict):
             return
@@ -652,8 +662,8 @@ class NavidromeApiSyncSource:
         return page
 
     def iter_catalog_batches(self, checkpoint, *, expected_totals):
-        # CatalogBuilder seeds new stages with id. Only an untouched seed
-        # may adopt the proof order without invalidating the hash chain.
+        # CatalogBuilder 新建 stage 时默认种下 sort=id；只有尚未消费任何数据的空种子
+        # 才能切到与 proof 一致的 created_at 顺序，避免破坏已记录的哈希链
         if (checkpoint.get("kind") == "song" and not checkpoint.get("start")
                 and checkpoint.get("chain") == CatalogDigest().hexdigest()):
             checkpoint = {**checkpoint, "sort": "created_at"}
@@ -672,8 +682,7 @@ class NavidromeApiSyncSource:
             for kind in kinds[kinds.index(phase):]:
                 start = int(checkpoint.get("start", 0)) if kind == phase else 0
                 sort = checkpoint.get("sort", "created_at") if kind == phase else "created_at"
-                # A disk set keeps retry de-duplication bounded in RAM. It is not
-                # serialized into the resume checkpoint; generation upserts are idempotent.
+                # 用临时 SQLite 存已见 ID，把重试去重的内存占用封死；该表不进 checkpoint，依赖写端幂等 upsert
                 with tempfile.TemporaryDirectory(prefix="catalog-seen-") as temporary:
                     seen = sqlite3.connect(Path(temporary) / "ids.db")
                     try:
@@ -712,15 +721,13 @@ class NavidromeApiSyncSource:
             try:
                 page = await self._page(client, start, sort, kind)
             except httpx.HTTPStatusError as exc:
-                # A resumed prefix is absent from the temporary ID set.
-                # Never splice a new order onto it or emit it twice.
+                # 续传前的已发前缀不在本次临时 seen 表里，绝不能在半截续传后改换排序重拼，否则会漏发或重发
                 fallback = {"created_at": "id", "id": "default"}
                 if exc.response.status_code != 500 or sort not in fallback or resume.get("start"):
                     raise
                 sort, start = fallback[sort], 0
                 sort_epoch += 1
-                # Previously emitted IDs suppress duplicate consumer writes only.
-                # They never establish coverage for the restarted traversal.
+                # ids 表用来抑制重复发给消费端，traversal 表清零以校验降级后的新遍历能完整覆盖旧 ID
                 seen.execute("DELETE FROM traversal")
                 total = previous_key = previous_page = None
                 scanned = 0

@@ -1,4 +1,8 @@
-"""Configuration shared by the command line and container entry point."""
+"""命令行与容器入口共用的配置定义及强校验逻辑。
+
+集中解析环境变量并把所有边界、路径隔离和安全约束在启动期拦截掉，
+避免代理跑到一半才因为脏配置或路径冲突把本地索引和上游数据库写坏。
+"""
 
 import json
 import math
@@ -14,9 +18,15 @@ from app.search_backend import _backend_factory
 
 
 def _extra_body(raw):
+    """解析并校验透传给 AI 接口的附加 JSON body。
+
+    禁止覆盖 model/messages/tools 等核心协议字段，并限制嵌套深度与键数量，
+    防止外部配置把单次别名查询改造成流式、多轮或带工具调用的意外请求。
+    """
     error = "AI_ALIAS_EXTRA_BODY_JSON must be a JSON object without reserved fields"
 
     def pairs(items):
+        # 拒绝重复键，避免上游 JSON 解析器与本地校验看到的值不一致
         result = {}
         for key, value in items:
             if key in result:
@@ -25,6 +35,7 @@ def _extra_body(raw):
         return result
 
     def invalid_constant(_):
+        # 拒绝 NaN / Infinity 等非标准 JSON 浮点常量
         raise ValueError(error)
 
     def check(value, depth=0):
@@ -55,6 +66,7 @@ def _extra_body(raw):
 
 
 def _body_strings(value):
+    """递归抽出 extra_body 中的所有字符串值，交给日志脱敏模块注册为敏感词。"""
     if isinstance(value, str):
         yield value
     elif isinstance(value, Mapping):
@@ -66,7 +78,11 @@ def _body_strings(value):
 
 
 def _extra_headers(raw):
-    """Validate private provider headers without echoing values in failures."""
+    """解析并校验私密 AI 提供商的自定义请求头。
+
+    屏蔽 Authorization/Host/Cookie 等协议保留头，且报错信息固定不回显值，
+    防止把 Key 或私密头内容带进启动日志。
+    """
     error = "AI_ALIAS_EXTRA_HEADERS_JSON must contain safe HTTP header strings"
     try:
         if not isinstance(raw, str) or len(raw) > 8192:
@@ -104,6 +120,10 @@ def _boolean(raw, name="READYZ_EXPOSE_DETAILS"):
 
 @dataclass(frozen=True)
 class Settings:
+    """代理运行时不可变配置。
+
+    含凭据与自定义私密字段统一标记 repr=False，防止异常栈或调试打印泄露密码和 Key。
+    """
     strip_auth_headers: tuple[str, ...] = DEFAULT_STRIPPED_AUTH_HEADERS
     readyz_expose_details: bool = False
     navidrome_url: str = "http://127.0.0.1:14533"
@@ -162,11 +182,13 @@ class Settings:
         if type(self.work_kb_enabled) is not bool:
             raise ValueError("WORK_KB_ENABLED must be boolean")
         if self.work_kb_enabled:
+            # 作品知识库相关路径全部强制绝对路径并禁用 .. 穿越，防止跨目录读到无关文件
             for name in ("snapshot_dir", "bindings", "base_socket", "enhanced_socket"):
                 path = Path(getattr(self, "work_kb_" + name))
                 if not path.is_absolute() or ".." in path.parts:
                     raise ValueError("Invalid WORK_KB_" + name.upper())
             if self.work_kb_base_socket == self.work_kb_enhanced_socket:
+                # 基础与增强双通道必须分 socket，否则同一路由下无法做对照与独立降级
                 raise ValueError("WORK_KB sockets must differ")
             if not re.fullmatch("[a-f0-9]{64}", self.work_kb_version):
                 raise ValueError("Invalid WORK_KB_VERSION")
@@ -194,10 +216,12 @@ class Settings:
         except ValueError:
             valid_bind = False
         if not valid_bind or observe.path or observe.query or observe.fragment or observe.username:
+            # 观测指标端口只允许绑定本机回环，禁止直接暴露到公网网卡
             raise ValueError("M3_OBSERVE_BIND must be a loopback host:port")
         _backend_factory(self.search_backend)
         if self.search_backend == "tantivy_sidecar":
             path = Path(self.search_sidecar_socket)
+            # 禁止把查询口误指到 admin.sock，防止读链路意外拿到写/管理权限
             if not path.is_absolute() or ".." in path.parts or path.name in {"", "admin.sock"}:
                 raise ValueError("Invalid query socket path")
         if self.native_search_mode not in {"legacy", "ids", "passthrough"}:
@@ -253,6 +277,8 @@ class Settings:
         if not self.ai_alias_cache_path.strip() or self.ai_alias_cache_path == ":memory:":
             raise ValueError("AI_ALIAS_CACHE_PATH must be a persistent SQLite file")
         index_path = Path(self.index_db_path).resolve()
+        # 严禁本地索引库与 Navidrome 源库或 AI 缓存库共用同一路径：
+        # 索引重建会直接删库和 WAL，路径重合会导致误删 Navidrome 数据或互相锁死。
         if self.navidrome_db_path:
             navidrome_path = Path(self.navidrome_db_path).resolve()
             same_file = navidrome_path == index_path
@@ -270,8 +296,7 @@ class Settings:
     def from_env(cls):
         def value(name, default):
             raw = os.getenv(name)
-            # Keep meaningful whitespace in credentials/paths; only wholly
-            # empty values fall back, as with Compose's ${VAR:-default}.
+            # 凭据或路径里的有效空格原样保留；只有未设置或纯空白才回退默认值，与 Compose 的 ${VAR:-default} 一致
             return raw if raw is not None and raw.strip() else str(default)
 
         strip_headers = tuple(dict.fromkeys(

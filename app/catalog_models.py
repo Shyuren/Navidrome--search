@@ -1,4 +1,8 @@
-"""Narrow, immutable records exchanged by catalog sources and search backends."""
+"""目录同步源与检索引擎之间流转的窄投影不可变数据模型。
+
+所有字段都只保留检索与排序必需的元数据，不携带文件路径、凭据或上游私密字段，
+且统一支持 dict 往返序列化以跨 IPC/磁盘持久化。
+"""
 
 import hashlib
 import json
@@ -17,6 +21,7 @@ class _Record:
 
 @dataclass(frozen=True, eq=False)
 class SourceIdentity(_Record):
+    """上游实例来源指纹；落盘前通过 persistent() 折合成 SHA-256，不把 URL 和账号明文写进库。"""
     source_key: str
     navidrome_url: str = ""
     navidrome_user: str = ""
@@ -115,10 +120,7 @@ class GenerationManifest(_Record):
 
 @dataclass(frozen=True)
 class StaticFilters(_Record):
-    """Local predicates backed by the entity projection.
-
-    Caller-dependent and upstream-only predicates belong to hydration.
-    """
+    """可由本地实体投影直接评估的静态过滤条件；依赖调用者状态（如 starred）的过滤留给回源水合。"""
 
     album_ids: tuple[str, ...] | None = None
     years: tuple[int, ...] | None = None

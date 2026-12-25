@@ -329,8 +329,6 @@ def test_strict_publish_is_atomic(tmp_path):
     with closing(open_kb(tmp_path)) as kb:
         assert album.validate_publish(kb)[0].max_closure == 24
     for extra, reason in [
-        (children, "limit"),
-        ([dict(kind="person", id="vgmdb:artist:2", name="合成作者")], "ambiguous"),
         ([dict(kind="work", id=wid(5), name=NAMES[4][0], media="tv")], "ambiguous"),
     ]:
         with pytest.raises(album.SeriesError, match=reason):
@@ -441,3 +439,110 @@ def test_python_sync_base_key_and_manifest_drift(tmp_path):
         assert not job.bindings.work_refs_for_doc(SEED.instance, member_doc(song))
     doc["edges"][0]["to"]["id"] = "other"
     assert not album.resolve_album(FACT, SEED, [member]).wid
+
+
+@pytest.mark.parametrize(
+    ("raw", "core"),
+    [
+        ("仮面ライダージオウ 主題歌&挿入歌 ベスト", "仮面ライダージオウ"),
+        ("ウルトラマン テーマソング コレクション", "ウルトラマン"),
+        ("庆余年 电视剧原声带", "庆余年"),
+        ("New World Original Score", "New World"),
+        ("假面骑士电王 SONG BEST", "假面骑士电王"),
+        ("TVアニメ「新作」 Vocal Album", "新作"),
+    ],
+)
+def test_open_recall(raw, core):
+    from app.m5_kb.m6_discovery import discover, LocalPublicFactStore, PublicWork
+
+    seed = replace(SEED, public_title=raw)
+    local = LocalPublicFactStore(
+        [PublicWork(provider="tmdb", names=(core,), media="tv", public_ids={"tmdb": "456"})]
+    )
+    result = discover(seed, local_facts=local, environ={})
+    assert result.canonical_name == core
+    decision = decide(result, seed)
+    assert decision.wid and decision.score == 900
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "New World BEST",
+        "New World Greatest Hits",
+        "New World CD-BOX",
+        "New World Song Collection",
+        "New World Vocal Album",
+        "主題歌",
+    ],
+)
+def test_pop_no_release(raw):
+    core = album.classify_album_title(raw)[0]
+    assert not decide(replace(FACT, canonical_name=core), replace(SEED, public_title=raw)).wid
+
+
+def test_strict_build_disambiguates_and_groups(tmp_path):
+    children = [
+        dict(kind="work", id=wid(i), name=f"仮面ライダー{i}", media="tv", year=1990 + i)
+        for i in range(5, 36)
+    ]
+    other = "vgmdb:artist:2"
+    snapshot(
+        tmp_path,
+        extras=children
+        + [
+            dict(kind="person", id=other, name="合成作者"),
+            dict(kind="alias", id=other, name="共同名", locale="zh", verified=True),
+            dict(kind="alias", id=PID, name="共同名", locale="zh", verified=True),
+        ],
+    )
+    with closing(open_kb(tmp_path)) as kb:
+        series, aliases = album.validate_publish(kb)
+        assert aliases.total == aliases.ambiguous_rows == 0
+        assert series.max_closure <= 24
+        assert kb.execute("SELECT count(DISTINCT name) FROM person").fetchone()[0] == 2
+        assert (
+            kb.execute(
+                "SELECT count(*) FROM alias JOIN person ON entity_id=pid "
+                "WHERE form='norm' AND raw=name AND ambiguous=0"
+            ).fetchone()[0]
+            == 2
+        )
+        assert not kb.execute("SELECT 1 FROM alias WHERE raw='共同名'").fetchone()
+        parents = album.series_parents_from_db(kb)
+        for child in children:
+            parent = parents[child["id"]]
+            assert parent and child["id"] in album.series_closure_ids(kb, parent)
+
+
+def test_duplicate_primary_credits_publish_in_rust(tmp_path):
+    from tests.m4.e2e import e2e_support as rust
+
+    other = "vgmdb:artist:2"
+    snapshot(
+        tmp_path,
+        extras=[
+            dict(kind="person", id=other, name="合成作者"),
+            dict(kind="credit", rid=RID, pid=other, role="composer"),
+        ],
+    )
+    song = Song("Star", recording_id=RID)
+    docs = [album.make_member_doc("local", 1, str(i), song) for i in range(6)]
+    path = tmp_path / "bindings.db"
+    with closing(open_kb(tmp_path)) as kb, closing(Bindings(path, kb)) as store:
+        store.update("local", [(doc, song) for doc in docs])
+        enriched = store.enrich("local", docs)
+        assert all(len({c["name"] for c in row["credits"]}) == 2 for row in enriched)
+        version = store.version
+    server = rust.Sidecar(rust.require_sidecar(), tmp_path)
+    server.extra_env.update(
+        WORK_KB_ENABLED="true",
+        WORK_KB_SOURCE_INSTANCE="local",
+        WORK_KB_VERSION=version,
+        WORK_KB_SNAPSHOT_DIR=str(tmp_path),
+        WORK_KB_BINDINGS=str(path),
+        WORK_KB_BASE_SOCKET=str(server.query_path),
+        WORK_KB_ENHANCED_SOCKET=str(server.run_dir / "kb.sock"),
+    )
+    with server:
+        rust.build_generation(server, enriched)

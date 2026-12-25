@@ -1,4 +1,8 @@
-"""Read-only, WAL-aware same-host Navidrome catalog traversal."""
+"""同机只读访问 Navidrome SQLite 源库的同步适配器（WAL 感知，绝不写源库）。
+
+所有连接都以 mode=ro + PRAGMA query_only=ON 打开，且每批读完立即 rollback 释放读快照，
+避免长时间拖住 Navidrome 的 WAL checkpoint 导致源库 WAL 膨胀。
+"""
 
 import asyncio
 import hashlib
@@ -44,7 +48,7 @@ for _kind in ("song", "album"):
 
 
 class InvalidNavidromeDatabaseError(RuntimeError):
-    """The configured file does not have the required Navidrome schema."""
+    """配置的源库文件不可读，或缺少 Navidrome 必需的核心表与列。"""
 
 
 class NavidromeDbSyncSource:
@@ -79,6 +83,11 @@ class NavidromeDbSyncSource:
                 connection.close()
 
     async def probe_identity(self, *, previous=None):
+        """探测 Navidrome 源库身份（文件 inode + InstanceUUID/IDGeneration）与表结构能力。
+
+        在无 InstanceUUID 的老库上，如果曲库集合完全换血且抽样锚点曲目的 ID 被复用到了
+        不同录音（MBID/ISRC 均不重合），则主动派生新 source_key，逼迫上层重建而非复用旧索引。
+        """
         prior = None
         if (previous is not None
                 and previous.execute("PRAGMA user_version").fetchone()[0] == CATALOG_SCHEMA_VERSION):
@@ -112,8 +121,7 @@ class NavidromeDbSyncSource:
                         prior_file_key == file_key or (prior_file_key is None and key == legacy_key)
                     )):
                         current_libraries = self._libraries(connection)
-                        # Without a source UUID, require independent evidence of
-                        # ID reuse as well as a completely replaced library scope.
+                        # 缺少源库 UUID 时，仅靠曲库全换还不够；再查锚点曲目的 ID 是否被复用给不同录音
                         if libraries and current_libraries and set(libraries).isdisjoint(current_libraries):
                             reused_ids = self._reused_ids(connection, anchors)
                             if reused_ids:
@@ -184,6 +192,7 @@ class NavidromeDbSyncSource:
         return tuple(reused)
 
     def _scan_marker(self):
+        """组合主库和 -wal 文件的 dev/ino/size/mtime_ns 作为轻量级源库变更指纹。"""
         markers = []
         for path in (self.path, self.path.with_name(self.path.name + "-wal")):
             try:
@@ -221,7 +230,7 @@ class NavidromeDbSyncSource:
             }
 
     def delta_identity(self):
-        """Read identity and traversal marker without counting source entities."""
+        """只读取源库身份与扫描标记，不做全表 count(*)，用于增量轮次快速核验。"""
         marker = self._scan_marker()
         file_key = _fingerprint(self._file_marker())
         with self._connect() as connection:
@@ -242,6 +251,7 @@ class NavidromeDbSyncSource:
 
     @staticmethod
     def _leading_index(connection, table, keys):
+        """检查源表是否存在以指定列为前导且 BINARY 排序的非部分索引，用于 INDEXED BY 避免全表扫。"""
         for row in connection.execute("SELECT name FROM pragma_index_list(?) WHERE partial=0",
                                       (table,)):
             columns = connection.execute(
@@ -283,8 +293,7 @@ class NavidromeDbSyncSource:
             raise ScanRefused("inconsistent_timestamp_format")
         if not cutoff:
             raise ScanRefused("missing_watermark")
-        # An unzoned SQLite datetime in the source is interpreted as UTC, as
-        # are Navidrome's timestamps. Start at the whole second of lookback.
+        # Navidrome SQLite 里的无时区时间默认按 UTC 存，回看 5 分钟并对齐到与源表一致的日期分隔符（空格或 T）
         sample = last[0]
         lower = (stamp_time(cutoff) - timedelta(minutes=5)).strftime(
             "%Y-%m-%d" + sample[10] + "%H:%M:%S")
@@ -299,7 +308,7 @@ class NavidromeDbSyncSource:
         index = self._leading_index(connection, "library_artist", ("artist_id",))
         if index is not None:
             return index, {}
-        # Read raw rows so duplicate pairs cannot hide an oversized full scan.
+        # 逐行计数而非 SELECT DISTINCT，防止大量重复行掩盖无索引全表扫描的真实开销
         rows = connection.execute("SELECT artist_id,library_id FROM library_artist LIMIT ?",
                                   (_MAX_UNINDEXED_MEMBERSHIPS + 1,))
         memberships = {}
@@ -345,6 +354,7 @@ class NavidromeDbSyncSource:
         return rows, records, edges, artist_memberships
 
     async def iter_delta_batches(self, checkpoint, deadline, *, clock, marker):
+        """按 (updated_at, id) 索引游标分批读取增量变更，每批通过 PRAGMA data_version 检测源库写入。"""
         from app.catalog_delta import ScanRefused, canonical_stamp, stamp_time
 
         size = min(2000, max(500, self.batch_size))
@@ -383,8 +393,7 @@ class NavidromeDbSyncSource:
     async def iter_catalog_batches(self, checkpoint=None):
         from app.catalog_delta import newest_delta_stamp
 
-        # The v5 traversal enumerates every kind independently, including empty
-        # albums/artists. Only explicitly whitelisted columns cross this boundary.
+        # v5 全量遍历分别扫 song/album/artist 及 library_artist，包含空专辑/空歌手；只透出白名单列
         wanted = _CATALOG_COLUMNS
         with self._connect() as connection:
             checkpoint = checkpoint or {}
@@ -417,8 +426,8 @@ class NavidromeDbSyncSource:
                     if rows:
                         last_id = str(rows[-1]["id"])
                     done = len(rows) < self.batch_size
-                    # Do not hold the source WAL snapshot across a destination
-                    # transaction or an async consumer pause. Proofs bracket all pages.
+                    # 每批读完立刻 rollback 释放源库 WAL 读事务，避免消费者写库或暂停时阻塞 Navidrome checkpoint；
+                    # 整轮一致性靠首尾的 source_proof 比对兜底
                     connection.rollback()
                     high = newest_delta_stamp(high, (row.get("updated_at") for row in rows))
                     cursor = {"kind": kind, "last_id": last_id,
@@ -431,8 +440,7 @@ class NavidromeDbSyncSource:
                                     checkpoint={**cursor, "updated_at": high})
                     if done:
                         break
-            # Membership rows have their own bounded keyset, independent of
-            # artist entity deduplication and number of libraries per artist.
+            # library_artist 单独按 (artist_id, library_id) 键集翻页，避免单个歌手跨多库时撑破单批上限
             available = {r[1] for r in connection.execute("PRAGMA table_info(library_artist)")}
             if not {"artist_id", "library_id"} <= available:
                 yield SyncBatch(checkpoint={"kind": "membership", "updated_at": high}, complete=True)
@@ -518,7 +526,7 @@ class NavidromeDbSyncSource:
             elif complete:
                 checkpoint = {"updated_at": high}
             else:
-                # Keep the scan boundary stable until every matching ID is read.
+                # 增量分页尚未读完前冻结 cutoff 不推进，等本轮全部匹配 ID 读净后再更新水位
                 checkpoint = {"updated_at": cutoff, "resume_last_id": last_id,
                               "high_updated_at": high}
             batch = SyncBatch(

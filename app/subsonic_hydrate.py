@@ -7,6 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary
 
+import httpx
+
 from app.query_work import query_deadline
 from app.subsonic_auth import authorize
 from app.subsonic_batch import BatchRequest, valid_id
@@ -38,6 +40,7 @@ class Read:
     include_self: bool = False
 
 
+# 先轮询排满各组必需页再分拒权补位；同专辑命中 2 首及以上歌曲时合并为一次 getAlbum 读取
 def plan(req, scope, candidates, budget=READ_LIMIT, *, wide=False):
     """Select each group's window in arrival order, rotate, then coalesce albums."""
     if type(budget) is not int or budget < 0:
@@ -99,6 +102,7 @@ class _Revoked(ValueError):
     pass
 
 
+# 401/403 或 Subsonic 鉴权/目录错误码视作权限撤销，立即抛 _Revoked 中止整轮回填
 def _envelope(wire):
     if wire.status in {401, 403}:
         raise _Revoked('Caller authorization changed')
@@ -110,6 +114,7 @@ def _envelope(wire):
     return root
 
 
+# 校验回填对象 ID、类型与目录归属，并剥离未作用域证明的子容器和汇总计数
 def _object(kind, ident, payload, scope, configured=None):
     if not isinstance(payload, dict) or payload.get('id') != ident:
         raise ValueError('Read identity mismatch')
@@ -156,6 +161,7 @@ def _object(kind, ident, payload, scope, configured=None):
         'main_artists_complete': payload.get('mainArtistsComplete') in (True, 'true')})
 
 
+# 校验单条读取响应；聚合读专辑时仅收取 expected_keys 内且 albumId 吻合的歌曲
 def verify(read, wire, scope, *, single_album=False, configured=None):
     if read.kind not in _KINDS or not valid_id(read.id):
         raise ValueError('Invalid read')
@@ -191,6 +197,7 @@ def verify(read, wire, scope, *, single_album=False, configured=None):
     return tuple(result)
 
 
+# 取消并彻底等待全部在途读取退出，即使外层再收到 CancelledError 也须等 IO 真正关闭
 async def _drain(tasks):
     for task in tasks:
         if not task.done():
@@ -230,6 +237,7 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
             return None
         if not scope.target <= scope.allowed:
             return Result({}, False, 'unavailable')
+        # 严格子集库权限且未启用 batch 时无法由普通接口证明范围，返回 None 交由上层处理
         if scope.target != scope.allowed and not (batch and batch.enabled):
             # dispatch turns None into the original search2/3 or failed search.
             return None
@@ -246,6 +254,7 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
         reads = plan(req, scope, candidates, 64 if expanded else READ_LIMIT, wide=expanded)
         resolved, tasks = {}, []
         revoked, complete = False, True
+        timed_out = False
         credentials = tuple((k, v) for k, v in dict(req.params + req.form).items()
                             if k in AUTH_KEYS)
 
@@ -331,8 +340,14 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
                                         task.result()
                                     except _Revoked:
                                         raise
+                                    except (TimeoutError, httpx.TimeoutException):
+                                        complete = False
+                                        timed_out = expanded
                                     except Exception:  # noqa: BLE001 -- failed read stays unresolved
                                         complete = False
+                                # 单项超时后停止派发，仍复核权限并排空在途读取，拒权优先。
+                                if timed_out:
+                                    break
                                 # WAN reads already reauthorize inside each slot. Avoid a
                                 # serial folder round trip on every partial completion.
                                 if not expanded:
@@ -353,6 +368,8 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
             decode_budget.reset(token)
         if revoked:
             return Result({}, False, 'unavailable')
+        if timed_out:
+            return Result({}, False, 'timeout')
         rows, seen = [], set()
         for candidate in candidates:
             key = (candidate.kind, candidate.id)
@@ -366,6 +383,7 @@ def build_hydrate(transport, *, batch=None, revalidate=None, stock_verified=Fals
                 rows.append(resolved[key])
         if time.monotonic() >= deadline:
             complete = False
+        # 目录候选只要有任意一项未决就整批关闭，避免未决项本该排在前面导致页序失真
         if catalog_candidates:
             # Unresolved candidates may outrank/fold any decided item.
             if not complete:

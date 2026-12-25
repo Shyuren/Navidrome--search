@@ -1,4 +1,8 @@
-"""Resolve a recording before considering any work or author edge."""
+"""高置信度录音解析器：先在公开知识库中确认唯一录音（RID），再决定挂哪些作品或词曲作者边。
+
+匹配门槛极严（标题/歌手/发行三项各有保底分、总分>=850 且领先第二名>=120，且版本标签与
+时长必须吻合），宁可不绑也绝不把普通同名曲误绑到某部动漫/电影主题曲。
+"""
 
 import re
 from collections import defaultdict
@@ -55,6 +59,7 @@ def identity(db, key, kind):
 
 
 def candidates(db, s, rid, pid):
+    """按目录编号（catalog_no+disc+track）或“标题 + 歌手/专辑”召回至多 64 个候选 RID，超限则先收窄再溢出拒绝。"""
     if rid:
         return [rid]
     title, artist, album = map(norm, (s.title, s.artist, s.album))
@@ -114,7 +119,7 @@ VERSION_MARKERS = {
 
 def versions(text, version):
     title = norm(text)
-    # Japanese TV size suffixes also attach directly to Latin song names.
+    # 日文 TV size 经常紧贴拉丁歌名（如 "SongTVサイズ"），补空格后再按词边界提取版本标记
     title = re.sub(r"tv(?=サイズ)", " tv", title)
     marks = {
         name for name, pattern in VERSION_MARKERS.items() if re.search(pattern, title, re.ASCII)
@@ -131,6 +136,7 @@ def versions(text, version):
 
 
 def score(db, s, rid, pid, tracks=None):
+    """对单个候选录音按版本、时长、年份、标题、演唱者、发行信息打分；硬冲突直接返回冲突原因字符串。"""
     rec = db.execute("SELECT * FROM recording WHERE rid=?", (rid,)).fetchone()
     if versions(s.title, s.version) != versions(rec["title"], rec["version"]):
         return "version"
@@ -213,6 +219,10 @@ def score(db, s, rid, pid, tracks=None):
 
 
 def edges(db, rid, confidence):
+    """读取已命中 RID 的作品边与词曲作者边，应用 override_rule 的 deny/pin 覆盖规则。
+
+    同一作品对同一录音若有多条关系冲突，只保留人工 pin（curated）的边，不盲目合并。
+    """
     rules = {}
     for target, rel, action in db.execute(
         "SELECT target,relation,action FROM override_rule WHERE selector=?", (rid,)
@@ -242,7 +252,7 @@ def edges(db, rid, confidence):
 
 
 def album_version_eligible(song):
-    """Album works may inherit only into studio/unknown, non-derivative recordings."""
+    """只有已授权、未删除且非 live/翻唱/伴奏/短版等衍生版本的原版录音，才允许继承专辑级作品边。"""
     return (
         song.authorized and not song.deleted
         and song.version in ("studio", "unknown")
@@ -264,7 +274,7 @@ def prepare(db, s):
 
 
 def match_batch(db, songs, *, album=False):
-    """Prefetch release context once per bounded batch, sharing tracks across songs."""
+    """批量预取候选录音的发行曲目上下文（release_track），减少逐首查询 SQLite 次数。"""
     prepared = [(s, prepare(db, s)) for s in songs]
     ids = sorted({rid for _, part in prepared if not isinstance(part, Match) for rid in part[2]})
     tracks = defaultdict(list)
@@ -307,8 +317,8 @@ def resolve(db, s, rid, pid, bucket, tracks, *, album=False):
         confidence = 0
     works, credits = edges(db, chosen, confidence) if confidence or rid else ((), ())
     if not works and not credits:
-        # E1 discards the chosen RID on an empty projection. Keep denied
-        # or conflicting edges from being restored by album inheritance.
+        # E1 在空投影时会丢弃已选 RID；若该 RID 存在 deny 规则或已有冲突作品边，
+        # 显式标成 recording-rule，防止后续专辑继承把刚被拒掉的边又加回来
         if album and db.execute(
             "SELECT 1 FROM override_rule WHERE selector=? UNION ALL "
             "SELECT 1 FROM work_recording WHERE rid=? LIMIT 1", (chosen, chosen)

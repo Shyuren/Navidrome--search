@@ -1,4 +1,9 @@
-"""One publisher per source. Intents precede RPCs and receipts follow verification."""
+"""单来源同步发布协调器（Coordinator）与预写意图事件日志（EventLog）。
+
+严格遵循“先落盘意图（writes 表），再发 admin RPC，核验响应与物理租约后再写回执”的协议，
+并把日志与 deletions.db 合用同一 SQLite 文件，避免跨库双 WAL 撕裂；崩溃或网络断连后
+通过 recover() 逐项核对远端 status 与哈希链，做到幂等收敛而不误丢或重发事件。
+"""
 
 import json
 import secrets
@@ -57,7 +62,10 @@ def check_events(events, start):
 
 
 class EventLog:
-    """The named log binds a journal UUID to the source DB, never a second WAL."""
+    """把事件流（events）、在途 RPC 意图（writes）与来源清单（source_manifest）合存进墓碑库。
+
+    通过独立文件里的 64 位随机 token 与数据库内 journal 表双向互锁，绝不再起第二套 WAL。
+    """
 
     def __init__(self, path, *, store=None, instance_key=None, owner=None, source_identity=None):
         self.path = Path(path).absolute()
@@ -153,7 +161,7 @@ class EventLog:
         self.store.run(save, write=True)
 
     def finish_abort(self, build, reply, source_key):
-        """Atomically settle this v1 intent and only its own scan block."""
+        """在单事务内原子结清本次 v1 abort 意图，仅解除该代次自己的 scan 阻塞并推进一次性围栏。"""
 
         def save(db, epoch):
             prior = db.execute(
@@ -168,7 +176,7 @@ class EventLog:
                 "SELECT data,digest,chain FROM source_manifest WHERE gen=? AND blocked=1",
                 (build.generation,),
             ).fetchone()
-            # Never re-stamp a committed abort or invalidate an already published generation.
+            # 绝不允许重盖已提交的 abort，也不能误伤已经成功 publish 的代次
             if scan is not None and prior is None and db.execute(
                 "SELECT 1 FROM writes WHERE gen=? AND op IN ('abort','publish') "
                 "AND reply IS NOT NULL", (build.generation,)
@@ -212,7 +220,7 @@ class EventLog:
                 "UPDATE source_manifest SET data=?,digest=?,blocked=0 WHERE gen=? AND blocked=1",
                 (data, sha256(data).hexdigest(), build.generation),
             )
-            # The per-intent fence is idempotent; redoing settlement must not advance epoch.
+            # 单次意图围栏保持幂等：重复执行 abort 结清不能再次推进全局 deletion epoch
             if prior is None or db.execute(
                 "SELECT 1 FROM catalog_deletion WHERE kind='abort' AND entity_id=? "
                 "AND instance_key=?", (build.generation, self.instance)
@@ -318,7 +326,7 @@ class EventLog:
             )
 
             if forward:
-                # Persist the child-to-parent batch key with the RPC intent.
+                # 在记录父代次 delta RPC 意图的同时，把子代次修订号到父代次批次号的映射一并落盘
                 child, revision = forward
                 db.execute(
                     "INSERT INTO writes(gen,op,k,body,reply) VALUES(?,'forward',?,?,?)",
@@ -369,7 +377,7 @@ class EventLog:
                         ELSE CAST(k AS INTEGER) END,?,? FROM writes w WHERE reply IS NULL""",
                     (physical, reply["visible"]),
                 )
-            # After commit only the part hash and index are needed to verify resume.
+            # 分片提交成功后裁掉 body.rows 释放空间，只留 sha256 和分片号用于断点续传核对
             if "next_part" in reply:
                 db.execute("""UPDATE writes SET body=json_remove(CAST(body AS TEXT),'$.rows')
                     WHERE reply IS NULL AND op='batch'""")
@@ -396,6 +404,7 @@ class Build:
 
 
 class Coordinator:
+    """驱动 Rust sidecar 生命周期（begin -> load/batch -> delta/catch_up -> publish/abort/rollback）的唯一协调器。"""
     CoordinatorUnready = CoordinatorUnready
     CoordinatorConflict = CoordinatorConflict
     CoordinatorRejected = CoordinatorRejected
@@ -425,7 +434,7 @@ class Coordinator:
         enrich=None,
         max_dangling_edge_bps=50,
     ):
-        """Bind only a fresh source directory or a previously provisioned one."""
+        """仅允许在空白目录 bootstrap，或打开先前已初始化且 owner 指纹匹配的目录。"""
         from .owner import OwnerStore
 
         edge_budget(max_dangling_edge_bps)
@@ -615,8 +624,7 @@ class Coordinator:
     def begin(self, generation, *, parent, base_seq, schema, owner):
         with PublishLock(self.log.directory):
             self._guard()
-            # Only unbound, non-v1 admin journals support the original local
-            # staging protocol. Never negotiate an offset after a failed RPC.
+            # 仅未绑定 owner 的非 v1 历史日志才允许走旧本地暂存协议；绝不在 RPC 失败后动态协商偏移
             wire = schema == SCHEMA
             if self.log.owner and not wire:
                 raise CoordinatorConflict
@@ -789,7 +797,7 @@ class Coordinator:
             return result
 
     def _forward_reply(self, build, events, revision):
-        # Resolve only a committed parent receipt. Never turn a retry into a new RPC.
+        # 只回放已经确认提交的父代次回执，绝不把重试悄悄变成一次新的 RPC
         row = self.log.store.run(
             lambda db, e: db.execute(
                 """SELECT f.body,d.body,d.reply FROM writes f JOIN writes d
@@ -860,7 +868,7 @@ class Coordinator:
         return reply
 
     def _flush(self, active):
-        """Called under the publication lock, including during crash recovery."""
+        """须在 PublishLock 下调用（含崩溃恢复）：把事件日志里滞后于 sidecar 可见位点的事件分批追平。"""
         gen = active.generation
         _, rev, visible = self.log.binding(gen)
         target = wire_seq(self.log.through)
@@ -1021,7 +1029,7 @@ class Coordinator:
         try:
             receipt = self.admin.call("abort", {"tx": build.tx})
         except CoordinatorUnready:
-            # A lost or refused call may have reached Rust. Close without guessing.
+            # 丢包或超时无法判断 Rust 端是否已执行 abort；立刻置不就绪并留下 pending 意图交由 recover() 核实
             self.ready = False
             if self.log.pending() is None:
                 self.log.record(gen, "abort", "0", {"tx": build.tx})
@@ -1130,8 +1138,7 @@ class Coordinator:
             active = self._active()
             if pending:
                 self.ready = False
-            # A retired target has no authority to fence the current publisher.
-            # Never clear a pending RPC, even when its generation looks stale.
+            # 已退役代次无权继续阻塞当前发布者；但只要存在未决 pending RPC，哪怕代次看似过期也绝不直接清掉
             if active and not pending:
 
                 def retired(gen):
@@ -1169,15 +1176,14 @@ class Coordinator:
                     if op == "abort" and actual.wire:
                         if build is not None and actual != build:
                             raise CoordinatorConflict
-                        # The persisted status must belong to this exact intent, not a name/tx alone.
+                        # 必须核对远端 status 确实属于这条精确的 abort 意图（含哈希链与清单），不能仅凭 tx 名放行
                         state = self.admin.call("status", body)
                         reply = self._abort_reply(actual, gen, raw, state)
                         self.log.finish_abort(actual, reply, self.log.source_identity.source_key)
                     else:
                         self._resolve(gen, op, body)
                 else:
-                    # The fresh caller no longer owns the pending identity. Do not
-                    # reinterpret its retry as a request for another generation.
+                    # 新调用方若已不匹配当前在恢复的代次，直接拒掉，绝不把重试误当成针对另一个代次的请求
                     if build and self._build(gen) != build:
                         raise CoordinatorConflict
                     self.ready = False
@@ -1206,7 +1212,7 @@ class Coordinator:
                 raise CoordinatorUnready from exc
 
     def catch_up(self, build):
-        """Replay only committed events since the pinned snapshot."""
+        """仅重放自当前快照基准点以来已经落盘提交的事件，使目标代次追平最新事件序号。"""
         if build.wire:
             with PublishLock(self.log.directory):
                 self._check(build)
@@ -1234,7 +1240,7 @@ class Coordinator:
         return max(0, through)
 
     async def load(self, build, source):
-        """Resume a full traversal only if every already acknowledged part matches."""
+        """全量拉取源数据并分片上传；断点续传时前序已确认分片的 SHA-256 必须逐一吻合，否则报错。"""
         from .docs import KINDS, source_parts
 
         counts = [0, 0, 0]
@@ -1273,7 +1279,7 @@ class Coordinator:
         return counts
 
     def rollback(self, build, *, counts):
-        """A freshly loaded historical snapshot must never reuse an active revision."""
+        """发布重新装载的历史快照，并把历史上所有已确认墓碑补发成 delete 事件，防止旧曲目复活。"""
         if self.log.receipts(build.generation, "publish"):
             raise CoordinatorConflict
         staged = self.log.manifest(build.generation)

@@ -1,4 +1,8 @@
-"""Strict, bounded HTTP/1.1 client for the two private Linux sockets."""
+"""面向 query.sock / admin.sock 两个私有 Unix Socket 的严格 HTTP/1.1 客户端池。
+
+强制校验对端 SO_PEERCRED UID、禁止任何疑似凭据/JWT/Cookie 字符串穿过线协议、
+按冻结 JSON Schema 校验全部请求与响应 DTO，并用 ContextVar 追踪每次 check 验证过的引用。
+"""
 
 import json
 import os
@@ -40,7 +44,7 @@ ENCODED_KEY = re.compile(
 
 
 def has_credentials(text):
-    """Basic requires a base64 colon at one of the three byte offsets in a quartet."""
+    """检测文本中是否夹带凭据、JWT、Subsonic 认证参数或 Basic Base64（校验三种对齐偏移的冒号位）。"""
     if PRIVATE.search(text):
         return True
     if any(len(match[1]) % 4 != 1 and BASE64_COLON.match(match[1]) for match in BASIC.finditer(text)):
@@ -59,7 +63,7 @@ def require(condition):
 
 
 def validate(value, spec):
-    """Validate the subset of JSON Schema used by the frozen DTOs."""
+    """按冻结 DTO 使用的 JSON Schema 子集做严格递归校验，并叠加跨字段语义不变量检查。"""
     if "$ref" in spec:
         return validate(value, DEFS[spec["$ref"].split("/")[-1]])
     if "anyOf" in spec:
@@ -131,7 +135,7 @@ def validate(value, spec):
 
 
 def canonical(value, spec):
-    """Reorder a validated DTO recursively, omitting only declared defaults."""
+    """按 Schema 属性顺序规范化 DTO 并省去等于默认值的可选字段，保证跨语言序列化哈希一致。"""
     if "$ref" in spec:
         spec = DEFS[spec["$ref"].split("/")[-1]]
     if "anyOf" in spec:
@@ -181,6 +185,7 @@ class Busy(ValueError):
 
 
 def receive(sock, end):
+    """在截止时间前手写解析单条 HTTP/1.1 响应：限头 8 KiB、体 512 KiB、禁 chunked/压缩与重复 JSON 键。"""
     def read():
         sock.settimeout(remaining(end))
         chunk = sock.recv(65536)
@@ -218,6 +223,7 @@ def receive(sock, end):
 
 
 class Pool:
+    """私有 Unix Socket 连接池（admin 最多 2 并发/5s 上限，query 最多 8 并发/100ms 上限，最多复用 4 条空闲连接）。"""
     def __init__(self, path, admin=False):
         self.path = str(Path(path).with_name("admin.sock") if admin else path)
         self.admin = admin

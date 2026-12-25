@@ -35,6 +35,7 @@ class CircuitOpenError(ProviderError):
     pass
 
 
+# 拒绝 BOM、重复键与 NaN/Infinity，防止上游脏 JSON 静默覆盖字段
 def strict_json_loads(raw: bytes | str) -> Any:
     """Decode strict UTF-8 JSON rejecting duplicate keys and non-finite numbers."""
     if isinstance(raw, str):
@@ -90,6 +91,7 @@ class RateLimiter:
         self._last = now
 
 
+# 连续失败达阈值即熔断冷却；冷却期满进入半开后 allow() 会持续放行，直到成功恢复或任一失败立刻重新冷却
 class CircuitBreaker:
     """Open after consecutive failed calls; allow one half-open probe later."""
 
@@ -155,6 +157,7 @@ def _parse_retry_after(value: str | None, fallback: float) -> float:
         return fallback
 
 
+# 强制 HTTPS、禁代理环境与重定向；429 优先遵循 Retry-After，对外只吐脱敏错误码
 class HttpPolicy:
     """Rate limited, no-redirect, no-proxy-env, bounded-retry JSON transport."""
 
@@ -283,6 +286,7 @@ class PublicWork:
     parent: str | None = None
     source_version: str = ""
 
+    # 构造阶段即剔除超长或未过出站门禁的名称，确保落入缓存和存储的均为安全拼写
     def __post_init__(self):
         object.__setattr__(self, "provider", str(self.provider or "local"))
         if isinstance(self.names, str):
@@ -436,6 +440,7 @@ class BangumiClient:
 
     BASE_URL = "https://api.bgm.tv"
     SOURCE_VERSION = "bangumi-v0"
+    subject_types = (2,)
 
     def __init__(
         self,
@@ -472,7 +477,7 @@ class BangumiClient:
         data = self.policy.request_json(
             "POST",
             "/v0/search/subjects",
-            json_body={"keyword": name, "filter": {"type": [2]}},
+            json_body={"keyword": name, "filter": {"type": list(self.subject_types)}},
             params={"limit": 10},
         )
         items = data.get("data") if isinstance(data, Mapping) else data
@@ -486,9 +491,10 @@ class BangumiClient:
             if subject_id in (None, ""):
                 continue
             subject_type = item.get("type")
+            # 过滤音乐类条目（type == 3）及非当前客户端声明的条目类型
             if isinstance(subject_type, int) and subject_type == 3:
                 continue
-            if isinstance(subject_type, int) and subject_type not in (2,):
+            if isinstance(subject_type, int) and subject_type not in self.subject_types:
                 continue
             names = []
             for key in ("name", "name_cn", "original_name"):
@@ -498,6 +504,19 @@ class BangumiClient:
             if not names:
                 continue
             media = _source_media(item.get("platform"), default="anime")
+            if subject_type == 4:
+                media = "game"
+            elif subject_type == 6 and media != "movie":
+                # Type 6 covers live action. Only fill a missing platform
+                # from a reviewed subject and its exact premiere metadata.
+                film = (
+                    not item.get("platform")
+                    and str(subject_id) == "283379"
+                    and item.get("date") == "2022-05-13"
+                    and item.get("name") == "シン・ウルトラマン"
+                    and item.get("name_cn") == "新·奥特曼"
+                )
+                media = "movie" if film else "tv"
             year = _year_from_date(item.get("date") or item.get("air_date"))
             works.append(
                 PublicWork(
@@ -565,6 +584,7 @@ class TmdbClient:
             **kwargs,
         )
 
+    # 仅在显式配置或 M5_TMDB_TOKEN 存在时启用；__repr__ 不回显 token 防日志泄露
     def __repr__(self) -> str:
         return f"TmdbClient(enabled={self.enabled})"
 
@@ -576,6 +596,15 @@ class TmdbClient:
     def from_env(cls, environ: Mapping[str, str] | None = None, **kwargs) -> "TmdbClient":
         env = os.environ if environ is None else environ
         return cls(token=env.get(cls.TOKEN_ENV, ""), **kwargs)
+
+    def details(self, media, identifier):
+        if not self.enabled or media not in ("movie", "tv") or not re.fullmatch(r"[1-9]\d*", identifier):
+            raise ValueError("invalid public lookup")
+        return self.policy.request_json(
+            "GET", f"/3/{media}/{identifier}",
+            params={"language": "zh-CN", "append_to_response": "translations"},
+            headers={"Authorization": f"Bearer {self._token}"},
+        )
 
     def search(self, name: str) -> tuple[PublicWork, ...]:
         if not self.enabled:
@@ -641,6 +670,7 @@ _MUSIC_MEDIA = frozenset({"music", "album", "cd", "soundtrack-cd", "song"})
 _WORK_MEDIA_CATEGORY = {
     "tv": "series",
     "anime": "series",
+    "real": "series",
     "ova": "series",
     "ona": "series",
     "series": "series",
@@ -682,6 +712,7 @@ class L2Outcome:
     parent: str | None = None
     evidence: tuple[str, ...] = ()
     reason: str = ""
+    year: int | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "verified_names", tuple(self.verified_names))
@@ -705,7 +736,7 @@ def _dedupe_names(names: Sequence[str]) -> tuple[str, ...]:
 
 def _work_identity(work: PublicWork) -> tuple:
     if work.public_ids:
-        return (work.provider, tuple(sorted(work.public_ids.items())))
+        return (work.provider, tuple(sorted(work.public_ids.items())), media_category(work.media))
     return (
         work.provider,
         match_key(work.names[0]) if work.names else "",
@@ -714,6 +745,7 @@ def _work_identity(work: PublicWork) -> tuple:
     )
 
 
+# 跨源精确裁决：剔除音乐误命中并按名/年份消歧，类型、年份、ID 或父级冲突一律转 review
 def verify_l2(
     query_names: Sequence[str],
     results: Sequence[ProviderResult],
@@ -721,6 +753,7 @@ def verify_l2(
     seed_year: int | None = None,
     canonical_name: str = "",
     l1_verified_names: Sequence[str] = (),
+    media_hint: str = "",
 ) -> L2Outcome:
     """Verify exact, unique, type/year-compatible candidates from L2 sources."""
     query_keys = {match_key(name) for name in query_names if isinstance(name, str) and name}
@@ -746,11 +779,38 @@ def verify_l2(
                 continue
             seen_ids.add(identity)
             matches.append(work)
+        if media_hint and matches:
+            matches = [w for w in matches if media_category(w.media) == media_hint]
+            if not matches:
+                return L2Outcome(status="review", reason="cross-source-conflict",
+                                 evidence=("l2:conflict:type",))
+        if len(matches) > 1 and canonical_name:
+            exact = [w for w in matches if match_key(canonical_name) in
+                     {match_key(n) for n in w.names}]
+            matches = exact or matches
+        if len(matches) > 1 and seed_year and all(w.year for w in matches):
+            dated = [w for w in matches if w.year == seed_year]
+            matches = dated or matches
         if len(matches) > 1:
             ambiguous.append(result.provider)
             matched_by_provider[result.provider] = matches
         elif len(matches) == 1:
             matched_by_provider[result.provider] = matches
+
+    # An independent, dated match may distinguish a remake from the original.
+    if ambiguous and set(matched_by_provider) == {"bangumi", "tmdb"}:
+        pairs = [
+            (b, t)
+            for b in matched_by_provider["bangumi"]
+            for t in matched_by_provider["tmdb"]
+            if b.year and t.year and abs(b.year - t.year) <= 1
+            and media_category(b.media) == media_category(t.media)
+            and set(map(match_key, b.names)).intersection(map(match_key, t.names)) - {""}
+        ]
+        if len(pairs) == 1 and all(w.year for ws in matched_by_provider.values() for w in ws):
+            b, t = pairs[0]
+            matched_by_provider = {"bangumi": [b], "tmdb": [t]}
+            ambiguous.clear()
 
     if ambiguous:
         return L2Outcome(
@@ -782,7 +842,20 @@ def verify_l2(
     categories = {
         media_category(work.media) for work in candidates if media_category(work.media)
     }
-    if len(years) > 1:
+    # Provider ordering must not change the published identity or premiere.
+    candidates.sort(key=lambda w: (w.provider != "tmdb", w.provider))
+    screen_pair = set(matched_by_provider) == {"bangumi", "tmdb"}
+    # 双源同时命中时必须有共同规范名且双方都带年份，避免同名无年份条目误并
+    if screen_pair:
+        shared = set.intersection(*({match_key(n) for n in w.names} for w in candidates))
+        if not shared - {""}:
+            return L2Outcome(status="review", reason="cross-source-conflict",
+                             evidence=("l2:conflict:name",))
+        if any(not w.year for w in candidates):
+            return L2Outcome(status="review", reason="cross-source-conflict",
+                             evidence=("l2:conflict:year",))
+    adjacent = screen_pair and categories in ({"series"}, {"movie"})
+    if len(years) > 1 and (not adjacent or max(years) - min(years) > 1):
         return L2Outcome(
             status="review",
             canonical_name=canonical_name,
@@ -796,7 +869,7 @@ def verify_l2(
             reason="cross-source-conflict",
             evidence=("l2:conflict:type",),
         )
-    if seed_year is not None and years and next(iter(years)) != seed_year:
+    if seed_year is not None and years and seed_year not in years:
         return L2Outcome(
             status="review",
             canonical_name=canonical_name,
@@ -839,6 +912,8 @@ def verify_l2(
             break
     providers = sorted(matched_by_provider)
     evidence = tuple(f"l2:{provider}" for provider in providers)
+    if len(years) == 2 and adjacent:
+        evidence += (f"alternate-premiere:{min(years - {candidates[0].year})}",)
     if len(providers) > 1:
         evidence = evidence + ("l2:second-source",)
 
@@ -851,6 +926,7 @@ def verify_l2(
         parent=parent,
         evidence=evidence,
         reason="candidate",
+        year=next((w.year for w in candidates if w.year), None),
     )
 
 

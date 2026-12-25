@@ -1,4 +1,9 @@
-"""Incremental affected-album queue with merge, deletion cancel and CAS rebuild."""
+"""受影响专辑增量队列：支持同键合并、删除取消与构建后 CAS 过期重建判定。
+
+消费来自轮询器的各类事件（CandidatePlan / StagedDelta / AlbumSeed / AlbumEvent），
+同一专辑的多次更新原地合并；一旦删除或取消授权立即撤单并推进 deletion_version，
+构建结束时通过 recheck/complete 比对 member_digest 与 source_rev 识别中途漂移。
+"""
 
 from __future__ import annotations
 
@@ -171,7 +176,7 @@ def _extract(item):
 
 
 class RolloutQueue:
-    """Durable-shaped in-memory queue with key merge and deletion tombstones."""
+    """线程安全的内存受影响专辑任务队列，维护待处理键与删除墓碑版本号。"""
 
     def __init__(self):
         self._lock = threading.RLock()
@@ -381,6 +386,7 @@ class RolloutQueue:
         source_rev: str = "",
         seed: AlbumSeed | None = None,
     ) -> str:
+        """构建完成前的 CAS 复核：若期间被删/去权则取消，若成员或源版本漂移则标 stale 触发重建。"""
         key = str(key)
         with self._lock:
             task = self._tasks.get(key)

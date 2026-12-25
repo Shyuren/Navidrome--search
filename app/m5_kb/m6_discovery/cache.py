@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+# M6 公开作品发现的持久化去重缓存（SQLite WAL + 行级租约）。
+# 用 8 列版本复合主键隔离不同规则/词典/数据源/模型的结果；同一键在途期间通过 lease_owner +
+# lease_expires_at 避免并发重复打外部站，网络错误落带 retry_at 的短期错误态，失败不覆盖终态结果。
 import json
 import sqlite3
 import threading
@@ -17,7 +20,7 @@ from .l1 import DEFAULT_LEXICON, canonical_name_digest
 from .l2 import ProviderError
 from .l3 import schema_version
 
-DEFAULT_RULE_VERSION = "m6-l1-v1"
+DEFAULT_RULE_VERSION = "m6-l1-v3"
 DEFAULT_SOURCE_VERSION = "v1"
 DEFAULT_LEASE_TTL = 30.0
 DEFAULT_RETRY_AFTER = 5.0
@@ -93,6 +96,8 @@ def make_cache_key(
         key_model = ""
         key_prompt = ""
     elif layer_name == "l3":
+        # L3 提案只跟清洗后的公开名、模型和 prompt/schema 绑定，不绑 L2 数据源版本；
+        # 因为下游拿到 L3 提案后仍必须重新走 L2 核验，L2 升级时自然会重查 L2
         # L3 proposals depend on the cleaned name, model and prompt/schema, not
         # on L2 source data version; reverification always re-resolves L2.
         source_version = ""
@@ -408,6 +413,7 @@ class DiscoveryCache:
                 (outcome, encoded, reason, now, *key.as_tuple(), owner),
             )
             if cursor.rowcount != 1:
+                # 租约已被超时抢占或释放时拒绝覆盖行，防止慢请求回写把新结果盖掉
                 raise LeaseLost("lease_lost")
 
     def complete_error(
@@ -426,6 +432,7 @@ class DiscoveryCache:
                 (ERROR_OUTCOME, reason, float(retry_at), now, *key.as_tuple(), owner),
             )
             if cursor.rowcount != 1:
+                # 租约已被超时抢占或释放时拒绝覆盖行，防止慢请求回写把新结果盖掉
                 raise LeaseLost("lease_lost")
 
     def get_or_fetch(
@@ -490,6 +497,7 @@ class DiscoveryCache:
                 retry_at=retry_at,
             )
         except BaseException:
+            # 非 ProviderError（如取消或本地逻辑异常）不写错误缓存，只释放租约让下次立即重试
             self.release_lease(key, owner)
             raise
 

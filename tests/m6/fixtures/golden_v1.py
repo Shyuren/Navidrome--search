@@ -72,7 +72,7 @@ L1_STRIP_POSITIVE_GOLDEN = (
     ("假面骑士时王 卷盘包装", "假面骑士时王", "zi_o"),
     ("ジオウ サウンドトラック", "ジオウ", "zi_o"),
     ("Zi-O CD-BOX", "Zi-O", "zi_o"),
-    ("奥特曼 1996 主题曲 OST", "奥特曼 1996 主题曲", "ultraman"),
+    ("奥特曼 1996 主题曲 OST", "奥特曼 1996", "ultraman"),
 )
 
 L1_EMPTY_SHELLS_GOLDEN = (
@@ -89,7 +89,7 @@ L1_NEGATIVE_ALBUMS_GOLDEN = (
     {"raw": "合成夜曲", "reason": "ordinary-pop"},
     {"raw": "CD-BOX", "reason": "empty-shell"},
     {"raw": "Ultraman", "reason": "series-root-only"},
-    {"raw": "合成原声带", "reason": "no-series-root"},
+    {"raw": "合成 BEST", "reason": "ordinary-pop"},
     {"raw": "奥特曼 多作品拼盘", "reason": "compilation"},
     {"raw": "假面骑士 翻唱集", "reason": "cover"},
     {"raw": "时王 同名流行专辑", "reason": "ambiguous-pop"},

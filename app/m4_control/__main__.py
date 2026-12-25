@@ -1,4 +1,8 @@
-"""Run the Python owner. Bootstrap is a separate, explicit provisioning step."""
+"""M4 控制面 owner 守护进程入口。
+
+启动 owner.sock IPC 服务、定时广播健康快照、响应 SIGHUP 热切配置，并在启用增量时托管
+后台 delta 任务；首次初始化目录与协调器绑定必须显式传 `bootstrap` 子命令完成。
+"""
 
 import asyncio
 import os

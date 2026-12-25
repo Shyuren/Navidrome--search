@@ -1,4 +1,9 @@
-"""Private bindings v1. Batch results follow input order, including misses."""
+"""私有歌曲-作品绑定库（bindings.db）读写与文档增强投影逻辑。
+
+每条绑定由 (instance, library, song, base_doc_sha256, kb_version) 五元组精确锚定：
+读出时必须用当前公开 KB 重新推算预期投影并逐字节比对，防止私有库被篡改或与 KB 版本漂移；
+批量 lookup 严格保持输入顺序（未命中补空 Projection）。
+"""
 
 import json
 import os
@@ -76,7 +81,7 @@ def projection_key(instance, doc, kb_version):
 
 
 def export_aliases(kb):
-    """Streaming dictionary v1 in UTF-8 order. Includes original display forms."""
+    """按 UTF-8 字典序流式导出人物与作品的检索别名及原始展示名，供外部词典构建使用。"""
     sql = """SELECT form,norm,kind,entity_id,priority,locale,raw,ambiguous FROM alias
         WHERE kind IN ('person','work') ORDER BY form,norm,kind,entity_id,priority,locale,raw"""
     for row in kb.execute(sql):
@@ -135,7 +140,7 @@ def project_match(kb, result):
 
 
 def merge_album_projection(kb, result, album_works):
-    """Supplement a base match's works without replacing its credits."""
+    """在不改动基础 E1 匹配产出的 credits 前提下，把受控的专辑级作品边合并进投影。"""
     combined = list(result.works)
     existing = {(uid, rel) for uid, rel, _, _ in result.works}
     for uid, rel, confidence in album_works:
@@ -158,7 +163,7 @@ class Bindings:
         self.version = kb.execute("SELECT value FROM meta WHERE key='kb_version'").fetchone()[0]
         path = Path(path)
         if readonly:
-            # Private bindings can change in place. Keep SQLite's change detection active.
+            # 私有绑定库允许原地更新，这里不能加 immutable=1，必须保留 SQLite 的变更感知
             self.db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
             self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA query_only=ON")
@@ -233,7 +238,7 @@ class Bindings:
         )
 
     def update(self, instance, rows, *, deletes=(), replace_all=False):
-        """Atomically replace (base Doc, Song) pairs and remove (library, song) keys."""
+        """在单事务内原子写入 (base Doc, Song) 匹配绑定，并清理已删除或未授权的曲目键。"""
         with self.db:
             if replace_all:
                 self.db.execute("DELETE FROM binding WHERE instance=?", (instance,))
@@ -273,7 +278,7 @@ class Bindings:
             return None
         if not album_version_eligible(song):
             return None
-        # Preserve any strong E1 work edge (and its exact confidence/credits).
+        # 已有强 E1 录音级作品边时绝不叠加或覆盖专辑级作品边，保留原有精确置信度与 credits
         if result.works:
             return None
         if result.rid:
@@ -294,11 +299,10 @@ class Bindings:
         return wid, relation, score
 
     def update_with_album(self, instance, rows):
-        """Atomically write E1 matches supplemented by controlled album works.
+        """原子写入 E1 录音匹配并按规则补充受控专辑级 OST 作品边。
 
-        Each row is ``(base Doc, Song, AlbumDecision[, library])``.  Authorization,
-        version, E1 strong matches, deny/pin rules and credits are rechecked per
-        song; only works are ever added, never recordings, people or credits.
+        逐首复核授权、版本、已有强 E1 边以及 override_rule 的 deny/pin 限制；
+        专辑级绑定只允许补充 works，绝不改动录音、人物或 credits。
         """
         with self.db:
             rows = iter(rows)
@@ -340,7 +344,7 @@ class Bindings:
                 yield doc, song, result
 
     def record_coverage(self, instance):
-        """Record private publication statistics once, after all incremental batches."""
+        """全部增量批次完成后一次性记录本轮私有绑定覆盖率与抽样准确率快照。"""
         with self.db:
             self.db.execute(
                 """INSERT INTO coverage
@@ -430,7 +434,7 @@ class Bindings:
         ]
 
     def lookup_work_refs(self, source_instance, library, song_id, base_digest, kb_version=None):
-        """Return the same work refs read by the Rust five-column lookup."""
+        """按与 Rust 侧一致的五列复合键查询已核验的 WorkRef 列表。"""
         key = ProjectionKey(
             source_instance,
             str(library),

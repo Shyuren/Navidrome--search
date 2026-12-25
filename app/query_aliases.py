@@ -1,4 +1,8 @@
-"""Small, atomically replaced query dictionaries, independent of metadata sync."""
+"""查询期热重载别名词典与目录建库期的别名绑定逻辑。
+
+内建 aliases.json / work_aliases.json 和可选自定义词典独立于元数据同步周期，
+通过文件 mtime/inode/size 检测变化并在锁内原子替换内存表，坏文件时保留上份快照。
+"""
 
 import json
 import threading
@@ -10,6 +14,11 @@ KINDS = ("artists", "albums", "songs")
 
 
 def load_groups(paths):
+    """加载并合并多份别名 JSON，按实体类型隔离并过滤不安全词条。
+
+    artists/albums/songs 组为双向等价别名（多文件追加合并）；
+    song_queries 为单向“作品/梗名 -> 核心歌名”映射（最多 3 条，自定义文件覆盖内置同触发词）。
+    """
     from app.m4_sync.isolation import safe
 
     groups = {kind: {} for kind in (*KINDS, "song_queries")}
@@ -33,8 +42,8 @@ def load_groups(paths):
                     if (len(canonical) > 256 or not 1 <= len(alternatives) <= 3
                             or any(len(name) > 256 for name in alternatives)):
                         raise ValueError("Song queries require 1-3 bounded core titles")
-                    # A custom rule replaces the same trigger, keeping its fan-out
-                    # bounded. Existing bidirectional groups still append aliases.
+                    # 自定义文件命中相同触发词时直接覆盖，控制单向扩词扇出上限；
+                    # 普通双向分组仍保留追加合并语义
                     groups[kind][canonical.strip()] = list(dict.fromkeys(
                         name.strip() for name in alternatives))
                 else:
@@ -44,6 +53,7 @@ def load_groups(paths):
 
 
 def _lookup(groups):
+    """展开所有触发词的简繁/拼音/首字母变体，构建查询期 O(1) 倒排表。"""
     lookup = {group: {} for group in KINDS}
 
     def add(group, trigger, candidates):
@@ -57,17 +67,16 @@ def _lookup(groups):
             for name in names:
                 add(group, name, names)
     for trigger, targets in groups["song_queries"].items():
-        # Register only the work/meme spelling. Targets never point back to a
-        # work, and are not recursively expanded into unrelated rules.
+        # 单向作品/梗名规则：只登记触发词，目标歌名绝不反指回作品名，也不做递归二次展开
         add("songs", trigger, targets)
     return lookup
 
 
 def bind_catalog_aliases(connection, catalog_version, custom_path=None, verified=()):
-    """Bind dictionary proposals only after reconciling actual catalog names.
+    """在目录对账后把别名词典落地到 SQLite，只绑定能唯一对应到真实曲库实体的条目。
 
-    Ambiguous same-name IDs stay pending. Work/meme entries remain directional;
-    none of these proposals changes an entity's own name-to-lexeme references.
+    同名歧义（命中多个 ID）或曲库中不存在的词条写入 alias_pending 留痕而不强绑；
+    作品/梗名保持单向，且任何别名绑定都不改动实体本身的原名 lexeme 引用。
     """
     from app.catalog_schema import MAX_FORM_LENGTH, MAX_FORMS_PER_NAME, NORMALIZER_VERSION
 
@@ -129,6 +138,7 @@ def bind_catalog_aliases(connection, catalog_version, custom_path=None, verified
 
 
 class QueryAliases:
+    """线程安全的查询期别名展开器，按需检测词典文件变更并整体替换内存映射。"""
     def __init__(self, custom_path=None, *, builtin_path=None, builtin_queries_path=None):
         self.builtin_path = builtin_path or Path(__file__).with_name("aliases.json")
         self.builtin_queries_path = builtin_queries_path or (
@@ -139,8 +149,7 @@ class QueryAliases:
         self._lookup = {kind: {} for kind in KINDS}
 
     def expand_by_kind(self, query, *, kind=None, limit=8):
-        # Stat only the small dictionaries per query. Include inode/size so atomic
-        # replacements and coarse timestamp filesystems are handled as well.
+        # 每次查询只 stat 几个小文件；把 inode 和 size 也纳入指纹，避免原子替换或粗粒度 mtime 漏检
         with self._lock:
             builtin_paths = [self.builtin_path]
             if self.builtin_queries_path:
@@ -157,10 +166,9 @@ class QueryAliases:
                 try:
                     lookup = _lookup(load_groups(paths))
                 except (OSError, ValueError, UnicodeError):
-                    # Keep the last complete snapshot, including on partial writes.
-                    # Retry only when mtime changes; no user text or paths logged.
+                    # 遇到半写入或损坏 JSON 时保留上份完整快照，等下次文件变化再重试；不记路径与用户文本
                     if self._stamp is None:
-                        # A missing custom file must not disable built-in aliases.
+                        # 自定义文件缺失不能把内置词典一起拖垮
                         try:
                             self._lookup = _lookup(load_groups(builtin_paths))
                         except (OSError, ValueError, UnicodeError):
@@ -170,7 +178,7 @@ class QueryAliases:
                 self._stamp = stamp
             normalized = _normalize(query)
             keys = (normalized, normalized.replace(" ", ""))
-            # Native songs can also search songs by translated artist/album.
+            # 网页端查 songs 时允许用歌手/专辑的中文别名扩词，再交由下游展开到单曲
             kinds = KINDS if kind in (None, "songs") else (kind,)
             return {
                 group: list(dict.fromkeys(name for key in keys

@@ -132,13 +132,48 @@ fn alignment(row: &Row, proof: &[u64], required: &[Span]) -> Alignment {
     }
     opt.pop().unwrap()
 }
-pub(crate) fn provisional(row: &Row, required: &[Span]) -> (i32, bool) {
+fn has_intent(row: &Row, align: &Alignment, required: &[Span], intent: Option<Version>) -> bool {
+    intent.is_some_and(|v| row.versions.contains(&v))
+        || (align.coverage == required.iter().map(|(a, b)| b - a).sum::<usize>()
+            && align.items.iter().any(|&i| {
+                let e = &row.hit.evidence[i];
+                e.role == Role::Album && e.related.is_some()
+            }))
+}
+
+fn version_adjustment(row: &Row, intent: bool) -> i32 {
+    let mut points = 0;
+    if row.doc.key.kind == Kind::Song && !intent {
+        points -= row
+            .versions
+            .iter()
+            .map(|v| match v {
+                Version::Live => 22,
+                Version::Instrumental => 45,
+                Version::Cover => 30,
+                Version::Remix => 20,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if row.versions == [Version::Studio] {
+            points += 18
+        }
+    }
+    points
+}
+
+pub(crate) fn provisional(row: &Row, required: &[Span], intent: Option<Version>) -> (i32, bool) {
     let a = alignment(
         row,
         &(0..row.points.len() as u64).collect::<Vec<_>>(),
         required,
     );
-    (a.tier * 10000 + a.points, a.tier == 3)
+    // Edge hydrates a bounded prefix. Apply the same version preference here
+    // so a page boundary cannot strand better versions behind live takes.
+    // Rank recomputes intent using only caller-approved evidence.
+    let adjustment = version_adjustment(row, has_intent(row, &a, required, intent));
+    (a.tier * 10000 + a.points + adjustment, a.tier == 3)
 }
 pub(crate) fn high(row: &Row, required: &[Span]) -> bool {
     alignment(
@@ -250,9 +285,8 @@ fn score<'a>(
     }
     let selected = || align.items.iter().map(|&i| &ev[i]);
     let complete = align.coverage == ctx.required.iter().map(|(a, b)| b - a).sum::<usize>();
-    let album = complete && selected().any(|e| e.role == Role::Album && e.related.is_some());
     let explicit = ctx.intent.is_some_and(|v| row.versions.contains(&v));
-    let intent = explicit || album;
+    let intent = has_intent(row, &align, &ctx.required, ctx.intent);
     let mut points = align.points;
     let fields: HashSet<_> = selected()
         .filter_map(|e| match e.role {
@@ -273,23 +307,7 @@ fn score<'a>(
             }
         }
     }
-    if doc.key.kind == Kind::Song && !intent {
-        points -= row
-            .versions
-            .iter()
-            .map(|v| match v {
-                Version::Live => 22,
-                Version::Instrumental => 45,
-                Version::Cover => 30,
-                Version::Remix => 20,
-                _ => 0,
-            })
-            .max()
-            .unwrap_or(0);
-        if row.versions == [Version::Studio] {
-            points += 18
-        }
-    }
+    points += version_adjustment(row, intent);
     let allowed = || a.proof.iter().map(|&i| &ev[i as usize]);
     let mut artists = vec![];
     let mut verified = a.primary_complete;

@@ -14,9 +14,11 @@ from app import indexer as module
 from app.config import Settings
 from app.index_db import IndexWriter
 from app.indexer import IndexerError, SearchIndexer
+from tests import test_indexer
 from tests.index_helpers import seed_index
-from tests.test_indexer import library as library  # noqa: PLC0414 -- expose the shared pytest fixture
 from tests.test_proxy import client_for, reply, subsonic
+
+library = test_indexer.library
 
 
 @pytest.fixture

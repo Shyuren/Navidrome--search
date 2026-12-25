@@ -1,4 +1,9 @@
-"""Relevance and recording folding over authorized search candidates."""
+"""对已通过权限校验的候选集做相关性重排和同录音折叠。
+
+输入是 recall 阶段产出的 CandidateSet 以及调用者可见的 authorized_ids，
+这里严格按调用者有权的 library 重新过滤证据并打分，避免把未授权曲库里的
+歌手/专辑关联带入排序，最后对同录音（MBID/ISRC + 时长一致）做去重折叠。
+"""
 
 from __future__ import annotations
 
@@ -35,6 +40,11 @@ def _mask(span):
 
 
 def _evidence_valid(hit, item, *, metadata=False):
+    """校验单条命中证据的结构与曲库归属是否合法。
+
+    非歌手实体如果带了 library_id，证据曲库必须与实体曲库一致；关联边（relation_id 非空）
+    必须明确携带 library_id，防止跨曲库拼凑出不存在的“歌手-歌曲”组合。
+    """
     if item.library_id is not None and (item.library_id <= 0 or (
         hit.kind != "artist" and hit.library_id is not None and item.library_id != hit.library_id
     )):
@@ -49,6 +59,7 @@ def _evidence_valid(hit, item, *, metadata=False):
 
 
 def _confidence(selected, complete):
+    """根据选中证据的匹配强度与覆盖完整性分档（-1 表示仅靠作词/低置信关联，直接剔除）。"""
     matches = [item for item in selected if item.field != "version"]
     if not matches or all(item.role == "writer" for item in matches):
         return -1
@@ -62,8 +73,12 @@ def _confidence(selected, complete):
 
 
 def _alignment(kind, evidence, required):
-    # First select the strongest proof per span. Then choose nonoverlapping spans
-    # to avoid adding a whole-name match to matches for pieces of that name.
+    """用带权区间 DP 在查询字符跨度上挑选互不重叠的最强证据组合。
+
+    先按 span 只留最高分证据，再找不重叠子集：这样“整名命中”不会和它的“子串命中”
+    叠加刷分，优先级依次为：覆盖必要跨度最多 > 置信分档更高 > 证据总分更高。
+    """
+    # 先对同一 span 去重只留最强证明，再做不重叠区间 DP，防止整名与子片段重复叠加计分
     strongest = {}
     for item in evidence:
         mask = _mask(item.span)
@@ -90,6 +105,7 @@ def _alignment(kind, evidence, required):
 
 
 def _version_features(hit):
+    """提取曲目基础名（剥离尾部的 Live/伴奏/Remix 等括号或短横后缀）及版本标签。"""
     tags = frozenset(_normalize(tag) for tag in hit.version_tags)
     base = _simplified(hit.name)
     suffix = _VERSION_SUFFIX.search(base)
@@ -131,6 +147,7 @@ class _Scored:
         return self.artists, self.base, self.versions
 
     def compatible(self, other):
+        """判断两条同录音候选的时长与强 ID 是否兼容；无时长或强 ID 冲突时不折叠。"""
         if self.duration is None or other.duration is None:
             return False
         if ((self.mbid and other.mbid and self.mbid != other.mbid)
@@ -141,6 +158,7 @@ class _Scored:
 
 
 def _score(hit, candidates, allowed, required, check):
+    """按曲库隔离评估单个候选，取调用者可见曲库中的最高分作为该实体的最终得分。"""
     by_library = defaultdict(list)
     for item in hit.evidence:
         check()
@@ -161,8 +179,10 @@ def _score(hit, candidates, allowed, required, check):
         album_intent = complete and any(item.field == "album" and item.relation_id
                                         for item in selected)
         version_intent = candidates.version_intent
+        # 只有用户明确搜了某版本（如 live/伴奏）或命中了专辑意图时，才豁免版本罚分与折叠
         intent = int(bool(version_intent and version_intent in versions or album_intent))
         if complete and len(fields - {"version"}) > 1:
+            # 多字段联合覆盖完整查询（如 歌手+歌名）给予额外加分
             points += 45
             if "title" in fields:
                 points += 35 if main_lead else 28 if "album" in fields else 0
@@ -179,7 +199,9 @@ def _score(hit, candidates, allowed, required, check):
         release = hit.release
         if (artists and release and release.library_id == library
                 and _evidence_valid(hit, release, metadata=True) and allowed(hit, release)):
+            # 归属同一主歌手完整正式专辑的曲目微弱优先于零散合辑/单曲
             points += 10
+        # 只有当本曲库完整核验出全部主歌手时才允许参与同录音折叠，防合作曲被误折进独唱版
         family_artists = artists if hit.main_artists_complete and len(artists) == len(hit.main_artists) else ()
         scored = _Scored(
             EntityRef(hit.kind, hit.entity_id), intent, tier, points, base, versions, family_artists,
@@ -193,6 +215,11 @@ def _score(hit, candidates, allowed, required, check):
 
 
 def _fold(scored, check):
+    """对同主歌手、同基础歌名且同版本类别的歌曲去重。
+
+    有 Recording MBID 或 ISRC 且时长容差在 2 秒/2% 以内时直接折叠，只保留排在最前的一首；
+    缺少强录音 ID 时不敢硬删，仅对后续重复曲目轻微扣分（最多扣 8 分）避免霸屏。
+    """
     groups = defaultdict(list)
     survivors = []
     folded = 0
@@ -228,7 +255,11 @@ def rank_ids(
     evidence_allowed: Callable[[CandidateHit, MatchEvidence], bool],
     budget: QueryBudget | None = None,
 ) -> RankedSet:
-    """Re-score caller-visible IDs with caller-proven evidence and fold authorized recordings."""
+    """在 20ms 本地重排预算内，用调用者可见证据重算分数并折叠重复录音。
+
+    超时时返回空 RankedSet 并置 truncated=True，让上层决定按召回顺序或回源兜底，
+    绝不阻塞查询主线程。
+    """
     query_budget = budget if budget is not None else QueryBudget()
     query_budget.check_cancelled()
     if not candidates.hits or not authorized_ids:

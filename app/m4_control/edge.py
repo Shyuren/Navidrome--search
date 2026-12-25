@@ -1,4 +1,9 @@
-"""ASGI worker. Pre-open both read paths and fence response start synchronously."""
+"""M4 Edge ASGI 工作进程入口：预热双后端读路径，并在发出响应头前同步过控制面提交围栏。
+
+Edge 进程本身无写权限，通过长连 watch 接收控制面最新路由快照；所有搜索请求在真正向
+客户端发送 http.response.start 前，必须建立 commit 连接让控制面复核代次与已查引用，
+若期间发生切代或删除则立刻改回 503，防止把过期数据发出去。
+"""
 
 import asyncio
 import json
@@ -19,6 +24,7 @@ from .ipc import Client, peer
 
 @asynccontextmanager
 async def commit(packet):
+    """在发送 HTTP 响应头期间持有一条控制面 commit 连接，借此钉住共享提交围栏。"""
     reader, writer = await asyncio.open_unix_connection(os.environ["M4_CONTROL_SOCKET"], limit=1024)
     try:
         peer(writer.get_extra_info("socket"), int(os.environ["M4_CONTROL_UID"]))
@@ -44,6 +50,7 @@ async def commit(packet):
 
 
 class Edge:
+    """ASGI 包装器：非搜索路径透传给 sqlite 代理，搜索路径按控制面快照路由并加提交围栏。"""
     def __init__(self):
         settings = Settings.from_env()
         self.client = Client()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+# L3 廉价 AI 兜底适配器（默认关闭）：仅在 L1/L2 均未解出且属于疑似 OST 或外文作品语境时触发。
+# 出网前必须再过一次 outbound_name_reason，且仅发送单个已清洗公开名，禁用代理环境与重定向。
 import os
 import time
 from collections.abc import Mapping
@@ -101,6 +103,7 @@ def l3_eligible(l1: L1Result) -> bool:
     if not l1.ok:
         return False
     if l1.requires_proven:
+        # L1 明确要求硬证明（如系列合辑/易混淆项）的专辑禁止交给 AI 猜测
         return False
     if l1.ost_like:
         return True
@@ -180,6 +183,7 @@ class L3Adapter:
             raise ProviderError("l3_network") from None
         status = response.status_code
         if 300 <= status < 400:
+            # 禁止自动跟随重定向，避免认证头或端点跳离 M6_AI_APPROVED_ENDPOINTS 白名单
             raise ProviderError("l3_redirect")
         if status == 429:
             raise ProviderError("l3_http_429")

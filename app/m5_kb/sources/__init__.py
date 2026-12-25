@@ -1,10 +1,14 @@
-"""Adapters for field-approved JSON responses and explicit licensed relation dumps."""
+"""公开外部数据源（MusicBrainz / TMDB / VGMdb / Bangumi）及授权 dump 的事实适配器。
+
+只消费 seed 白名单允许的字段，把不同站点的 JSON 统一转换成带来源、修订号、许可证与
+字段摘要的规范事实记录，供 m5_kb.build 离线写入 proof 表。
+"""
 
 import re
 
 from .cache import check, digest
 
-# First set is required. Optional fields are never silently promoted to evidence.
+# 元组第一项为必填字段，第二项为可选字段；未声明字段直接拒收，避免悄悄升级成证据
 FIELDS = {
     "work": ("id name media", "year parent edition"),
     "person": ("id name", ""),

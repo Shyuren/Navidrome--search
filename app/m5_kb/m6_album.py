@@ -36,10 +36,14 @@ from .m6_contract import (
     FactSet,
     album_decision_qualifies,
 )
+from .m6_discovery.l1 import SOUNDTRACK_TOKENS, match_key, strip_l1_shells
+from .m6_discovery.privacy import outbound_gate_reason
+from .m6_series import HORIZONS, POKEMON, RELEASES, SHIN
 from .match import Song
 from .normalize import keys as name_keys, norm
 
-POLICY_VERSION = "v1"
+# 注意：build.rules_digest() 会对本文件原始字节求哈希，修改本文件会变更 rules_version
+POLICY_VERSION = "v4"
 ALBUM_BIND_REASON = "album-bind"
 
 # Frozen wire enums used by controlled album work references.
@@ -50,14 +54,7 @@ ALBUM_BINDING_RELATION = "ost"
 ALIAS_FORMS = ("norm", "hans", "hant", "pinyin", "hepburn")
 
 CDBOX_TOKENS = frozenset({"cd-box", "cd box"})
-SOUNDTRACK_WRAPPER_TOKENS = {
-    "ost",
-    "original soundtrack",
-    "soundtrack",
-    "电视原声带",
-    "電視原聲帶",
-    "サウンドトラック",
-}
+SOUNDTRACK_WRAPPER_TOKENS = SOUNDTRACK_TOKENS
 
 _AUTHORITATIVE_PREFIXES = (
     "authority:",
@@ -186,30 +183,13 @@ class AlbumBackfillEntry:
 # ---------------------------------------------------------------------------
 
 
-def _unwrap(raw: str):
-    text = raw.strip()
-    tokens = []
-    while True:
-        match = next(
-            (
-                m
-                for m in contract.L1_WRAPPER_RE.finditer(text)
-                if m.start(1) == 0 or m.end() == len(text)
-            ),
-            None,
-        )
-        if not match:
-            return text, tuple(tokens)
-        tokens.append(match.group(1).casefold())
-        text = (text[: match.start()] + text[match.end() :]).strip(" -_:：·・").strip()
-
-
+# 先剔除「主题曲合集」避免误伤，再拦截多作品拼盘、翻唱集、泛流行精选和纯 cd-box 壳
 def classify_album_title(raw: str) -> tuple[str, tuple[str, ...], str | None]:
     """Return ``(core, wrappers, reject_reason)`` for an album title."""
-    core, wrappers = _unwrap(raw)
-    if not core:
+    core, wrappers, _ = strip_l1_shells(raw)
+    if not core or not norm(core):
         return core, wrappers, "empty-shell"
-    if _COMPILATION_RE.search(raw):
+    if _COMPILATION_RE.search(re.sub(r"主[题題][歌曲]合集", "", raw)):
         return core, wrappers, "compilation"
     if _COVER_RE.search(raw):
         return core, wrappers, "cover"
@@ -253,6 +233,7 @@ def _authority_providers(facts):
     }
 
 
+# 传入 kb 时必须解析到唯一真实 identity，否则返空拒绑；无 kb 的离线决策才退回 slug
 def derive_work_id(facts, *, kb=None, work_id=None):
     hints = {v for k, v in facts.public_ids.items() if k in {"wid", "work", "work_id"} and v}
     if work_id:
@@ -292,6 +273,7 @@ def _relation_from_facts(facts: FactSet) -> str:
     return relation
 
 
+# 按冻结权重计分并执行一票否决；仅双源证实存在相差 1 年的备选首映年时放宽年份冲突
 def score_album_fact(
     facts: FactSet,
     seed: AlbumSeed,
@@ -303,18 +285,16 @@ def score_album_fact(
     """Score one candidate FactSet against an album seed using frozen weights."""
     tokens = _folded_tokens(facts)
     folded_set = {folded for _, folded in tokens}
-    core, wrappers, title_reason = classify_album_title(seed.public_title)
+    core, _, title_reason = classify_album_title(seed.public_title)
 
     canonical_name = facts.canonical_name.strip()
     canonical_ok = (
         bool(norm(canonical_name))
         and bool(norm(core))
-        and norm(core) in {norm(n) for n in (canonical_name, *facts.verified_names)}
+        and match_key(core) in {match_key(n) for n in (canonical_name, *facts.verified_names)}
     )
 
-    has_soundtrack_wrapper = any(
-        token.casefold() in SOUNDTRACK_WRAPPER_TOKENS for token in wrappers
-    )
+    has_soundtrack_wrapper = strip_l1_shells(seed.public_title)[2]
     has_release_token = bool(
         folded_set
         & {
@@ -348,7 +328,7 @@ def score_album_fact(
         "canonical_name": ALBUM_SCORE_CANONICAL_NAME if canonical_ok else 0,
         "soundtrack_release": ALBUM_SCORE_SOUNDTRACK_RELEASE if soundtrack_ok else 0,
         "authoritative_type": ALBUM_SCORE_AUTHORITATIVE_TYPE if authoritative_ok else 0,
-        "second_source": ALBUM_SCORE_SECOND_SOURCE if second_ok else 0,
+        "second_source": ALBUM_SCORE_SECOND_SOURCE if second_ok and soundtrack_ok else 0,
     }
     total = sum(components.values())
     required_values = {
@@ -376,7 +356,7 @@ def score_album_fact(
     )
 
     wid = derive_work_id(facts, kb=kb, work_id=work_id)
-    years = {v for v in (seed.year, work_year) if v}
+    years = {work_year} if work_year else set()
     years.update(
         int(value)
         for key, value in facts.public_ids.items()
@@ -387,7 +367,15 @@ def score_album_fact(
         row = kb.execute(
             "SELECT media_type,year,parent_wid FROM work WHERE wid=?", (wid,)
         ).fetchone()
-        if not row or row[0] != media or (facts.parent and facts.parent != row[2]):
+        parent = facts.parent
+        if parent:
+            mapped = kb.execute("SELECT id FROM identity WHERE public_id=?", (parent,)).fetchone()
+            parent = mapped[0] if mapped else parent
+        if not row or row[0] != media or (
+            parent and parent != row[2] and not (row[2] or "").startswith(
+                f"series:{sha256(parent.encode()).hexdigest()[:24]}:"
+            )
+        ):
             wid = ""
         elif row[1]:
             years.add(row[1])
@@ -399,6 +387,11 @@ def score_album_fact(
             wid = ""
     folded_set.update(str(flag).casefold().replace("_", "-") for flag in seed.flags)
     folded_set.add(reason.replace("_", "-"))
+    if seed.year and not (
+        {"l2:tmdb", "l2:bangumi", f"alternate-premiere:{seed.year}"} <= folded_set
+        and len(years) == 1 and abs(next(iter(years)) - seed.year) == 1
+    ):
+        years.add(seed.year)
     year_conflict = len(years) > 1
     public_id_conflict = any(
         marker in folded
@@ -738,6 +731,7 @@ def _reject(album_key: str, reason: str, score: int = 0, evidence=()) -> AlbumDe
     )
 
 
+# 专辑绑定决策入口：先核出站隐私、成员单库归属与 album 边，再查六元组缓存并计分裁决
 def resolve_album(
     facts: FactSet | Sequence[FactSet],
     seed: AlbumSeed,
@@ -760,7 +754,7 @@ def resolve_album(
     applied when the decision is written into bindings.
     """
     album_key = f"{seed.instance}:{seed.library}:{seed.album_id}"
-    egress = seed.egress_reason()
+    egress = outbound_gate_reason(seed)
     if egress is not None:
         return _reject(album_key, egress)
 
@@ -826,6 +820,23 @@ def resolve_album(
     reason = best.veto_reason
     if not reason and any(s.canonical_ok and s.work_id != best.work_id for s in scores[1:]):
         reason = "ambiguous"
+    evidence = best.evidence_ids
+    # 已审定的特例原声碟（地平线 / 新奥特曼）须逐曲核对曲数、艺人集合与唱片编号
+    if not reason and best.work_id in (HORIZONS, SHIN):
+        release = RELEASES.get(seed.public_title)
+        if not release or release[0] != best.work_id:
+            reason = "unverified-release"
+        else:
+            _, count, artists, catalog = release
+            ids = {m.song_id for m in coerced_members}
+            if len(coerced_members) != count or len(ids) != count or "" in ids or any(
+                m.song.artist not in artists or m.song.album != seed.public_title
+                or (m.song.catalog and m.song.catalog != catalog)
+                for m in coerced_members
+            ):
+                reason = "release-mismatch"
+            else:
+                evidence = (*evidence, "reviewed-catalog:" + catalog)
     if not album_decision_qualifies(
         best.total, runner, required_components=best.required_ok, veto=bool(reason)
     ):
@@ -837,7 +848,7 @@ def resolve_album(
             best.work_id,
             best.relation,
             best.total,
-            best.evidence_ids,
+            evidence,
             ALBUM_BIND_REASON,
             CONTRACT_VERSION,
         )
@@ -873,6 +884,7 @@ def _normalize_works(works) -> tuple[dict[str, str | None], str | None]:
     return parents, None
 
 
+# 校验 L4 父子图无多父、自环、悬空与环路，并完整计算每个节点闭包不静默截断
 def validate_series_graph(works, *, limit: int = MAX_SERIES_CLOSURE) -> SeriesValidation:
     """Validate L4 parent links, cycle/dangling/self/multi-parent and closure size."""
     parents, multi = _normalize_works(works)
@@ -1054,6 +1066,9 @@ def alias_ambiguity_report(db) -> AmbiguityReport:
     )
 
 
+_PRIMARY_COLUMNS = (("person", "pid", "name"), ("work", "wid", "title"))
+
+
 def validate_alias_table(db) -> None:
     """Check Rust snapshot alias invariants without touching any private data."""
     rows = db.execute(
@@ -1075,16 +1090,208 @@ def validate_alias_table(db) -> None:
             if not normalized or normalized != norm(str(key)):
                 raise SeriesError("alias-normalization")
             norm_names.add(kind)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person'").fetchone():
+        for kind, uid, title in _PRIMARY_COLUMNS:
+            if db.execute(
+                f"SELECT 1 FROM {kind} WHERE NOT EXISTS (SELECT 1 FROM alias "
+                f"WHERE kind=? AND entity_id={uid} AND form='norm' AND raw={title} AND ambiguous=0) LIMIT 1",
+                (kind,),
+            ).fetchone():
+                raise SeriesError("missing-primary")
     if "work" not in norm_names or "person" not in norm_names:
         # A KB may legitimately contain no person; Rust only requires non-empty names overall.
         if not norm_names:
             raise SeriesError("alias-empty")
 
 
+def _primary_alias(db, kind, uid, title):
+    db.execute(
+        "INSERT INTO alias VALUES(?,?,?,?,?,'norm',0,0)", (kind, uid, "und", title, norm(title))
+    )
+
+
+# 别名消歧：冲突键仅留唯一主名所有者；同名人物不合并，为未覆盖人物补 ID 摘要后缀
+def _prepare_aliases(db):
+    # Preserve distinct credit identities. A shared spelling alone is never
+    # evidence that two public IDs represent the same person.
+    primary = {}
+    for kind, uid, title in _PRIMARY_COLUMNS:
+        for ident, name in db.execute(f"SELECT {uid},{title} FROM {kind}"):
+            primary[kind, ident] = name
+    groups = defaultdict(list)
+    for rowid, kind, ident, form, key, raw in db.execute(
+        "SELECT rowid,kind,entity_id,form,norm,raw FROM alias WHERE kind IN ('work','person')"
+    ):
+        groups[kind, norm(key).replace(" ", "")].append((rowid, ident, form, raw))
+    covered = set()
+    for (kind, _), rows in groups.items():
+        owners = {
+            ident for _, ident, form, raw in rows if form == "norm" and raw == primary[kind, ident]
+        }
+        if len(owners) > 1 and kind == "work":
+            raise SeriesError("ambiguous")
+        if len(owners) == 1:
+            covered.add((kind, next(iter(owners))))
+        if len({row[1] for row in rows}) > 1:
+            db.executemany(
+                "DELETE FROM alias WHERE rowid=?",
+                [
+                    (rowid,)
+                    for rowid, ident, _, _ in rows
+                    if len(owners) != 1 or ident not in owners
+                ],
+            )
+    db.execute("UPDATE alias SET ambiguous=0 WHERE kind IN ('work','person') AND ambiguous=1")
+    for kind, ident in sorted(primary.keys() - covered):
+        title = primary[kind, ident]
+        if kind == "person":
+            title += " (" + sha256(ident.encode()).hexdigest()[:12] + ")"
+            db.execute("UPDATE person SET name=? WHERE pid=?", (title, ident))
+        _primary_alias(db, kind, ident, title)
+
+
+def _work_alias(db, uid, raw, locale):
+    forms = name_keys(raw, locale)
+    if locale == "ja" and raw.startswith("仮面ライダー"):
+        reading = name_keys(raw.replace("仮面", "かめん", 1), "ja")
+        if "hepburn" in reading:
+            forms["hepburn"] = reading["hepburn"]
+    for form, key in forms.items():
+        if key:
+            db.execute(
+                "INSERT OR IGNORE INTO alias VALUES('work',?,?,?,?,?,0,1)",
+                (uid, locale, raw, key, form),
+            )
+
+
+def _enrich_series(db):
+    # Infer only from primary or verified spellings, before ambiguity pruning.
+    names = defaultdict(set)
+    for uid, raw in db.execute(
+        "SELECT entity_id,raw FROM alias WHERE kind='work' AND form='norm' AND priority<=1"
+    ).fetchall():
+        names[uid].add(name_keys(raw)["hans"])
+        locale = "ja" if re.search("[ぁ-ヿ]", raw) else "zh" if re.search("[一-鿿]", raw) else "en"
+        _work_alias(db, uid, raw, locale)
+
+    # Search spellings belong to the existing series, never to a season.
+    if norm("宝可梦") in names.get(POKEMON, ()):
+        for raw, locale in (("pokemon", "en"), ("口袋妖怪", "zh-Hans"), ("ポケモン", "ja")):
+            _work_alias(db, POKEMON, raw, locale)
+
+    inferred = set()
+    parents = series_parents_from_db(db)
+    for key in ("ultraman", "kamen_rider"):
+        variants = contract.SERIES_ROOTS[key]
+        prefixes = tuple(map(norm, variants))
+        roots = {uid for uid, aliases in names.items() if aliases.intersection(prefixes)}
+        children = {
+            uid
+            for uid, aliases in names.items()
+            if uid not in roots and any(a.startswith(prefixes) for a in aliases)
+        }
+        if len(roots) > 1 or not (roots or children):
+            continue
+        if roots:
+            (root,) = roots
+        else:
+            root = "series:" + key
+            db.execute("INSERT INTO entity VALUES(?, 'work')", (root,))
+            db.execute("INSERT INTO work VALUES(?,?,'other',NULL,NULL)", (root, variants[0]))
+        for raw, locale in zip(variants, ("zh-Hans", "ja", "en")):
+            _work_alias(db, root, raw, locale)
+        for uid in sorted(children):
+            # Preserve a provider collection between the series and the work.
+            collection = parents.get(uid)
+            if collection and collection.startswith("tmdb:collection:") and collection != root:
+                uid = collection
+            if parents.get(root) == uid:
+                continue
+            if db.execute(
+                "UPDATE work SET parent_wid=? WHERE wid=? AND parent_wid IS NULL", (root, uid)
+            ).rowcount:
+                inferred.add(root)
+    return inferred
+
+
+# 超过闭包上限或新推断同级超 20 项时按年代拆卷，只把最新完整分卷挂回根节点
+def _prepare_series(db):
+    inferred = _enrich_series(db)
+    parents = series_parents_from_db(db)
+    check = validate_series_graph(parents)
+    if not check.ok and check.reason != "limit":
+        return
+    # Split oversized sibling sets into independently searchable decade
+    # volumes. Keep whole subtrees together, starting with the deepest parents.
+    children = defaultdict(list)
+    for uid, parent in parents.items():
+        if parent:
+            children[parent].append(uid)
+    info = {
+        uid: (title, year) for uid, title, year in db.execute("SELECT wid,title,year FROM work")
+    }
+
+    def split(uid):
+        groups = defaultdict(list)
+        size = 1
+        for child in sorted(children[uid]):
+            weight = split(child)
+            year = info[child][1]
+            groups[str(year // 10 * 10) if year else "Undated"].append((child, weight))
+            size += weight
+        # Keep legacy explicit bounded graphs intact. Split newly inferred
+        # series at 20 siblings, even if the wire cap has not yet been hit.
+        split_by_decade = len(children[uid]) > 20 and (
+            uid in inferred or uid.startswith("tmdb:collection:") or set(groups) != {"Undated"}
+        )
+        if size <= MAX_SERIES_CLOSURE and not split_by_decade:
+            return size
+        volumes = {}
+        for decade, entries in sorted(groups.items()):
+            volume = 0
+            used = MAX_SERIES_CLOSURE
+            for child, weight in entries:
+                if weight == MAX_SERIES_CLOSURE:
+                    # This child is already a full, named subseries.
+                    db.execute("UPDATE work SET parent_wid=NULL WHERE wid=?", (child,))
+                    continue
+                if used + weight > 21:
+                    volume += 1
+                    title = f"{info[uid][0]} {decade} Vol {volume}"
+                    group = f"series:{sha256(uid.encode()).hexdigest()[:24]}:{decade}:{volume}"
+                    db.execute("INSERT INTO entity VALUES(?, 'work')", (group,))
+                    db.execute("INSERT INTO work VALUES(?,?,'other',NULL,NULL)", (group, title))
+                    _primary_alias(db, "work", group, title)
+                    used = 1
+                db.execute("UPDATE work SET parent_wid=? WHERE wid=?", (group, child))
+                used += weight
+                volumes[group] = used
+        # Preserve reachability of the newest complete volumes within the cap.
+        retained = 1
+        for group, weight in reversed(volumes.items()):
+            if retained + weight <= MAX_SERIES_CLOSURE:
+                db.execute("UPDATE work SET parent_wid=? WHERE wid=?", (uid, group))
+                retained += weight
+        return retained
+
+    for root in sorted(uid for uid, p in parents.items() if p is None):
+        split(root)
+
+
+# 仅在严格构建写 meta 前的暂存事务里执行拆分与消歧；校验已封存快照时严格只读不回写
 def validate_publish(
     db, *, limit: int = MAX_SERIES_CLOSURE
 ) -> tuple[SeriesValidation, AmbiguityReport]:
     """Strict L4 series and zero-ambiguity gate for immutable KB publication."""
+    # build(strict=True) calls this inside its staging transaction before
+    # writing meta. Verification of a sealed snapshot must remain read-only.
+    if (
+        db.in_transaction
+        and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+        and not db.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+    ):
+        _prepare_series(db)
+        _prepare_aliases(db)
     validation = validate_series_graph(series_parents_from_db(db), limit=limit)
     if not validation.ok:
         raise SeriesError(validation.reason or "series")
@@ -1246,6 +1453,7 @@ CREATE TABLE IF NOT EXISTS backfill_album(
 """
 
 
+# 定清单断点续传回填器：核对清单摘要、KB 版本与输出文件 inode，防中途换盘或改单
 class ChunkedAlbumBackfill:
     """Resumable fixed-manifest album backfill into immutable KB/bindings/manifest."""
 
@@ -1475,6 +1683,7 @@ class ChunkedAlbumBackfill:
             "chunks": chunks,
         }
 
+    # 封存收尾：先刷空 WAL 并 fsync，再复核清单与文件 inode，最后切只读 0400 并原子落 manifest
     def _finalize(self):
         # Drain the journal before hashing the exact file read by BindingLookup.
         self.bindings.db.commit()

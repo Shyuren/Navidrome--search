@@ -1,4 +1,6 @@
 """Opt-in fixed-origin mTLS resolve protocol. No public route or stock fallback."""
+# 私有批量水合协议（/internal/v1/subsonic/resolve），仅在显式启用且通过私网 HTTPS + mTLS 时使用。
+# 失败时绝不自动降级到公开路由，也不允许携带代理信任认证头（remote-user/cookie/authorization 等）。
 
 import asyncio
 import gzip
@@ -75,6 +77,7 @@ def parse_request(body, headers):
             or any(k in {'remote-user', 'x-remote-user', 'x-auth-user',
                          'authorization', 'cookie'} or k.startswith((
                              'x-forwarded-', 'x-auth-request-')) for k in hs)):
+        # 拒绝任何反向代理透传身份头，强制凭据只走表单 AUTH_KEYS 字段
         raise BatchError(400, 'Resolve headers')
     try:
         text = body.decode('utf-8', errors='strict')
@@ -111,6 +114,7 @@ def parse_request(body, headers):
 
 
 def validate_origin(origin):
+    # 只允许 RFC1918 / 回环 / ULA 的纯 IP HTTPS 地址，防 SSRF 或经 DNS/路径跳转到公网
     try:
         url = urlsplit(origin)
         ip = ipaddress.ip_address(url.hostname or '')
@@ -190,6 +194,7 @@ def validate_response(request, wire):
                 or any(isinstance(v, bool) or not re.fullmatch(r'[0-9]+', str(v))
                        for v in folders)
                 or set(map(int, folders)) != set(request.music_folder_ids)):
+            # 上游回显的曲库集合与请求不一致说明权限范围中途漂移，整批拒收
             raise ValueError('Resolve scope changed')
         rows = []
         for kind, expected in zip(_KINDS, (request.song_ids, request.album_ids,
@@ -268,6 +273,7 @@ class BatchClient:
                     certificate = self.client_cert
                     tls.load_cert_chain(*(certificate if isinstance(certificate, tuple)
                                           else (certificate,)))
+                    # 按请求新建独立客户端，避免不同调用者复用连接池里的 Cookie 或认证状态
                     # A new client per resolve prevents cookie/auth state crossing callers.
                     client = httpx.AsyncClient(verify=tls, trust_env=False, follow_redirects=False)
                     try:

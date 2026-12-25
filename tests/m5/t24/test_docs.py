@@ -3,7 +3,6 @@ from pathlib import Path
 import support
 
 DOCS = support.ROOT / "docs/m5-acceptance.md"
-HANDOFF = support.ROOT / ".pipeline/handoff/T-24.md"
 
 
 def text(path):
@@ -39,12 +38,11 @@ def test_acceptance_document_is_honest_about_scale():
     assert "200 MiB" in body
 
 
-def test_handoff_records_branch_checks_and_boundaries():
-    body = text(HANDOFF)
-    assert "kettu/m5a-t24b-300-abbench-deepseek" in body
-    assert "5cca71e" in body
-    assert "T-24a" in body
+def test_acceptance_document_records_baseline_and_rerun_commands():
+    body = text(DOCS)
+    assert "feat/m5a" in body
+    assert "5cca71e33f35a5930492c3b6a9ae14ff67a9c3f3" in body
     assert "tests/m5/t24/" in body
     assert "scripts/m5/ab.py" in body
     assert "scripts/m5/bench.py" in body
-    assert "白名单" in body or "whitelist" in body
+    assert "不修改任何产品代码、原 A/B 脚本或既有阈值" in body

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+# M6 公开作品发现总控流水线：隐私守门 -> L1 清洗 -> 本地事实/L2 公开站核验 -> 可选 L3 兜底再回 L2 复核。
+# 任何一步命中隐私门禁都只返回脱敏原因码，L3 提案绝不直接信任，必须回到 L2 找到真实公开作品才算 candidate。
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -11,6 +13,8 @@ from typing import Any
 
 from app.m5_kb.m6_contract import (
     CONTRACT_VERSION,
+    MEDIA_CONTEXT,
+    SERIES_ROOTS,
     AlbumSeed,
     FactSet,
     L3Config,
@@ -30,6 +34,7 @@ from .l1 import (
     L1Result,
     Lexicon,
     analyze_l1,
+    match_key,
 )
 from .l2 import (
     BangumiClient,
@@ -143,6 +148,8 @@ def _resolve_l2(
     seed_year: int | None,
     canonical_name: str,
     l1_verified_names: Sequence[str],
+    media_hint: str = "",
+    fallback: bool = False,
 ) -> L2Outcome:
     local_works: list[PublicWork] = []
     seen_local: set[tuple] = set()
@@ -166,23 +173,30 @@ def _resolve_l2(
             seed_year=seed_year,
             canonical_name=canonical_name,
             l1_verified_names=l1_verified_names,
+            media_hint=media_hint,
         )
+        # 本地事实库只要给出了非 miss 结论（candidate/review），直接采纳，不再外发 L2 网络查询
         # Local facts are exhaustive when a matching public record exists.
         if local_outcome.status != "miss":
             return local_outcome
 
-    provider_results: list[ProviderResult] = []
-    for provider, client in clients.items():
-        provider_results.append(
-            _query_provider(provider, client, query_names[0], versions, cache, owner)
+    variants = {}
+    for name in query_names:
+        variants.setdefault(match_key(name), name)
+    for name in list(variants.values())[:3 if fallback else 1]:
+        if outbound_name_reason(name):
+            continue
+        results = [
+            _query_provider(provider, client, name, versions, cache, owner)
+            for provider, client in clients.items()
+        ]
+        outcome = verify_l2(
+            query_names, results, seed_year=seed_year, canonical_name=canonical_name,
+            l1_verified_names=l1_verified_names, media_hint=media_hint,
         )
-    return verify_l2(
-        query_names,
-        provider_results,
-        seed_year=seed_year,
-        canonical_name=canonical_name,
-        l1_verified_names=l1_verified_names,
-    )
+        if outcome.status != "miss":
+            return outcome
+    return L2Outcome(status="miss", reason="no-match", canonical_name=canonical_name)
 
 
 def _resolve_clients(
@@ -226,6 +240,7 @@ def discover(
     seed: AlbumSeed,
     *,
     cache: DiscoveryCache | None = None,
+    l2_only: bool = False,
     cache_path: str | Path | None = None,
     cache_db_path: str | Path | None = None,
     lexicon: Lexicon | None = None,
@@ -291,7 +306,7 @@ def discover(
         result = analyze_l1(seed.public_title, active_lexicon)
         return "ok", result.to_dict()
 
-    l1_cache_result = _cached_or_run(cache, raw_key, load_l1, owner=owner)
+    l1_cache_result = _cached_or_run(None if l2_only else cache, raw_key, load_l1, owner=owner)
     if l1_cache_result.outcome == "ok" and isinstance(l1_cache_result.payload, Mapping):
         l1 = L1Result.from_dict(dict(l1_cache_result.payload))
     else:
@@ -318,6 +333,8 @@ def discover(
         )
     )
 
+    if l2_only and not l1.soundtrack_evidence and not set(l1.shells_removed).intersection(MEDIA_CONTEXT):
+        return FactSet(reason="ordinary-pop")
     clients = _resolve_clients(
         bangumi_client=bangumi_client,
         tmdb_client=tmdb_client,
@@ -329,6 +346,17 @@ def discover(
         sleep=sleep,
     )
 
+    shells = set(l1.shells_removed)
+    movie = shells.intersection({"映画", "電影", "电影", "劇場版", "剧场版", "movie",
+                                 "original motion picture soundtrack"})
+    tv = shells.intersection({"tv", "tv series", "tvアニメ", "tvドラマ", "television series",
+                              "tv anime", "tv drama", "电视剧", "original television soundtrack"})
+    if l2_only and not movie and l1.root_key in SERIES_ROOTS and not l1.parent_root_key:
+        if l1.verified_names and l1.soundtrack_evidence and not l1.requires_proven:
+            tv = True
+    if movie and tv:
+        # 同一个标题既带电影外壳又带剧集外壳属于媒体类型冲突，拒绝猜测交由人工复核
+        return FactSet(reason="cross-source-conflict")
     l2_outcome = _resolve_l2(
         query_names,
         local_store,
@@ -339,10 +367,28 @@ def discover(
         seed.year,
         l1.cleaned_name,
         l1.verified_names,
+        media_hint="movie" if movie else "series" if tv else "",
+        fallback=l2_only,
     )
 
     if l2_outcome.status == "candidate":
-        return _factset_candidate(l1_evidence, l2_outcome)
+        if not l2_outcome.parent and l1.parent_root_key:
+            parents = set()
+            for name in SERIES_ROOTS.get(l1.parent_root_key, ()):
+                for work in local_store.lookup(name):
+                    if work.media not in ("tv", "anime", "movie"):
+                        continue
+                    for provider, prefix in (
+                        ("bangumi", "bangumi:subject"),
+                        ("tmdb", f"tmdb:{work.media}"),
+                    ):
+                        value = work.public_ids.get(provider)
+                        if value and value != l2_outcome.public_ids.get(provider):
+                            parents.add(value if ":" in value else f"{prefix}:{value}")
+            if len(parents) == 1:
+                l2_outcome = replace(l2_outcome, parent=parents.pop())
+        extra = (f"work-year:{l2_outcome.year}",) if l2_only and l2_outcome.year else ()
+        return _factset_candidate(l1_evidence, l2_outcome, extra)
     if l2_outcome.status == "review":
         return _l2_review(l1_evidence, l2_outcome, l1.cleaned_name)
     if l2_outcome.status == "error":
@@ -353,6 +399,9 @@ def discover(
             evidence=tuple(dict.fromkeys((l1_evidence, *l2_outcome.evidence))),
             reason="network-error",
         )
+
+    if l2_only:
+        return FactSet(reason="no-match", evidence=(l1_evidence,))
 
     # L3: default-off pluggable fallback, only after an explicit L2 miss.
     env = os.environ if environ is None else environ
@@ -424,6 +473,7 @@ def discover(
                 evidence=(l1_evidence, "l3:unverified"),
                 reason="l3-unverified",
             )
+        # L3 给出的候选名绝不能直接绑定，必须先复检出网合规性，再送回 L2 找到公开实体才允许放行
         reverified = _resolve_l2(
             (proposed,),
             local_store,

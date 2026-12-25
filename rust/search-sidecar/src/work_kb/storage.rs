@@ -29,7 +29,11 @@ fn head(path: &Path) -> Result<Head, Error> {
     regular(&path.join("head.json"))?;
     serde_json::from_slice(&io(fs::read(path.join("head.json")))?).map_err(|_| Error::Corrupt)
 }
-pub(super) fn open_head(path: &Path, expected: &Identity) -> Result<WorkKbHandle, Error> {
+pub(super) fn open_head(
+    path: &Path,
+    expected: &Identity,
+    prior: Option<&WorkKbHandle>,
+) -> Result<WorkKbHandle, Error> {
     let h = head(path)?;
     if &h.identity != expected || h.segments.is_empty() || h.segments.len() > 32 {
         return Err(Error::Stale);
@@ -62,12 +66,12 @@ pub(super) fn open_head(path: &Path, expected: &Identity) -> Result<WorkKbHandle
             return Err(Error::Corrupt);
         }
         readers.push(
-            WorkKbHandle::open_leaf(&path.join(name), identity)?
+            WorkKbHandle::open_leaf(&path.join(name), identity, prior)?
                 .0
                 .unwrap(),
         );
     }
-    readers.push(WorkKbHandle::open_leaf(path, &h.base)?.0.unwrap());
+    readers.push(WorkKbHandle::open_leaf(path, &h.base, prior)?.0.unwrap());
     let mut latest = Arc::try_unwrap(readers.remove(0)).map_err(|_| Error::Corrupt)?;
     if readers.iter().any(|reader| {
         reader.dictionary_hash != latest.dictionary_hash || reader.series != latest.series
@@ -91,8 +95,19 @@ pub fn append_delta(
     deletes: &[(Key, String)],
     aliases: &[Alias],
 ) -> Result<(), Error> {
+    append_checked(path, expected, next, puts, deletes, aliases, None)
+}
+pub(crate) fn append_checked(
+    path: &Path,
+    expected: &Identity,
+    next: &Identity,
+    puts: &[BindingRow],
+    deletes: &[(Key, String)],
+    aliases: &[Alias],
+    prior: Option<&WorkKbHandle>,
+) -> Result<(), Error> {
     let _writer = WriterLock::acquire(path)?;
-    let current = WorkKbHandle::open_readonly(path, expected)?;
+    let current = WorkKbHandle::reopen(path, expected, prior)?;
     let reader = current.0.as_ref().ok_or(Error::Invalid)?;
     if next.generation != expected.generation
         || reader.dictionary_hash != dictionary_hash(aliases)?

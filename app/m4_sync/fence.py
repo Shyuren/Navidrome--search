@@ -1,4 +1,8 @@
-"""Source-wide M3-compatible deletion ledger. Only the owner opens this database."""
+"""与 M3 兼容的来源级删除墓碑账本（deletions.db）及目录发布锁。
+
+只有控制面 owner 进程可以打开此库：所有写操作必须持有目录排他 PublishLock，
+每次读写前后校验主库与 -wal/-shm 的 inode 未被掉包，保证删除记录跨代次与回滚持久生效。
+"""
 
 import os
 import sqlite3
@@ -26,6 +30,7 @@ class TombstoneUnavailable(RuntimeError):
 
 
 class PublishLock:
+    """不可重入的目录级排他文件锁，用于串行化墓碑写入、事件追加和代次发布。"""
     def __init__(self, directory):
         self.directory = Path(directory).absolute()
         self.owner = None
@@ -68,6 +73,7 @@ def _reason(exc):
 
 
 class TombstoneStore:
+    """持久化墓碑存储：维护单调递增 deletion epoch 与每条删除对应的事件序号（deletion_seq）。"""
     def __init__(
         self, directory, *, index_identity, source_key, create=False, connect=None, sleep=None
     ):
@@ -86,7 +92,7 @@ class TombstoneStore:
                 raise TombstoneUnavailable("missing")
             with PublishLock(directory):
                 if not self.path.exists():
-                    # Only an explicit first bootstrap can create the file.
+                    # 只有显式首次 bootstrap 允许新建 deletions.db；若留有标记或孤立 WAL/SHM 直接报错防覆盖
                     marker = self.directory / ".m4-deletions"
                     if marker.exists() or any(
                         self.path.with_name(self.path.name + s).exists() for s in ("-wal", "-shm")
@@ -239,6 +245,7 @@ class TombstoneStore:
         return item
 
     def replay(self, *, lock, seq):
+        """将当前所有历史墓碑统一重盖到新 seq 并推进 epoch，确保历史快照回滚后已删项不会复活。"""
         self.require(lock)
 
         def restamp(db, e):

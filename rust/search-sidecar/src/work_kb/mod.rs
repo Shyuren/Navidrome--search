@@ -14,6 +14,7 @@ use std::{
 };
 mod language;
 mod storage;
+pub(crate) use storage::append_checked;
 pub use storage::{append_delta, compact};
 /// An externally reviewed family edge. Explicit season aliases never expand.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -604,6 +605,7 @@ pub fn normalize(raw: &str) -> String {
     language::norm(raw)
 }
 struct Reader {
+    manifest_hash: [u8; 32],
     identity: Identity,
     dictionary_hash: String,
     series: Vec<SeriesEdge>,
@@ -631,6 +633,11 @@ pub struct Candidate {
     pub confidence: u16,
 }
 impl Candidate {
+    // Same relation tier and confidence band as the public WorkKb evidence.
+    fn grade(&self) -> (u8, bool) {
+        (layer(self.code), self.confidence < 950)
+    }
+
     pub fn order(&self) -> (u8, std::cmp::Reverse<u16>, &str, &str) {
         (
             layer(self.code),
@@ -640,6 +647,46 @@ impl Candidate {
         )
     }
 }
+fn sort_unique(out: &mut Vec<Candidate>) {
+    out.sort_by(|a, b| a.order().cmp(&b.order()));
+    // Series merge the same leading songs repeatedly. Borrow the sorted keys
+    // for the decision pass instead of cloning two strings per song per merge.
+    let mut unique = BTreeSet::new();
+    let keep: Vec<_> = out
+        .iter()
+        .map(|a| unique.insert((&a.key.id, &a.library)))
+        .collect();
+    let mut keep = keep.into_iter();
+    out.retain(|_| keep.next().unwrap());
+}
+
+// Only the grade crossing the cap can lose a work. Share its remaining
+// slots in rounds, breaking ties by the original order. Keep raw confidence
+// order for both provisional recall and the subsequent authorized rank.
+fn trim_series(out: &mut Vec<Candidate>) {
+    if out.len() <= 30 {
+        return;
+    }
+    let grade = out[29].grade();
+    let start = out.partition_point(|hit| hit.grade() < grade);
+    out.truncate(out.partition_point(|hit| hit.grade() <= grade));
+    let mut counts = BTreeMap::new();
+    let mut rounds = Vec::new();
+    for hit in &out[start..] {
+        let count = counts.entry(&hit.entity_id).or_insert(0);
+        rounds.push(*count);
+        *count += 1;
+    }
+    let mut indices: Vec<_> = (0..rounds.len()).collect();
+    indices.sort_by_key(|&i| rounds[i]);
+    indices.truncate(30 - start);
+    indices.sort_unstable();
+    for (dest, src) in indices.into_iter().enumerate() {
+        out.swap(start + dest, start + src);
+    }
+    out.truncate(30);
+}
+
 const CONTEXT_ONLY: u32 = u32::MAX - 2;
 fn u32_at(bytes: &[u8], p: usize) -> Result<u32, Error> {
     Ok(u32::from_le_bytes(
@@ -685,6 +732,24 @@ impl WorkKbHandle {
     pub fn identity(&self) -> Option<&Identity> {
         self.0.as_ref().map(|r| &r.identity)
     }
+    /// Only bindings can reach the base-song lookup. Newer layers get
+    /// first use of the optional cache. Lookup still resolves tombstones.
+    pub(crate) fn binding_keys(&self) -> impl Iterator<Item = Result<String, Error>> + '_ {
+        self.0.iter().flat_map(|root| {
+            std::iter::once(root.as_ref())
+                .chain(root.older.iter().map(AsRef::as_ref))
+                .flat_map(|reader| {
+                    (0..reader.keys.len()).step_by(12).map(move |p| {
+                        let key = Key {
+                            kind: Kind::Song,
+                            id: reader.string(u32_at(&reader.keys, p)?)?,
+                        };
+                        let library = reader.string(u32_at(&reader.keys, p + 4)?)?;
+                        Ok(crate::index::pk(&key, &library))
+                    })
+                })
+        })
+    }
     pub(crate) fn verify(&self, candidate: &Candidate) -> Result<(), Error> {
         let latest = self.0.as_deref().ok_or(Error::Stale)?;
         let mut segments = std::iter::once(latest).chain(latest.older.iter().map(AsRef::as_ref));
@@ -705,19 +770,40 @@ impl WorkKbHandle {
         Ok(())
     }
     pub fn open_readonly(path: &Path, expected: &Identity) -> Result<Self, Error> {
+        Self::reopen(path, expected, None)
+    }
+    pub(crate) fn reopen(
+        path: &Path,
+        expected: &Identity,
+        previous: Option<&Self>,
+    ) -> Result<Self, Error> {
         language::keys("作品");
         if path.join("head.json").exists() {
-            return storage::open_head(path, expected);
+            return storage::open_head(path, expected, previous);
         }
-        Self::open_leaf(path, expected)
+        Self::open_leaf(path, expected, previous)
     }
-    fn open_leaf(path: &Path, expected: &Identity) -> Result<Self, Error> {
-        Self::load_leaf(path, expected, true)
+    fn open_leaf(path: &Path, expected: &Identity, previous: Option<&Self>) -> Result<Self, Error> {
+        let verified = previous
+            .and_then(|handle| handle.0.as_ref())
+            .and_then(|root| {
+                std::iter::once(root)
+                    .chain(&root.older)
+                    .find(|leaf| leaf.identity == *expected)
+                    .map(|leaf| leaf.manifest_hash)
+            });
+        Self::load_leaf(path, expected, verified, false)
     }
-    fn load_leaf(path: &Path, expected: &Identity, validate: bool) -> Result<Self, Error> {
+    fn load_leaf(
+        path: &Path,
+        expected: &Identity,
+        verified: Option<[u8; 32]>,
+        remap: bool,
+    ) -> Result<Self, Error> {
         storage::regular(&path.join("work-kb.json"))?;
-        let m: Manifest = serde_json::from_slice(&io(fs::read(path.join("work-kb.json")))?)
-            .map_err(|_| Error::Corrupt)?;
+        let bytes = io(fs::read(path.join("work-kb.json")))?;
+        let manifest_hash = Sha256::digest(&bytes).into();
+        let m: Manifest = serde_json::from_slice(&bytes).map_err(|_| Error::Corrupt)?;
         if m.format != FORMAT || &m.identity != expected {
             return Err(Error::Stale);
         }
@@ -760,6 +846,7 @@ impl WorkKbHandle {
             return Err(Error::Schema);
         }
         let reader = Reader {
+            manifest_hash,
             identity: expected.clone(),
             dictionary_hash: m.dictionary_hash,
             series: m.series,
@@ -773,11 +860,16 @@ impl WorkKbHandle {
             touched: dict("touched.fst")?,
             older: vec![],
         };
-        if validate {
+        // File digests above are always checked. Reuse the structural scan
+        // only for the exact manifest and bytes of a validated immutable leaf.
+        if verified != Some(manifest_hash) {
+            if remap {
+                return Err(Error::Corrupt);
+            }
             storage::validate(&reader)?;
             drop(reader);
             drop(dir);
-            return Self::load_leaf(path, expected, false);
+            return Self::load_leaf(path, expected, Some(manifest_hash), true);
         }
         Ok(Self(Some(Arc::new(reader))))
     }
@@ -838,6 +930,7 @@ impl WorkKbHandle {
         let keys = language::keys(&name);
         let unique_libraries = libraries.iter().collect::<BTreeSet<_>>();
         let mut out: Vec<Candidate> = vec![];
+        let mut ordinary = Vec::new();
         let segments: Vec<_> = std::iter::once(reader.as_ref())
             .chain(reader.older.iter().map(AsRef::as_ref))
             .collect();
@@ -880,19 +973,21 @@ impl WorkKbHandle {
                     entities = matched;
                 }
             }
+            let series = entities.len() > 1;
             for entity in entities {
                 for &library in &unique_libraries {
                     tick()?;
+                    let prefix = term(entity, library);
                     for c in [0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 20] {
                         if wanted.is_some_and(|w| w != c) {
                             continue;
                         }
-                        let Some(range) = io(reader
-                            .groups
-                            .get(format!("{}:{c:02}", term(entity, library))))?
-                        else {
+                        let Some(range) = io(reader.groups.get(format!("{prefix}:{c:02}")))? else {
                             continue;
                         };
+                        // A sorted role list can never contribute more than 30
+                        // distinct eligible songs, even when its work is underrepresented.
+                        let mut seen = BTreeSet::new();
                         for start in
                             (range.postings_range.start..range.postings_range.end).step_by(12 * 32)
                         {
@@ -900,7 +995,11 @@ impl WorkKbHandle {
                             // First row is the exact upper bound for this sorted role block.
                             if out.len() == 30 {
                                 let bound = storage::candidate(reader, start)?;
-                                if bound.order() >= out.last().unwrap().order() {
+                                let last = out.last().unwrap();
+                                if bound.grade() > last.grade()
+                                    || (!series && bound.order() >= last.order())
+                                    || seen.len() >= 30
+                                {
                                     break;
                                 }
                             }
@@ -932,17 +1031,37 @@ impl WorkKbHandle {
                                 }
                             }
                             tick()?;
+                            if block.is_empty() {
+                                continue;
+                            }
+                            if series {
+                                seen.extend(block.iter().map(|hit| hit.key.id.clone()));
+                                ordinary.extend(block.iter().cloned());
+                                sort_unique(&mut ordinary);
+                                ordinary.truncate(30);
+                            }
                             out.extend(block);
-                            out.sort_by(|a, b| a.order().cmp(&b.order()));
-                            let mut unique = BTreeSet::new();
-                            out.retain(|a| unique.insert((a.key.id.clone(), a.library.clone())));
-                            out.truncate(30);
+                            sort_unique(&mut out);
+                            if series {
+                                trim_series(&mut out);
+                            } else {
+                                out.truncate(30);
+                            }
                         }
                     }
                 }
             }
         }
         tick()?;
+        // Leave the original sequence intact unless a previously absent
+        // work can actually be represented at the cutoff grade.
+        if ordinary.len() == out.len()
+            && out
+                .iter()
+                .all(|hit| ordinary.iter().any(|old| old.entity_id == hit.entity_id))
+        {
+            return Ok(ordinary);
+        }
         Ok(out)
     }
 }

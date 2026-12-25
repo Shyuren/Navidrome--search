@@ -1,4 +1,9 @@
-"""Deadlines for optional query work; cancellation never abandons a worker."""
+"""查询增强链路的时间预算与线程池取消协调。
+
+把同步 SQLite 查询放进线程池运行，同时用 ContextVar 向下透传截止时间与取消事件；
+即使外层请求超时先返回原始结果，这里也会等工作线程真正退出后再释放并发槽位，
+避免后台失控堆积孤儿 SQLite 线程。
+"""
 
 import asyncio
 import math
@@ -13,7 +18,11 @@ _query_cancellations = ContextVar("query_cancellations", default=())
 
 
 class QueryBudget:
-    """Monotonic recall deadline and independent local ranking allowance."""
+    """单次检索的软/硬超时闸门，附带独立的 20ms 本地重排时间配额。
+
+    soft（默认 60ms）到达后只跳过低优先级召回（子串/容错/长尾）；
+    hard（默认 100ms）或继承自外层的 deadline 到达后立即中断 SQLite 查询。
+    """
 
     def __init__(self, *, clock=time.monotonic, cancel_event=None, soft_ms=60, hard_ms=100):
         for duration in (soft_ms, hard_ms):
@@ -48,6 +57,7 @@ class QueryBudget:
 
     @contextmanager
     def rank_window(self):
+        """互斥借出剩余的重排时间窗口，退出时把未用完的时间还回配额池。"""
         started = self.clock()
         with self._rank_lock:
             allowance = self._rank_seconds
@@ -74,6 +84,7 @@ def remaining_seconds(default):
 
 
 async def query_worker(function, *args, timeout=1.0, **kwargs):
+    """在工作线程执行同步查询，并叠加当前上下文的最早截止时间与取消信号。"""
     deadline = time.monotonic() + timeout
     inherited = query_deadline.get()
     token = query_deadline.set(min(deadline, inherited) if inherited is not None else deadline)
@@ -84,8 +95,8 @@ async def query_worker(function, *args, timeout=1.0, **kwargs):
         return await asyncio.wait_for(asyncio.shield(task), remaining_seconds(timeout))
     except (asyncio.CancelledError, TimeoutError):
         cancellation.set()
-        # The owning search/AI task keeps its slot until the real thread exits.
-        # A caller may already have returned its original response meanwhile.
+        # 必须等实际工作线程退出再放手，这样外层搜索/AI 任务的并发名额才不会提前释放；
+        # 此时调用方可能已经降级返回原始搜索结果了
         while not task.done():
             try:
                 await asyncio.shield(task)

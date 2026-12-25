@@ -1,4 +1,4 @@
-"""Rollback facade for callers that separate switch and rollback control."""
+"""为将切换控制与回滚控制分离的调用方提供的轻量回滚门面（RollbackManager）。"""
 
 from __future__ import annotations
 

@@ -1,4 +1,6 @@
 """Immutable, request-local boundary for optional Subsonic services."""
+# Subsonic 增强链路各阶段之间传递的不可变值对象。
+# AuthContext 与含凭据/原始体的字段均禁 repr，payload/proof/groups/filters 递归冻结，防越界改写或日志泄露。
 from dataclasses import dataclass, field
 from types import MappingProxyType
 

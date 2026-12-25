@@ -1,4 +1,8 @@
-"""Remove URL query credentials before Uvicorn formats access records."""
+"""全链路日志脱敏：在日志落盘前抹掉 URL 认证参数、请求头凭据和已知密钥。
+
+Subsonic 客户端常把用户名/盐/token 放在 query string 里，httpx 异常和 Uvicorn 访问日志
+都会直接打印 URL；本模块统一安装 Filter 与 Formatter 包装器，防止凭据和搜索词外泄。
+"""
 
 import json
 import logging
@@ -23,9 +27,10 @@ def _redact_query(value: str) -> str:
 
 
 class AccessLogRedactionFilter(logging.Filter):
+    """在 Uvicorn AccessFormatter 拼接请求行前，先脱敏 query 中的认证参数。"""
+
     def filter(self, record: logging.LogRecord) -> bool:
-        # Keep Uvicorn's five argument fields: AccessFormatter unpacks them to
-        # derive request_line, client_addr and status_code after filters run.
+        # 必须保留 Uvicorn 约定的 5 元组 args，否则后续 AccessFormatter 解包拼日志行会报错
         if isinstance(record.msg, str):
             record.msg = _redact_query(record.msg)
         if isinstance(record.args, tuple):
@@ -43,7 +48,7 @@ def install_access_log_redaction() -> None:
         logger.addFilter(AccessLogRedactionFilter())
 
 
-# Redact both header text and repr-style (bytes/string) header collections.
+# 同时匹配普通 HTTP 头文本和 Python dict/bytes repr 形态的认证字段
 _HEADER = re.compile(
     r"(?i)(\b(?:authorization|proxy-authorization|x-nd-authorization|cookie|set-cookie|"
     r"x-api-key|api[_-]?key|password|access_token|refresh_token|token|secret|u|t|s|p)\b"
@@ -54,6 +59,7 @@ _KNOWN_SECRETS = set()
 
 
 def redact(value):
+    """按固定顺序替换 query 参数、URL userinfo、敏感头和已注册密钥（长密钥优先防部分残留）。"""
     value = _redact_query(value)
     value = _USERINFO.sub(r"\1[REDACTED]@", value)
     value = _HEADER.sub(r"\1[REDACTED]", value)
@@ -63,7 +69,7 @@ def redact(value):
 
 
 class RedactingFormatter(logging.Formatter):
-    """Sanitize the final output, including exception chains and object arguments."""
+    """兜底脱敏最终日志文本（含异常链与对象参数），避免只靠 Filter 漏掉堆栈里的密钥。"""
 
     def __init__(self, formatter):
         super().__init__()
@@ -78,6 +84,7 @@ class RedactingFormatter(logging.Formatter):
 
 
 def install_log_redaction(*secrets):
+    """注册已知密钥（含 URL 编码与转义形态），压低 httpx/httpcore 日志并包住所有现有 handler。"""
     for value in secrets:
         if value:
             _KNOWN_SECRETS.update((value, quote(value, safe=""), quote_plus(value),
@@ -104,12 +111,12 @@ _M3_PATHS = frozenset({"/healthz", "/healthz/", "/readyz", "/readyz/", "/metrics
 
 
 class M3PathOnlyFilter(logging.Filter):
-    """Final access sink with five Uvicorn nodes and no caller-derived text."""
+    """M3 严格隐私模式访问日志过滤：剥离客户端 IP、查询参数与自定义路径，仅保留白名单路由骨架。"""
 
     def filter(self, record):
         args = record.args
         if not isinstance(args, tuple) or len(args) != 5:
-            # Reject unstructured access records, including preformatted URLs.
+            # 直接丢弃非标准 5 元组访问日志（含已预格式化的 URL），宁可漏记也不泄露用户查询
             return False
         _, method, target, version, status = args
         path = target.split("?", 1)[0] if isinstance(target, str) else ""
@@ -122,7 +129,7 @@ class M3PathOnlyFilter(logging.Filter):
         record.msg = '%s - "%s %s HTTP/%s" %d'
         record.args = ("[REDACTED]", method, path, version, status)
         record.exc_info = record.exc_text = record.stack_info = None
-        # Also remove extras: custom formatters may reference these fields.
+        # 清掉附加 extra 字段，防止自定义 formatter 绕过 args 直接输出原始请求属性
         for key in tuple(record.__dict__):
             if key not in logging.LogRecord("", 0, "", 0, "", (), None).__dict__:
                 del record.__dict__[key]

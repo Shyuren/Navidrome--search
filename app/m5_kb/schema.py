@@ -1,3 +1,9 @@
+"""作品知识库公开快照（PUBLIC）与私密实例绑定库（PRIVATE）的 SQLite DDL 定义。
+
+PUBLIC 存纯公开影视/动漫/游戏作品、人物、录音及证据链，构建完成后冻结只读；
+PRIVATE 存单个 Navidrome 实例的歌曲匹配结果与覆盖率统计，严禁把私有曲库信息混进 PUBLIC。
+"""
+
 import sqlite3
 from pathlib import Path
 
@@ -36,6 +42,7 @@ CREATE TABLE IF NOT EXISTS coverage(publication INTEGER,instance TEXT,kb_version
 
 
 def immutable(path):
+    """以只读且 immutable=1 模式打开已封存的公开快照库（要求无未合并 WAL，绝不改写磁盘文件）。"""
     db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")

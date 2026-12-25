@@ -1,4 +1,8 @@
-"""Coordinator-local FIFO. Only attempt timestamps reach disk."""
+"""控制面本地 AI 请求准入闸门（有界 FIFO + 滑动窗口限流 + 跨重启冷却）。
+
+磁盘只记录尝试时间戳、内核 boot_id 和上次优雅退出标记，绝不持久化任何词条；
+遇到异常崩溃、宿主机重启或单调时钟倒退，立即强制 60 秒冷却并清空旧窗口记录。
+"""
 
 import os
 import sqlite3
@@ -42,7 +46,7 @@ class AiGate:
         if now < self.last:
             self.until = now + AI_COOLDOWN_S
             self.queue.clear()
-            # The cooldown covers all attempts made on the earlier clock.
+            # 时钟回拨时旧时间戳已不可信，整段冷却覆盖原窗口并清空尝试表
             with self.db:
                 self.db.execute("DELETE FROM attempts")
         self.last = now

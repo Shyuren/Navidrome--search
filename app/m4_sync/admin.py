@@ -1,4 +1,9 @@
-"""Closed HTTP/1.1 transport for the six admin calls."""
+"""面向 Rust sidecar admin.sock 的短连接 HTTP/1.1 同步客户端与序列号换算。
+
+仅承载 begin / batch / delta / publish / status / abort 六个管理接口，
+严格校验 SO_PEERCRED UID、JSON 重复键与响应体 schema，并把本地 0 起始事件号
+与线协议 1 起始序列号（wire_seq / local_seq）的边界换算集中在此。
+"""
 
 import http.client
 import json
@@ -71,6 +76,7 @@ def validate_reply(op, data):
 
 
 class Admin:
+    """admin.sock 同步调用器：每次请求独立建连并带 Connection: close，避免陈旧连接状态串扰。"""
     def __init__(self, path, uid=None):
         self.path = str(path)
         self.uid = os.getuid() if uid is None else uid
@@ -150,6 +156,7 @@ class Admin:
 
 
 def wire_seq(local):
+    """把本地事件日志序号（空日志为 -1，首条事件为 0）平移 +1 成 Rust 侧 0=空 的线协议序列号。"""
     if type(local) is not int or not -1 <= local < 2**63 - 1:
         raise SequenceGap
     return local + 1
@@ -162,6 +169,7 @@ def local_seq(wire):
 
 
 def active_revision(path, uid, generation, visible):
+    """向 query.sock 短暂借用一次只读租约，反查已发布代次在指定 visible 序列号下的物理 rev。"""
     from app.m4_edge.wire import Pool
 
     pool = Pool(path)

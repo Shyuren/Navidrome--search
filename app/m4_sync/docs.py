@@ -1,4 +1,9 @@
-"""Canonical public projection shared by both catalog sources."""
+"""DB 与 API 两条同步来源共用的规范化文档投影、分片打包与断边预检。
+
+负责把源记录转成顺序确定、无凭据无控制字符的 Doc JSON，按最多 2048 行 / 8 MiB
+切分带 SHA-256 校验的上传分片；全量拉取时经临时 SQLite 外排序并检查悬空边占比，
+确保管理面 I/O 期间不长期占着源库分页或 WAL 快照。
+"""
 
 import json
 import logging
@@ -146,6 +151,7 @@ def validate(doc):
 
 
 def project(rows, enrich):
+    """在允许外部 enrich 挂载扩展字段（如 works/credits）的同时，强校验基础 12 字段字节不变。"""
     if enrich is None:
         return rows
     expected = encode(rows)
@@ -156,6 +162,7 @@ def project(rows, enrich):
 
 
 def _public_name(title):
+    """折叠标题中的合法换行符为空格，并在拆分前后复核不夹带任何凭据特征。"""
     if not isinstance(title, str) or ("\r" not in title and "\n" not in title):
         return title
     if len(title.encode()) > 4096 or title.isspace() or has_credentials(title):
@@ -261,7 +268,7 @@ def iter_parts(rows, *, reject=None):
             if reject is None:
                 raise
             raise reject(len(block), invalid_field(row)) from None
-        # Reserve the standard 32 KiB control frame budget for envelope fields.
+        # 预留 32 KiB 帧开销给外层 batch 信封字段（v/rid/tx/part/sha256），防整包超 8 MiB 上限
         if n + 2 > MAX_PART_BYTES - 32768:
             raise ProjectionRefused("size")
         if size + n + bool(block) > MAX_PART_BYTES - 32768:
@@ -320,6 +327,7 @@ def edge_budget(value):
 
 
 def preflight_edges(db, bps, hidden=()):
+    """全量外排序后核对所有关系边：严禁跨曲库边，悬空边超 bps（万分比）预算则整轮拒发。"""
     totals = Counter()
     missing = Counter()
     by_kind = Counter()
@@ -373,7 +381,7 @@ def preflight_edges(db, bps, hidden=()):
 
 async def source_parts(source, *, enrich=None, check_owner=None, max_dangling_edge_bps=50,
                        save_manifest=None):
-    """External sort. No page or WAL snapshot remains pinned during admin I/O."""
+    """拉取全量源数据到临时 SQLite 外排序并分片吐出，避免发送 admin RPC 时拖住源库快照。"""
     import sqlite3
     from contextlib import ExitStack, aclosing, closing
 
@@ -518,7 +526,7 @@ async def source_parts(source, *, enrich=None, check_owner=None, max_dangling_ed
 
 
 def validate_projection(base_doc, aliases, work_refs):
-    """Validate suggestions separately so the mounted base bytes never change."""
+    """独立校验 M6 作品增强提案（别名与 WorkRef），确保不改写底层已挂载基础文档的字节内容。"""
     from app.m4_edge.wire import DEFS
     from app.m4_edge.wire import validate as wire_validate
     from app.m5_kb.m6_contract import (

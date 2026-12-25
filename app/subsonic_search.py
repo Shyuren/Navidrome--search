@@ -13,6 +13,7 @@ _events = set()
 _event_threads = threading.BoundedSemaphore(4)
 
 
+# 异步遥测通知走独立 4 线程有界队列，慢回调绝不阻塞搜索响应，取消时手动关闭协程
 def notify(callback, event):
     """Bound optional event work; slow hooks never hold up a search response.
 
@@ -70,6 +71,7 @@ def notify(callback, event):
     task.add_done_callback(finished)
 
 
+# 鉴权通过后的增强调度入口：search 不可用返协议错，search2/3 不可用退回原请求透传
 async def dispatch(req, services, deadline):
     if not isinstance(req, Request):
         return req
@@ -104,6 +106,9 @@ async def dispatch(req, services, deadline):
             result = await services.hydrate(req, scope, candidates, deadline)
             if isinstance(result, Wire):
                 return result
+            # 只在明确的读超时时回退原请求，不拼接已完成的前缀或掩盖拒权。
+            if isinstance(result, Result) and not result.complete and result.reason == 'timeout':
+                return unavailable
             wire = render(req, scope.envelope, result)
             notify(services.observe, {'operation': req.op, 'outcome': result.reason
                                      if result.reason in {'complete', 'cap', 'unavailable'}

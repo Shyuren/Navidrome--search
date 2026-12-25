@@ -1,4 +1,9 @@
-"""SQLite catalog generations with durable publication and source-scoped deletion."""
+"""私有 v5 不可变目录代次存储后端：原子发布、增量影子更新、回滚与来源隔离墓碑。
+
+每一代目录（catalog.db）构建完成并做完完整性 + FTS5 核验后即冻结只读，放在以
+generation_id 命名的子目录下；切代只通过原子替换 active.json 完成，保留上一代以支持
+即时回滚，独立 deletions.db 持久化墓碑，确保回滚后已删曲目也不会“复活”。
+"""
 
 from __future__ import annotations
 
@@ -112,7 +117,7 @@ def _write_json(path: Path, value: object) -> None:
 
 
 def _create_json(path: Path, value: object) -> list[int]:
-    """Link fully written contents into place without replacing any directory entry."""
+    """在私有临时目录写完并 fsync 后再硬链接到目标名，绝不覆盖已有目录项，返回 [dev, ino]。"""
     private = Path(tempfile.mkdtemp(prefix=".manifest-", dir=path.parent))
     temporary = private / "manifest"
     try:
@@ -131,7 +136,7 @@ def _create_json(path: Path, value: object) -> list[int]:
 
 
 def _rename_exclusive(source, target, *, src_fd=-100, dst_fd=-100):
-    # Linux renameat2(RENAME_NOREPLACE) also protects an occupied empty directory.
+    # 使用 Linux renameat2(RENAME_NOREPLACE)，连目标是非空或空已占目录的情况都能原子拒绝覆盖
     rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
     if rename is None:
         raise OSError(errno.ENOTSUP, "Exclusive catalog rename is unavailable")
@@ -169,6 +174,7 @@ def _kind(value: str) -> str:
 
 @dataclass(frozen=True)
 class _Scope:
+    """绑定单个来源指纹的代次目录操作封装：管理 active.json、generations.json、objects.json 与墓碑库。"""
     directory: Path
     index_identity: str
     source: SourceIdentity
@@ -255,7 +261,7 @@ class _Scope:
         return owned
 
     def remove_object(self, generation_id, directory):
-        """Remove exactly registered inodes, preserving any unexpected entry."""
+        """只删除 objects.json 登记过的精确 dev/ino 目录与文件，遇到陌生文件或活跃读锁立即跳过。"""
         objects = _read_json(self.directory / "objects.json", default={})
         owned = objects.get(generation_id)
         if not owned or owned.get("source") != self.source_token or owned.get("version") != 5:
@@ -295,8 +301,8 @@ class _Scope:
         return True
 
     def _remove_isolated(self, generation_id, directory, fd, owned):
-        # Move the directory and then the files. An existing fd for the old
-        # generation directory can still change its entries after the first move.
+        # 先把待删目录整体迁进 0700 私有临时目录，再逐个把已登记文件移出并删空目录；
+        # 这样就算有旧进程握着目录 fd 偷偷写入新文件，也会导致 rmdir 失败并回滚保留现场
         with ExitStack() as resources:
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
             root_fd = os.open(self.directory, flags)
@@ -338,8 +344,7 @@ class _Scope:
             database = Path(f"/proc/self/fd/{private_fd}") / _DATABASE
             with closing(_readonly(database, self, generation_id)):
                 pass
-            # A writer retaining an old directory fd can create another entry,
-            # in which case rmdir fails and the whole object is retained.
+            # 如果有残余写者持有旧目录 fd 往里塞了新文件，rmdir 会失败并把整个目录原样恢复回去
             os.rmdir(retired, dir_fd=private_fd)
             removed = True
         finally:
@@ -357,8 +362,7 @@ class _Scope:
             raise RuntimeError("Active catalog pointer references an unregistered generation")
         obsolete = registered - retained
         if obsolete:
-            # A previous pointer replacement may have returned a directory fsync error.
-            # Confirm the visible pointer is durable before removing either old target.
+            # 上次切 active.json 可能在目录 fsync 前报错，删旧代次前先确保当前指针已落盘持久化
             _sync(self.directory)
         for generation_id in sorted(obsolete):
             directory = self.directory / generation_id
@@ -516,6 +520,7 @@ def _source_id_generation(proof):
 
 
 class _SQLiteBuildSession:
+    """单次全量构建或影子增量（delta）的暂存目录写会话，受非阻塞排他目录锁保护。"""
     def __init__(self, backend: SQLiteSearchBackend, scope: _Scope, sequence: int, *, snapshot=None):
         self._backend = backend
         self._scope = scope
@@ -532,6 +537,7 @@ class _SQLiteBuildSession:
         try:
             database = self._stage / _DATABASE
             if snapshot is not None:
+                # 影子增量优先尝试 Linux FICLONE（CoW 零拷贝克隆），底层文件系统不支持再退回流式复制
                 with snapshot.open("rb") as source, database.open("xb") as destination:
                     try:
                         fcntl.ioctl(destination, 0x40049409, source.fileno())  # Linux FICLONE
@@ -636,8 +642,7 @@ class _SQLiteBuildSession:
         if not isinstance(entity_id, str) or not entity_id or not name.strip():
             raise ValueError("Catalog entities require an ID and a nonblank name")
         if kind != "artist":
-            # An arriving endpoint can complete edges staged before its first row.
-            # Only replacement of a known endpoint supersedes its pending edges.
+            # 新到的歌曲/专辑可以直接补全先前暂存的 pending_edge；只有覆盖已有实体时才清理其旧待解析边
             connection.execute("""DELETE FROM pending_edge WHERE entity_kind=? AND entity_id=?
                 AND EXISTS (SELECT 1 FROM catalog_entity WHERE kind=? AND upstream_id=?)""",
                 (kind, entity_id, kind, entity_id))
@@ -660,8 +665,7 @@ class _SQLiteBuildSession:
         connection.execute("INSERT OR IGNORE INTO affected VALUES(?,?)", (kind, entity_id))
         connection.execute("INSERT OR IGNORE INTO artist_dirty SELECT artist_pk FROM artist_edge "
                            "WHERE entity_pk=?", (pk,))
-        # Artists can have several independently evidenced library memberships.
-        # A song/album row, in contrast, replaces its previous source membership.
+        # 歌手可跨多个曲库同时存在（追加直属曲库）；歌曲和专辑每次上报都代表完整覆盖旧曲库归属
         if kind != "artist":
             connection.execute("DELETE FROM entity_library WHERE entity_pk=?", (pk,))
             connection.execute("DELETE FROM direct_library WHERE entity_pk=?", (pk,))
@@ -718,8 +722,8 @@ class _SQLiteBuildSession:
              edge.library_id if edge.library_id is not None else -1) for edge in edges))
 
     def _resolve(self, connection):
-        # Endpoint and artist keys come only from this batch. The indexed joins
-        # also resolve earlier pending edges when their endpoint arrives later.
+        # 只针对本批 affected 实体把 pending_edge 落为 artist_edge、重算歌手曲库集合并重建 song_album，
+        # 既避免全表重算，又能把早先先到边后到端点的关系自动接上
         connection.execute("""WITH relevant AS (
             SELECT p.* FROM affected t CROSS JOIN pending_edge p INDEXED BY pending_entity
                 ON p.entity_kind=t.kind AND p.entity_id=t.id
@@ -861,8 +865,7 @@ class _SQLiteBuildSession:
                 self._resolve(connection)
             phase("after_upserts")
             self._capture_lexemes(connection, delta)
-            # Alias groups are a small, configured dictionary. The resolver
-            # uses indexed lookups of its names against the changed snapshot.
+            # 增量阶段对小规模别名词典直接清表重绑，借助索引只核对当前快照中存在的实体名
             connection.execute("DELETE FROM alias_pending")
             connection.execute("DELETE FROM alias_target")
             bind_catalog_aliases(connection, self._generation_id, alias_path)
@@ -897,8 +900,7 @@ class _SQLiteBuildSession:
                     "SELECT 1 FROM catalog_entity WHERE kind=? AND upstream_id=?",
                     (ref.kind, ref.upstream_id),
                 ).fetchone():
-                    # DB/API adapters provide explicit orphan evidence for the
-                    # entity being updated. Arbitrary unproven edges are refused.
+                    # 仅允许 DB/API 适配器显式证明为本批实体的孤立歌手边通过，拒绝凭空伪造的断边
                     if ref.kind == "artist" and (
                         edge.to_dict() in delta.watermark.get("_source_orphan_edges", ())
                         and EntityRef(edge.entity_kind, edge.entity_id) in upserts
@@ -993,7 +995,7 @@ class _SQLiteBuildSession:
 
 
 class SQLiteSearchBackend:
-    """Build immutable catalogs beside the live one and switch a durable pointer."""
+    """在当前线上代次旁构建只读新代次，校验通过后通过原子替换 active.json 完成切换。"""
 
     def __init__(
         self, directory: str | Path, source_identity: SourceIdentity | None = None, *,
@@ -1091,7 +1093,7 @@ class SQLiteSearchBackend:
                                 (legacy[3]["sequence"],))
 
     def _confirm_missing(self, session, pointer, database):
-        """Full, verified source observations persist deletions across rollback."""
+        """比对新旧两代全量快照，把新代次里消失或 missing=1 的记录写入 deletions.db，防回滚复活。"""
         if pointer["active"] is None:
             return
         previous = session._scope.directory / pointer["active"] / _DATABASE
@@ -1198,15 +1200,14 @@ class SQLiteSearchBackend:
                     if pointer["active"] is None:
                         self._inherit_legacy_deletions(session, database)
                     if delta_deletions:
-                        # Commit confirmed absence before exposing the verified
-                        # generation or allowing a rollback to its predecessor.
+                        # 在暴露新代次或允许回滚回上一代前，先持久化本轮确认的删除墓碑
                         self._carry_delta_deletions(scope, generation_id, refs=delta_deletions)
                     if delta_manifest is None and pointer["active"] is not None:
                         self._carry_delta_deletions(scope, pointer["active"])
                         if pointer["active"] not in self._disabled_generations(scope):
                             self._confirm_missing(session, pointer, database)
                     if os.getenv("M4_STATE_DIR"):
-                        # Only published, inode-verified catalogs are visible to the Edge group.
+                        # 只有发布且 inode 校验通过的代次才放开同组可读（0750），防止 Edge 读到未完成暂存目录
                         os.fchmod(session._lease_fd, 0o750)
                         _sync(target)
                     _write_json(scope.directory / "active.json", {
@@ -1257,7 +1258,7 @@ class SQLiteSearchBackend:
         with _directory_lock(scope.directory, exclusive=True):
             pointer = scope.pointer()
             if pointer["active"] is not None and generation in (None, pointer["active"]):
-                # A proven mismatch applies to both candidates for rollback.
+                # 确认来源清单不兼容时把 active 和 previous 一并拉黑，防止回滚退回同样异源的旧代次
                 stale = set(self._disabled_generations(scope)) & scope.registry()
                 stale.update(i for i in (pointer["active"], pointer["previous"]) if i is not None)
                 _write_json(scope.directory / "delta-disabled.json", sorted(stale))
@@ -1301,6 +1302,7 @@ class SQLiteSearchBackend:
 
     @staticmethod
     def _delta_closure(connection, refs, edges, cap):
+        """从本次变更实体出发沿专辑/歌手边展开一层关联闭包，超出 cap 则拒绝增量转全量。"""
         from app.catalog_delta import ClosureLimit
 
         original = sorted((ref.kind, ref.upstream_id) for ref in refs)
@@ -1366,6 +1368,7 @@ class SQLiteSearchBackend:
             yield
 
     def apply_catalog_delta(self, delta, expected_generation, *, on_phase=None):
+        """在独立影子克隆上串行应用一轮增量、校验别名与完整性并 CAS 切换线上代次。"""
         from app.catalog_delta import (
             DEFAULT_MAX_CLOSURE,
             ClosureLimit,
@@ -1561,8 +1564,7 @@ class SQLiteSearchBackend:
             if (info.st_dev, info.st_ino) != identity[:2]:
                 raise RuntimeError("Rollback lease inode changed")
             connection = _readonly(database, scope, previous)
-        # FTS5's integrity command requires a writable connection. Use a scratch
-        # database so validation cannot mutate a published generation.
+        # FTS5 的 integrity-check 需要可写连接；先备份到临时库再核验，绝不触碰已发布的只读代次文件
         with (
             closing(connection),
             tempfile.TemporaryDirectory(dir=scope.directory) as directory,
@@ -1628,6 +1630,7 @@ class SQLiteSearchBackend:
 
     @contextmanager
     def read_lease(self, *, control=None, allow_disabled=False):
+        """获取当前已发布代次的只读快照租约（持数据库文件共享锁防 GC 误删，同时绑定墓碑读视图）。"""
         scope = self._scope()
         if scope is None or not scope.directory.exists():
             if control is None and not os.getenv("M4_CONTROL_SOCKET"):

@@ -1,4 +1,8 @@
-"""Source-bound, request-scoped Tantivy sidecar adapter."""
+"""绑定来源指纹与请求级读租约的 Rust Tantivy sidecar 检索后端适配器。
+
+负责管理 query.sock / admin.sock 调用、8 槽有界线程池、带半开探针的指数退避熔断器，
+以及从 search -> rank -> commit_guard 全程钉住的 sidecar 租约快照（Snapshot）。
+"""
 
 import asyncio
 import contextvars
@@ -44,6 +48,7 @@ class Snapshot:
 
 
 class Breaker:
+    """按路由统计连续失败的熔断器：累计 5 次失败熔断（10s~60s 退避），到期仅放行 1 个半开探针。"""
     def __init__(self, clock):
         self.lock = threading.Lock()
         self.clock = clock
@@ -76,6 +81,7 @@ class Breaker:
 
 
 def decode_hit(item, q):
+    """把 sidecar 返回的 Hit JSON 校验并转为 CandidateHit，校验 span 越界与关系角色合法性。"""
     key = item["key"]
     library = int(item["library"])
     require(0 < library <= 2147483647 and str(library) == item["library"])
@@ -116,6 +122,7 @@ def decode_hit(item, q):
 
 
 class TantivySidecarBackend(Catalog):
+    """Tantivy sidecar 检索引擎实现：读路径走 query.sock 租约，写/发布路径继承自 Catalog。"""
     def __init__(self, settings, *, clock=time.monotonic, select_entry=None, kb_version=None):
         local = (
             str(Path(settings.navidrome_db_path).resolve()) if settings.navidrome_db_path else ""
@@ -150,7 +157,7 @@ class TantivySidecarBackend(Catalog):
         try:
             return await asyncio.shield(work)
         except asyncio.CancelledError:
-            # A running socket operation retains the slot until it really exits.
+            # 正在跑的阻塞 socket 调用退出后才会释放信号量；这里仅负责把遗留快照从 pending 清掉
             def cleanup(done):
                 if (
                     not done.cancelled()
@@ -167,7 +174,7 @@ class TantivySidecarBackend(Catalog):
         try:
             await self.run(self.release, result)
         except Busy:
-            # Under saturation let the server TTL expire without retaining query text.
+            # 线程池打满时不排队等 release，直接丢掉本地快照并交由服务端租约 TTL 自动过期回收
             with self.lock:
                 self.pending.pop(id(result), None)
 
@@ -201,7 +208,7 @@ class TantivySidecarBackend(Catalog):
         return result
 
     def search_candidates(self, request, *, budget=None, kinds=None):
-        # Subsonic supplies a profile deadline. _search still clamps to the lease TTL.
+        # Subsonic 会注入整次搜索的 deadline；底层 _search 仍会把上限进一步收紧到服务端租约 TTL
         deadline = query_deadline.get()
         ceiling = 5.0 if kinds and deadline is not None else 0.8
         end = min(deadline or float("inf"), time.monotonic() + ceiling) - 0.1
@@ -365,6 +372,7 @@ class TantivySidecarBackend(Catalog):
         return result
 
     def rank(self, candidates, accepted):
+        """把经调用者水合核验的证据下标交给 sidecar 执行重排与同录音折叠，严核折叠对归属合法集合。"""
         snap = self.snapshot(candidates, rank=True)
         entries = []
         authorized = {}
@@ -395,6 +403,7 @@ class TantivySidecarBackend(Catalog):
 
     @contextmanager
     def commit_guard(self, snapshot, refs):
+        """序列化响应前的最终一致性围栏：持共享发布锁、核对本地删除与 sidecar check 回执。"""
         with self.publication():
             snap = self.snapshot(snapshot)
             require(

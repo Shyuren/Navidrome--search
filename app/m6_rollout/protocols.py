@@ -1,4 +1,4 @@
-"""Dependency-injected seams for T-27a discovery, T-27b build and T-27c poll."""
+"""M6 发布引擎的依赖注入协议：解耦公开作品发现、专辑绑定/构建、源状态查询与增量轮询。"""
 
 from __future__ import annotations
 

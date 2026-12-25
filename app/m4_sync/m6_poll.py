@@ -31,7 +31,6 @@ from .docs import validate_projection as validate_projection
 from .incremental import approved_deletions, events_for, inventory_matches, scan
 from .isolation import Projection, evidence
 from .m6_quarantine import NATIVE_D_MAX, QuarantineError, QuarantineFrozen, QuarantineSyncSource
-from .owner import owner_fingerprint
 
 
 def _digest(value):
@@ -46,11 +45,15 @@ def _scope(cp):
     return (cp["source_instance"], cp["owner_fingerprint"], cp["proof"]["source_key"], 1)
 
 
+# 按来源、owner、凭据和原生 D 集合逐项核对，任一漂移立刻冻结增量
 def _identity(cp, source, gate):
     identity, proof = source.delta_identity()
-    instance, owner, key, _ = _scope(cp)
+    instance, owner, _, _ = _scope(cp)
+    gate.verify_owner(identity)
+    previous = gate.api_proof(cp["proof"])
+    key = previous["source_key"]
     if (
-        manifest_difference(cp["proof"], proof)
+        manifest_difference(previous, proof)
         or not all(
             (
                 instance,
@@ -66,7 +69,6 @@ def _identity(cp, source, gate):
         )
         or gate.instance != instance
         or gate.owner_fingerprint != owner
-        or owner_fingerprint(identity, instance) != owner
         or identity.source_key != key
         or key != gate.api_key
         or proof["source_key"] != key
@@ -77,10 +79,11 @@ def _identity(cp, source, gate):
         or gate.hidden_keys != gate.native_d_keys
     ):
         raise QuarantineFrozen("identity")
-    gate.verify_identity(source_key=key, libraries=proof["libraries"])
+    gate.verify_identity(libraries=proof["libraries"])
     gate.verify_proof(cp["proof"], baseline=False)
 
 
+# 用单行 checkpoint + 唯一 pending 索引保证单写者顺序推进，丢回执时按摘要原样重放
 class Outbox:
     def __init__(self, path):
         self.db = sqlite3.connect(path, isolation_level=None)
@@ -148,6 +151,7 @@ class Outbox:
             raise QuarantineFrozen("digest")
         return staged
 
+    # 先把待发批次和删除围栏同事务落盘，避免发往 Rust 前崩溃导致已删实体重新可见
     def save(self, cp, new, events, albums):
         staged = _stage(cp, new, events, albums)
         with self.write() as db:
@@ -165,6 +169,7 @@ class Outbox:
             )
         return staged
 
+    # empty/shadow/receipt/checkpoint 多属可重试或待人工确认边界，保留旧水位不强行覆盖冻结原因
     def publish(self, coordinator, build, *, source, gate, shadow, snapshot_matches):
         try:
             return self._publish(
@@ -198,6 +203,10 @@ class Outbox:
             )
             self.check(old)
             _identity(old, source, gate)
+            if gate.journal_identity is not None and (
+                getattr(coordinator.log, "source_identity", None) != gate.journal_identity
+            ):
+                raise QuarantineFrozen("journal_identity")
             events = list(staged.events)
             if (
                 not build.wire
@@ -220,6 +229,7 @@ class Outbox:
                 reply = coordinator.delta(build, events, revision=new["logical_rev"])
                 if reply["applied"] != len(events) or reply["visible"] != visible:
                     raise QuarantineFrozen("receipt")
+            # 必须等 Rust 回执、租约与影索引三处一致后才推进 checkpoint，否则旧水位不动
             if (
                 coordinator.log.binding(build.generation) != expected
                 or coordinator._lease(build.generation, visible) != expected[1]
@@ -274,6 +284,7 @@ def candidate_plan(staged, generation, *, kb_version, bindings_digest):
     )
 
 
+# 两遍全量物理盘点：内容摘要与总数完全一致后，才允许后续增量凭它确认真删除
 async def inventory_pair(source, gate):
     """Enumerate physical IDs twice; hash content before accepting absence."""
     wrapped = (
@@ -396,6 +407,7 @@ def _public(delta, source, gate, store):
             if projection.states[key] != "D":
                 raise QuarantineFrozen("native_d_drift")
             continue
+        # 正常实体退化为隔离态（V->D）绝不发上游 delete，而是围栏关联边两端并冻结等整代重建
         if item is None:
             gate.hidden_keys.add(key)
             # Fence both endpoints of every old incident edge until a clean
@@ -440,6 +452,7 @@ def _changes(cp, proposed, enrich, aliases):
         for key, targets in graph.items():
             if key in changed or changed.intersection(targets):
                 affected.update(x[6:] for x in (key, *targets) if x.startswith("album:"))
+    # 已删实体若仍被存活实体引用，说明增量闭包不完整，整批拒发防止悬空边
     if any(deleted.intersection(targets) for targets in dependencies.values()):
         raise ProjectionRefused("incomplete_closure")
     affected.update(k[6:] for k in changed if k.startswith("album:"))
@@ -483,7 +496,7 @@ async def poll(
         _identity(cp, source, gate)
         if inventory_passes is True:
             inventory_passes = await inventory_pair(source, gate)
-        window = dict(cp, proof=dict(cp["proof"]))
+        window = dict(cp, proof=gate.api_proof(cp["proof"]))
         if inventory_passes is not None:
             # A shrink must first be proven by two matching physical inventories.
             if inventory_passes[0] != inventory_passes[1]:
@@ -506,7 +519,7 @@ async def poll(
         if delta.library != (1,) or delta.source_identity != source.delta_identity()[0]:
             raise QuarantineFrozen("scope")
         if inventory_passes is not None:
-            delta = _inventory(delta, cp, inventory_passes, gate, timestamp)
+            delta = _inventory(delta, window, inventory_passes, gate, timestamp)
         public, aliases = _public(delta, source, gate, store)
 
         def guarded(rows):
@@ -514,11 +527,16 @@ async def poll(
             return enrich(rows) if enrich else rows
 
         new, events, albums = _changes(cp, public, guarded, aliases)
+        if cp["proof"]["source_key"] != gate.api_key:
+            new["proof"] = dict(
+                new["proof"], source_key=gate.source_key, api_source_key=gate.api_key
+            )
         if "ids" in new:
             new["proof"] = dict(
                 new["proof"], authoritative_counts={k: len(new["ids"][k]) for k in KINDS}
             )
         gate.check_public_rows(row for event in events for row in event["doc"] or ())
+        # 超过单批条数或帧字节上限时转整代候选构建，绝不把强依赖闭包拆成两批半发
         if len(events) > DELTA_BATCH_MAX or len(encode(events)) > MAX_PART_BYTES - 2048:
             raise CandidateRequired(_stage(cp, new, events, albums))
         staged = store.save(cp, new, events, albums)

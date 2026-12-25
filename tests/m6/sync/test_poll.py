@@ -442,3 +442,46 @@ async def test_full_quarantine(world):
     assert gate.check_public_rows(rows)["leaks"] == 0
     first, second = await inventory_pair(wrapped, gate)
     assert first == second and len(first["ids"]["song"]) == 8
+
+
+@pytest.mark.asyncio
+async def test_dual_journal_and_api(world):
+    from app.catalog_models import SourceIdentity
+    from app.m4_sync.m6_quarantine import QuarantineSyncSource
+
+    _, cp, args = world
+    gate = args["gate"]
+    journal = SourceIdentity("catalog-sqlite")
+    gate.journal_identity = journal
+    gate.source_key = journal.source_key
+    cp["owner_fingerprint"] = gate.owner_fingerprint = owner_fingerprint(journal, "local")
+    cp["proof"].update(source_key=journal.source_key, api_source_key=gate.api_key)
+    wrapped = QuarantineSyncSource(args["source"], gate)
+    await wrapped.probe_identity()
+    await poll(cp, **args)
+    with pytest.raises(QuarantineError):
+        gate.api_proof(dict(cp["proof"], api_source_key="other"))
+    with pytest.raises(QuarantineError):
+        gate.verify_identity(libraries=[1, 2])
+    gate.journal_identity = SourceIdentity("wrong")
+    with pytest.raises(QuarantineError):
+        await wrapped.probe_identity()
+
+
+@pytest.mark.asyncio
+async def test_native_missing_counts(world):
+    from app.m4_sync.m6_quarantine import validate_visible_counts
+
+    _, _, args = world
+    binding = replace(
+        args["gate"].binding, expected_visible=dict(song=458099, album=72992, artist=89816)
+    )
+    physical = dict(song=458105, album=72993, artist=89817)
+    missing = dict(song=66, album=19, artist=1)
+    states = {"song:D": 4, "album:D": 1}
+    counts = [458033, 72973, 89815]
+    assert validate_visible_counts(counts, physical, missing, states, binding=binding) == counts
+    with pytest.raises(QuarantineError):
+        validate_visible_counts([458034, *counts[1:]], physical, missing, states, binding=binding)
+    with pytest.raises(QuarantineError):
+        validate_visible_counts(counts, physical, dict(missing, song=65), states, binding=binding)

@@ -7,6 +7,8 @@ performs no I/O, reads no credentials and never sends library content outbound.
 
 from __future__ import annotations
 
+# M6 冻结共享契约：供发现（T-27a）、专辑绑定（T-27b）、增量轮询（T-27c）与灰度发布（T-27d）共用。
+# 本文件刻意保持纯内存无 I/O，不读凭据也不外发数据，改动常量阈值或正则会直接影响上下游校验门禁。
 import json
 import math
 import os
@@ -18,6 +20,7 @@ from types import MappingProxyType
 
 CONTRACT_VERSION = "v1"
 
+# 24 是含入口节点在内的系列闭包硬上限，避免 Rust 侧 WorkRef 上限（32）被单个庞大系列撑爆
 # L4 series closure: reachable nodes include the entry itself (24 passes, 25 blocks).
 MAX_SERIES_CLOSURE = 24
 
@@ -84,9 +87,37 @@ L1_SHELL_TOKENS = (
 )
 L1_WRAPPER_TOKENS = L1_SHELL_TOKENS
 
+# Extensions preserve the frozen v1 tuple.
+OST_EXTENSIONS = (
+    "主题曲合集", "主题歌合集", "主題歌合集", "主題曲合集", "主題歌集", "主題歌全集",
+    "主題歌コレクション", "主題歌シングル", "全曲集", "音楽集", "劇伴音楽集",
+    "bgm集", "bgm collection", "bgm大全集", "原声", "原聲", "原聲音樂", "配樂",
+    "オリジナル・サントラ", "オリジナル サウンドトラック", "サウンド・トラック",
+    "オープニングテーマ", "エンディングテーマ", "opening theme", "ending theme",
+    "original television soundtrack", "original series soundtrack", "original game soundtrack",
+    "original video game soundtrack", "original motion picture sound track", "sound track",
+    "original television score", "theme song collection", "theme songs", "original tv soundtrack",
+    "电视剧原声音乐专辑", "影视原声音乐专辑", "原声音乐专辑", "原声专辑", "原声大碟",
+    "动画原声音乐", "游戏原声音乐", "電影原聲", "電視劇原聲", "遊戲原聲",
+    "主題歌ベスト", "主題歌", "テーマソング コレクション", "テーマソングコレクション",
+    "テーマソング", "テーマ曲", "劇伴", "サントラ", "キャラクターソング",
+    "挿入歌", "tvサイズ", "bgm", "主题曲", "主题歌", "片头曲", "片尾曲", "插曲",
+    "影视原声", "电视剧原声", "电影原声", "网剧原声", "动画原声", "游戏原声",
+    "原声音乐", "原声集", "配乐", "theme song", "original score",
+    "电视剧原声带", "影视原声带", "网剧原声带", "动画原声带", "游戏原声带",
+)
+MEDIA_CONTEXT = (
+    "tv", "tvドラマ", "ドラマ", "映画", "アニメ", "テレビドラマ", "特撮", "ゲーム",
+    "動畫", "动画", "动漫", "游戏", "電視劇", "電影", "剧场版", "网剧", "特摄",
+    "tv series", "tv anime", "anime", "video game", "tv drama", "tvアニメ", "テレビアニメ", "劇場版", "电视剧", "电影", "television series")
+CONTEXT_COLLECTIONS = (
+    "ソングコレクション", "ソングベスト", "ボーカルアルバム",
+    "song best", "song collection", "music collection", "vocal album",
+)
+
 L1_WRAPPER_RE = re.compile(
     r"(?:^|[\s\-_:：·・])("
-    + "|".join(re.escape(token) for token in L1_SHELL_TOKENS)
+    + "|".join(re.escape(token) for token in (*OST_EXTENSIONS, *MEDIA_CONTEXT, *L1_SHELL_TOKENS))
     + r")(?=$|[\s\-_:：·・])",
     re.IGNORECASE,
 )
@@ -210,6 +241,7 @@ def public_name_reason(text: str, *, max_length: int = PUBLIC_NAME_MAX_LENGTH) -
         text.encode("utf-8")
     except UnicodeEncodeError:
         return "encoding"
+    # 原始字符串与 NFKC 归一化后各扫一遍，防止全角字符、兼容字母或变体符号绕过敏感规则
     for value in (text, ud.normalize("NFKC", text)):
         for reason, pattern in SENSITIVE_NAME_RULES:
             if pattern.search(value):
@@ -533,9 +565,11 @@ def parse_l3_response(raw: bytes | str, *, validator=None) -> dict:
     except UnicodeDecodeError:
         raise L3ResponseError("encoding") from None
     if text.startswith("\ufeff"):
+        # 显式拒绝 UTF-8 BOM，避免不同 JSON 解析器对前置不可见字符处理不一致
         raise L3ResponseError("encoding")
     stripped = text.lstrip()
     if not stripped or stripped.startswith("```"):
+        # L3 强要求纯 JSON 对象，故意不剥离 Markdown 代码块，避免模型夹带废话漏网
         raise L3ResponseError("json")
     decoder = json.JSONDecoder(
         object_pairs_hook=_unique_object,

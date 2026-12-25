@@ -1,4 +1,8 @@
-"""Peer-authenticated control stream. A commit connection pins the shared fence."""
+"""基于 Linux Unix Socket SO_PEERCRED 鉴权的控制面 IPC 服务端与 Edge 客户端。
+
+支持四类操作：watch（持久推送路由与健康状态）、commit（响应发出前钉住共享提交围栏，
+直到客户端发完响应头关闭连接才释放）、check（跨进程查墓碑）和 ai（提交脱敏公开词）。
+"""
 
 import fcntl
 import os
@@ -21,6 +25,7 @@ def send(sock, **fields):
 
 
 def peer(sock, uid):
+    """通过内核 SO_PEERCRED 校验对端真实 UID，拒绝非预期用户进程连入控制 socket，返回对端 PID。"""
     pid, actual, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if actual != uid:
         raise ControlUnavailable
@@ -64,6 +69,7 @@ class Handler(socketserver.StreamRequestHandler):
                     if not worker.ready():
                         return
                     send(sock, valid=True)
+                    # 阻塞读 1 字节直到 Edge 发完 http.response.start 后主动关连接，期间一直持共享围栏锁
                     sock.recv(1)
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
             return
@@ -106,8 +112,7 @@ class Handler(socketserver.StreamRequestHandler):
         with control.cv:
             if control.epoch != epoch or control.last != last or not worker.ack(epoch):
                 return None
-            # A concurrent writer may briefly hold EX. Never block the next
-            # broadcast, and return only the observation bound to this ACK.
+            # 并发切换可能短暂持有排他锁；这里小步退让而不阻塞广播，且只返回与本次 ACK 绑定的观测时间
             deadline = time.monotonic() + READY_STALE_S
             while control.live() and control.epoch == epoch and control.last == last:
                 try:
@@ -175,7 +180,7 @@ def request(op, **params):
 
 
 class RemoteGate:
-    """Only sanitized tokens cross IPC. The coordinator runs the provider."""
+    """Edge 侧 AI 闸门代理：仅把脱敏公开词发给控制面，真正调外部模型只在控制面进程执行。"""
 
     def admit(self, worker, event, expires):
         try:
@@ -192,6 +197,7 @@ class RemoteGate:
 
 
 class Client:
+    """Edge 侧后台监听线程：断线自动重连控制面 watch 流，本地缓存最近 2 秒内确认过的路由快照。"""
     def __init__(self):
         self.stop = threading.Event()
         self.current = None

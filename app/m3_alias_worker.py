@@ -1,4 +1,8 @@
-"""Bounded, isolated suggestions. No lexicon writes or authorization cache."""
+"""M3 有界、隐私隔离的后台别名建议工作器。
+
+只接收已脱敏的公开词项，不直接写主词典也不缓存授权信息；队列满即丢弃、带滑动窗口限流和
+60 秒熔断器，远程 provider 额外限制只能发送独立公开词表中的词，防止私有曲库名外泄。
+"""
 
 import asyncio
 import inspect
@@ -21,7 +25,7 @@ _windows = WeakKeyDictionary()
 _window_lock = threading.Lock()
 _provider_slot = threading.Lock()
 _TOKEN = re.compile(r"[a-z]{1,32}(?:[0-9]{1,3})?\Z")
-# Independent public vocabulary; never populated from the catalog or queries.
+# 独立于用户曲库与搜索词的公开词白名单，远程 provider 只允许发送这里面的词
 PUBLIC_TOKENS = frozenset({"song", "album", "artist", "live", "acoustic", "remix"})
 
 
@@ -41,12 +45,12 @@ class AliasSuggestion:
 
 class LocalProvider:
     async def suggest(self, tokens):
-        # Conservative local normalization only; proposals still require review.
+        # 本地兜底实现仅原样回传公开词，仍标记为 pending_review 等待后续核验
         return tokens
 
 
 class AliasWorker:
-    """Queue public suggestions only. M6 validates them against a pinned base Doc."""
+    """异步消费公开词建议队列，所有建议均停留在待复核状态，后续由 M6 对照基础文档再校验。"""
 
     def __init__(self, settings, provider=None, *, clock=None, timeout=None, gate=None):
         self.gate = gate
@@ -93,8 +97,7 @@ class AliasWorker:
                 or not math.isfinite(event.confidence) or not 0 <= event.confidence <= 1):
             return False
         normalized = tuple(dict.fromkeys(t.strip().casefold() for t in tokens))
-        # Injected remote adapters must explicitly declare their boundary. Even
-        # then only independently public words can leave this process.
+        # 外部注入的远程适配器必须显式声明 remote=True，且只允许独立公开词表里的词离开进程
         if getattr(self.provider, "remote", False) and not set(normalized) <= PUBLIC_TOKENS:
             return False
         with self._lock:
@@ -156,8 +159,7 @@ class AliasWorker:
                 failed = False
                 try:
                     async with asyncio.timeout(owner.timeout):
-                        # Synchronous providers are deliberately unsupported:
-                        # cancelling to_thread cannot stop their actual work.
+                        # 故意不支持同步 provider：asyncio 取消 to_thread 无法真正中断已在跑的线程
                         if not inspect.iscoroutinefunction(owner.provider.suggest):
                             raise TypeError("Async provider required")
                         reply = await owner.provider.suggest(event.normalized_public_tokens)
@@ -182,7 +184,7 @@ class AliasWorker:
                 finally:
                     if self.gate is not None:
                         self.gate.finish(failed=failed)
-                    # Do not retain verified references in the review queue.
+                    # 消费完毕立刻丢弃事件对象，避免把 verified_refs 长期滞留在复核队列或内存里
                     del event
             return tuple(suggestions)
         finally:

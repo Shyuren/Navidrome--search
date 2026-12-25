@@ -21,6 +21,7 @@ REQUEST_LIMIT = 12 * 1024 * 1024
 decode_budget = ContextVar('subsonic_decode_budget', default=None)
 
 
+# 单次请求共享的解码字节预算，防止多次上游回填或压缩响应累积撑爆内存
 class DecodeBudget:
     """One request's monotonically consumed decoded-byte allowance."""
 
@@ -38,6 +39,7 @@ class DecodeBudget:
         self.remaining -= size
 
 
+# 按 64 KiB 分块流式解压 gzip，每次按剩额限幅，确保压缩炸弹在分配大缓冲前即中止
 async def read_frame(response, budget):
     """Read raw HTTP bytes; bound decompressor output before allocating it."""
     encoding = response.headers.get('content-encoding', '').lower()
@@ -78,6 +80,7 @@ async def read_frame(response, budget):
 AUTH_KEYS = {'u', 't', 's', 'p', 'c', 'v', 'f', 'format', 'player'}
 
 
+# 严检路径、表单、重复键与认证参数冲突；非增强目标返回 Bypass，畸形或越界参数返 Error
 def parse(method, path, query_bytes, headers, body):
     try:
         if len(path.encode()) + len(query_bytes) > 8192 or len(body) > 65536:
@@ -85,10 +88,12 @@ def parse(method, path, query_bytes, headers, body):
         params = tuple(parse_qsl(query_bytes.decode('utf-8'), keep_blank_values=True,
                                  encoding='utf-8', errors='strict'))
         hs = {k.decode().lower(): v.decode('latin-1') for k, v in headers}
+        media = hs.get('content-type', '').split(';', 1)[0].strip().lower()
+        is_form = (method == 'POST' and media == 'application/x-www-form-urlencoded'
+                   and 'content-encoding' not in hs
+                   and sum(k.lower() == b'content-type' for k, _ in headers) == 1)
         form = tuple(parse_qsl(body.decode('utf-8'), keep_blank_values=True,
-                               encoding='utf-8', errors='strict')) if (
-            method == 'POST' and hs.get('content-type', '').split(';')[0] ==
-            'application/x-www-form-urlencoded') else ()
+                               encoding='utf-8', errors='strict')) if is_form else ()
         if len(params) + len(form) > 128:
             return Error()
         values = {}
@@ -106,11 +111,15 @@ def parse(method, path, query_bytes, headers, body):
             values.update(local)
         bypass = Bypass(method, path, params, body)
         match = re.fullmatch(r'/rest/(search|search2|search3)(?:\.view)?', path)
+        # 仅放行已读完的无类型空体查询，未知正文不能当作 URL 参数请求处理。
+        empty_post = (not body and 'content-type' not in hs
+                      and hs.get('content-length', '0') == '0'
+                      and 'transfer-encoding' not in hs and 'content-encoding' not in hs
+                      and match and match[1] in {'search2', 'search3'})
         fmt = values.get('f', 'xml').lower()
         if (not match or method not in {'GET', 'POST'} or fmt not in {'xml', 'json'}
                 or 'callback' in values or 'jsonp' in values
-                or (method == 'POST' and not hs.get('content-type', '').startswith(
-                    'application/x-www-form-urlencoded'))):
+                or (method == 'POST' and not (is_form or empty_post))):
             return bypass
         op = match[1]
         query = values.get('query', '').strip().strip('\"\'').strip()
@@ -166,6 +175,7 @@ def decode_objects(wire, *, budget=None):
     return decode(wire, budget=budget, objects=True)
 
 
+# 严格解码 Subsonic JSON/XML：拦重复键、NaN、超 32 层嵌套与 XML 外部实体，同一帧不重复扣预算
 def decode(wire, *, budget=None, objects=False):
     budget = budget or decode_budget.get() or DecodeBudget()
     data = wire.body
@@ -244,6 +254,7 @@ def decode(wire, *, budget=None, objects=False):
     return root, meta
 
 
+# 序列化响应一律加 private, no-store，避免共享缓存把单个调用者的鉴权结果串给他人
 def serialize(meta, group, fmt, tags=None):
     root = {'status': meta.status, 'version': meta.version}
     for k, v in (('type', meta.type), ('serverVersion', meta.server_version), ('openSubsonic', meta.open_subsonic)):
@@ -296,6 +307,7 @@ class IncompleteWindow(ValueError):
     pass
 
 
+# 仅渲染完整窗口内的 Verified 行，按类型白名单裁字段，并补齐 search2 专辑的 title/isDir 约定
 def visible_groups(req, result):
     bounded = {}
     for kind, source in result.groups.items():
@@ -350,12 +362,15 @@ def visible_groups(req, result):
     return groups
 
 
-def render(req, meta, result):
+def render(req, meta, result, *, standard_xml=False):
     try:
         groups = visible_groups(req, result)
     except IncompleteWindow:
         return fail(meta, 0, 'Verification window incomplete', req.format)
     key = {'search': 'searchResult', 'search2': 'searchResult2', 'search3': 'searchResult3'}[req.op]
+    # 直接使用结果分组名，避免 search2 专辑和歌曲同为 Child 后丢失归属。
+    if standard_xml:
+        return serialize(replace(meta, status='ok'), {key: groups}, req.format)
     tags = {'artist': 'ArtistID3' if req.op == 'search3' else 'Artist',
             'album': 'AlbumID3' if req.op == 'search3' else 'Child', 'song': 'Child'}
     return serialize(replace(meta, status='ok'), {key: groups}, req.format, tags)

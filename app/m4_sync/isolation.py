@@ -1,4 +1,9 @@
-"""Classify source names before constructing public records."""
+"""公开元数据名称的隐私与控制字符分类隔离层（V/C/S/D/P 五态裁决）。
+
+在元数据写入公开索引或输出给客户端之前，逐条核验标题/歌手/专辑名：
+V=原生安全，C=经审批净化已知控制字节，S=经审批脱敏含凭据形态标题，
+D/P=未获审批的异常或私密条目，直接隐藏不入公开索引。
+"""
 
 import re
 from copy import deepcopy
@@ -33,6 +38,7 @@ def match(records, owner, library, kind, ident):
 
 
 def classify(raw, kind, approval):
+    """按五态策略判定名称可见性，返回 (状态码, 公开展示名或 None, 附加别名列表)。"""
     from app.m4_edge.wire import has_credentials
 
     from .docs import ProjectionRefused, _public_name
@@ -66,6 +72,7 @@ def classify(raw, kind, approval):
 
 
 class Projection:
+    """在单次全量构建中维护各实体的隔离态、已隐藏键集合与审批别名表，过滤掉指向隐藏实体的边。"""
     def __init__(self, owner, records):
         self.owner = owner
         self.records = records

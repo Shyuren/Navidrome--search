@@ -1,4 +1,8 @@
-"""Shared rollout value objects and sanitized error codes for M6 T-27d."""
+"""M6 灰度发布共享的不可变值对象、六元组身份与脱敏错误码。
+
+所有映射字段在 __post_init__ 中冻结为 MappingProxyType，防止候选产物在校验通过后
+被下游意外原地修改；所有 RolloutError 仅携带固定原因码，不透出私有路径或曲目名。
+"""
 
 from __future__ import annotations
 
@@ -15,7 +19,7 @@ from app.m5_kb.m6_contract import (
 
 
 class RolloutError(ValueError):
-    """Base rollout failure with a sanitized reason code."""
+    """灰度发布异常基类，仅携带脱敏后的短原因码（reason）。"""
 
     def __init__(self, reason: str):
         self.reason = reason
@@ -48,7 +52,7 @@ def album_key(seed: AlbumSeed) -> str:
 
 @dataclass(frozen=True)
 class RolloutTuple:
-    """Frozen candidate generation identity checked before any switch."""
+    """切换前必须逐项核对的冻结六元组身份（代次、修订号、序号、KB 版本、绑定摘要、词典摘要）。"""
 
     generation: str
     revision: int | str
@@ -80,7 +84,7 @@ class RolloutTuple:
 
 @dataclass(frozen=True)
 class CandidateArtifact:
-    """Output of T-27b immutable candidate build consumed by verification."""
+    """不可变候选构建产物，封装快照路径、校验摘要、隔离/断边指标与双端一致性凭证。"""
 
     tuple: RolloutTuple
     snapshot_dir: str
@@ -146,7 +150,7 @@ class CandidateArtifact:
 
 @dataclass(frozen=True)
 class AlbumState:
-    """Authoritative source state used for build completion CAS checks."""
+    """用于构建完成后 CAS 复核的权威专辑状态，检测构建期间是否发生删歌、改成员或权限撤销。"""
 
     album_key: str
     seed: AlbumSeed | None = None
@@ -159,7 +163,7 @@ class AlbumState:
 
 @dataclass(frozen=True)
 class AlbumEvent:
-    """One affected-album or deletion event from the incremental queue."""
+    """增量队列消费的单条受影响专辑或删除事件。"""
 
     album_key: str
     seed: AlbumSeed | None = None

@@ -270,6 +270,9 @@ pub trait KbSnapshot: Send + Sync {
     }
 }
 pub trait KbReader: Send + Sync {
+    fn projection_engine(&self) -> Option<&Engine> {
+        None
+    }
     fn release(&self, _lease: &str) {}
     fn search(
         &self,
@@ -286,6 +289,7 @@ pub trait KbReader: Send + Sync {
 }
 
 pub struct KbChanges<'a> {
+    prior: Option<&'a WorkKbHandle>,
     previous: Identity,
     added: &'a [Doc],
     removed: &'a [String],
@@ -304,6 +308,9 @@ pub struct WorkKbSnapshot {
 pub struct WorkKbReader(Engine);
 
 impl KbReader for WorkKbReader {
+    fn projection_engine(&self) -> Option<&Engine> {
+        Some(&self.0)
+    }
     fn release(&self, lease: &str) {
         self.0.release(lease);
     }
@@ -468,14 +475,20 @@ impl WorkKbSnapshot {
         })
     }
 
-    fn reader(&self, index: &Index, path: &Path, tuple: &Identity) -> R<Arc<dyn KbReader>> {
+    fn reader(
+        &self,
+        index: &Index,
+        path: &Path,
+        tuple: &Identity,
+        prior: Option<&WorkKbHandle>,
+    ) -> R<Arc<dyn KbReader>> {
         #[derive(Deserialize)]
         struct Metadata {
             dictionary_hash: String,
             series: Vec<SeriesEdge>,
         }
         node(path, true)?;
-        let handle = WorkKbHandle::open_readonly(path, tuple)?;
+        let handle = WorkKbHandle::reopen(path, tuple, prior)?;
         let metadata: Metadata =
             serde_json::from_slice(&fs::read(path.join("work-kb.json")).map_err(bad)?)
                 .map_err(bad)?;
@@ -488,7 +501,7 @@ impl WorkKbSnapshot {
             tuple.revision,
             tuple.sequence,
         )?
-        .attach_work_kb(handle)?;
+        .bind_work_kb(handle)?;
         Ok(Arc::new(WorkKbReader(engine)))
     }
 }
@@ -539,7 +552,7 @@ impl KbSnapshot for WorkKbSnapshot {
                 .and_then(|dir| dir.sync_all())
                 .map_err(bad)?;
         }
-        self.reader(&index, &path, &tuple)
+        self.reader(&index, &path, &tuple, None)
     }
 
     fn open_committed(
@@ -550,10 +563,12 @@ impl KbSnapshot for WorkKbSnapshot {
     ) -> R<Option<Arc<dyn KbReader>>> {
         let path = self.path(&tuple.generation)?;
         node(&path, true)?;
+        let prior = changes.as_ref().and_then(|c| c.prior);
         if let Some(KbChanges {
             previous,
             added,
             removed,
+            ..
         }) = changes
         {
             let head = if path.join("head.json").try_exists().map_err(bad)? {
@@ -599,10 +614,18 @@ impl KbSnapshot for WorkKbSnapshot {
                         deletes.push((key, library.into()));
                     }
                 }
-                work_kb::append_delta(&path, &old.identity, tuple, &puts, &deletes, &self.aliases)?;
+                work_kb::append_checked(
+                    &path,
+                    &old.identity,
+                    tuple,
+                    &puts,
+                    &deletes,
+                    &self.aliases,
+                    prior,
+                )?;
             }
         }
-        self.reader(index, &path, tuple).map(Some)
+        self.reader(index, &path, tuple, prior).map(Some)
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -799,16 +822,74 @@ struct Inner {
     pins: Vec<(String, Weak<Engine>)>,
     kb: Option<Arc<dyn KbReader>>,
 }
+impl Inner {
+    fn active_identity(&self) -> Option<Identity> {
+        let gen = self.m.active.as_ref()?;
+        let kb = self.m.gens.get(gen)?.kb.as_ref()?;
+        Some(kb.tuple(gen, self.m.rev, self.m.seq))
+    }
+}
+
+// Keep just one wakeup pending. The worker pins the current reader, never
+// a queue of retired readers, and does all index I/O outside the mutex.
+fn warm_current(inner: &Weak<Mutex<Inner>>) -> Option<()> {
+    let (reader, identity, _pin) = {
+        let catalog = inner.upgrade()?;
+        let s = catalog.lock().ok()?;
+        if s.dead {
+            return None;
+        }
+        (s.kb.clone()?, s.active_identity()?, s.engine.clone()?)
+    };
+    let engine = reader.projection_engine()?;
+    let install = engine.prepare_projections(&identity)?;
+    let catalog = inner.upgrade()?;
+    let s = catalog.lock().ok()?;
+    if !s.dead
+        && s.kb
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &reader))
+        && s.active_identity().as_ref() == Some(&identity)
+    {
+        install();
+    }
+    drop(s);
+    #[cfg(test)]
+    crate::recall::soft_budget::after_install(engine, &identity);
+    Some(())
+}
+
 pub struct Catalog {
     root: PathBuf,
     _lock: File,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
+    warm: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     fail: AtomicUsize,
     building: Mutex<()>,
     hook: Mutex<Option<Arc<dyn KbSnapshot>>>,
     snapshots: Mutex<Vec<Arc<dyn KbSnapshot>>>,
 }
 impl Catalog {
+    fn install_reader(&self, s: &mut Inner, reader: Option<Arc<dyn KbReader>>) {
+        s.kb = reader;
+        if s.kb.is_none() {
+            return;
+        }
+        let wake = self.warm.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let inner = Arc::downgrade(&self.inner);
+            // Failure to start the optional worker leaves checked store reads enabled.
+            let _ = std::thread::Builder::new()
+                .name("kb-projections".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        warm_current(&inner);
+                    }
+                });
+            tx
+        });
+        let _ = wake.try_send(());
+    }
     pub fn open(root: &Path, owner: &str, schema: &str) -> R<Self> {
         Self::open_with_kb(root, owner, schema, None)
     }
@@ -876,7 +957,8 @@ impl Catalog {
             building: Mutex::new(()),
             snapshots: Mutex::new(hook.iter().cloned().collect()),
             hook: Mutex::new(hook),
-            inner: Mutex::new(Inner {
+            warm: Default::default(),
+            inner: Arc::new(Mutex::new(Inner {
                 m,
                 stamp,
                 dead: false,
@@ -887,7 +969,7 @@ impl Catalog {
                 leases: HashMap::new(),
                 pins: vec![],
                 kb: None,
-            }),
+            })),
         };
         {
             let mut s = c.inner.lock().map_err(bad)?;
@@ -941,7 +1023,11 @@ impl Catalog {
         Ok(data)
     }
     fn lock(&self) -> R<MutexGuard<'_, Inner>> {
+        #[cfg(test)]
+        let start = Instant::now();
         let mut s = self.inner.lock().map_err(bad)?;
+        #[cfg(test)]
+        crate::recall::soft_budget::lock_wait(start.elapsed());
         self.validate(&s)?;
         if let Some(g) = &s.m.active {
             let t = s.m.gens.get(g).ok_or(Error::Corrupt)?;
@@ -1250,8 +1336,9 @@ impl Catalog {
         let e = Arc::new(Engine::open(idx, g.clone(), s.m.rev, s.m.seq)?);
         s.pins.retain(|(_, w)| w.strong_count() > 0);
         s.pins.push((g.clone(), Arc::downgrade(&e)));
-        s.kb = self.mount(&s.m, &g, idx, None)?;
+        let reader = self.mount(&s.m, &g, idx, None)?;
         s.engine = Some(e);
+        self.install_reader(s, reader);
         Ok(())
     }
     pub(crate) fn claim(&self, id: &str, rank: bool) -> R<Arc<Engine>> {
@@ -1679,6 +1766,11 @@ impl Catalog {
         t.disk = Some(Disk::capture(&path, nonce()?)?);
         let gen = p.delta.gen.clone();
         let changes = t.kb.as_ref().map(|identity| KbChanges {
+            prior: s
+                .kb
+                .as_ref()
+                .and_then(|r| r.projection_engine())
+                .map(Engine::handle),
             previous: identity.tuple(&gen, m.rev, m.seq),
             added: &p.add,
             removed: &p.remove,
@@ -1696,7 +1788,7 @@ impl Catalog {
         s.pins.retain(|(_, pin)| pin.strong_count() > 0);
         s.pins.push((gen, Arc::downgrade(&engine)));
         s.engine = Some(engine);
-        s.kb = reader;
+        self.install_reader(s, reader);
         Ok(())
     }
     pub fn rollback(&self, old: &str, new: &str, rev: u64) -> R<PublishReply> {
@@ -2085,7 +2177,7 @@ impl Store for Catalog {
         )?;
         let kb_reader = if let (Some(kb), Some(identity), Some(path)) = (snapshot, &tuple, &kb_path)
         {
-            Some(kb.reader(&candidate, path, identity)?)
+            Some(kb.reader(&candidate, path, identity, None)?)
         } else {
             None
         };
@@ -2171,7 +2263,7 @@ impl Store for Catalog {
         s.pins.retain(|(_, w)| w.strong_count() > 0);
         s.pins.push((r.tx, Arc::downgrade(&engine)));
         s.engine = Some(engine);
-        s.kb = kb_reader;
+        self.install_reader(&mut s, kb_reader);
         Ok(reply)
     }
     fn delta(&self, r: Delta) -> R<DeltaReply> {
@@ -2205,7 +2297,15 @@ impl Store for Catalog {
             return Ok(reply);
         }
         require(s.m.active.as_ref() == Some(&r.gen) && s.m.rev == r.rev && s.m.seq + 1 == r.from)?;
-        self.apply(&mut s, r)?;
+        // A retired cache can own tens of thousands of allocations. Keep
+        // its last reference alive until after releasing the query mutex.
+        let retired = s.kb.clone();
+        #[cfg(test)]
+        crate::recall::soft_budget::delta_locked();
+        let result = self.apply(&mut s, r);
+        drop(s);
+        drop(retired);
+        result?;
         Ok(reply)
     }
     fn acquire(&self, r: Acquire) -> R<AcquireReply> {
