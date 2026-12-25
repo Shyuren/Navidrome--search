@@ -8,11 +8,14 @@ import json
 import os
 import re
 import sqlite3
+
 import threading
 import unicodedata
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
+
+import zhconv
 
 from app.search_text import _normalize, _variants, strip_query_quotes
 
@@ -416,10 +419,83 @@ class WorkIndex:
         return self._names.get(_key(query))
 
 
+def _foreign_key(text):
+    return zhconv.convert(_key(text), "zh-cn")
+
+
+@lru_cache(maxsize=2)
+def _foreign_lookup(path, stamp):
+    """Keep mined names exact. Pinyin initials would collide across large dictionaries."""
+    from app.m4_sync.isolation import safe
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.keys() - {"artists", "songs", "ambiguous_songs"}:
+        raise ValueError("Invalid foreign dictionary")
+    normal, bare = {}, {}
+
+    def add(table, trigger, name, kind):
+        values = table.setdefault(_foreign_key(trigger), [])
+        if len(values) < 8 and (name, kind) not in values:
+            values.append((name, kind))
+
+    def validate(names):
+        if not all(safe(name) and len(name) <= 256 for name in names):
+            raise ValueError("Invalid foreign alias")
+
+    for kind in ("song", "artist"):
+        for original, aliases in data.get(kind + "s", {}).items():
+            if not isinstance(aliases, list):
+                raise ValueError("Invalid foreign aliases")
+            names = [original, *aliases]
+            validate(names)
+            for trigger in names:
+                for name in names[:8]:
+                    if trigger != name:
+                        add(normal, trigger, name, kind)
+    for alias, records in data.get("ambiguous_songs", {}).items():
+        for row in records:
+            title, artist, aliases = row["title"], row["artist"], row["artist_aliases"]
+            if not isinstance(aliases, list):
+                raise ValueError("Invalid performer aliases")
+            validate([alias, title, artist, *aliases])
+            add(bare, alias, title, "song")
+            for singer in [artist, *aliases]:
+                for trigger in (alias + singer, singer + alias):
+                    add(normal, trigger, f"{title} {artist}", "song")
+    return normal, bare
+
+
+class ForeignAliases:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.stamp = None
+        self.tables = {}, {}
+
+    def lookup(self, query):
+        with self.lock:
+            try:
+                stat = self.path.stat()
+                stamp = stat.st_mtime_ns, stat.st_ino, stat.st_size
+                if stamp != self.stamp:
+                    self.stamp = stamp
+                    self.tables = _foreign_lookup(self.path, stamp)
+            except FileNotFoundError:
+                self.stamp = None
+                self.tables = {}, {}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                pass  # Retain the previous complete snapshot during a broken update.
+            key = _foreign_key(query)
+            normal, bare = self.tables
+            return normal.get(key, ()), bare.get(key, ())
+
+
 class QueryExpander:
     def __init__(self, settings, executor, version):
         path = (getattr(settings, "custom_aliases_path", None) or os.getenv("CUSTOM_ALIASES_PATH")
                 or os.getenv("QUERY_ALIASES_PATH"))
+        self.foreign = ForeignAliases(Path(__file__).with_name("foreign_aliases.json"))
+        self.foreign.lookup("")
         self.aliases = QueryAliases(path)
         self.aliases.expand_by_kind("")
         root = getattr(settings, "work_kb_snapshot_dir", None) or os.getenv("WORK_KB_SNAPSHOT_DIR")
@@ -436,7 +512,8 @@ class QueryExpander:
             return []
         groups = self.aliases.expand_by_kind(term, limit=5)
         key = _key(term)
-        choices = []
+        normal, bare = self.foreign.lookup(term)
+        choices = [(name, kind) for name, kind in normal if kind in kinds]
         if "song" in kinds:
             title = self.index.lookup(term) if self.index else None
             if title:
@@ -446,6 +523,14 @@ class QueryExpander:
                 choices.extend((name, kind) for name in groups[kind + "s"])
         if "song" in kinds:
             choices.extend((name, "song") for name in work_queries(term))
+            # A legacy dictionary can contain the same translation (e.g. First Love).
+            # Defer it to the last optional slot even in that case. Edge ranks all
+            # extension hits behind exact primary results on separate short leases.
+            if bare:
+                deferred = {_key(name) for name, _ in bare}
+                choices = [(name, kind) for name, kind in choices
+                           if kind != "song" or _key(name) not in deferred]
+                choices.extend(bare)
         result = {}
         for name, kind in choices:
             candidate = _key(name)

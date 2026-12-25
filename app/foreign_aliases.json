@@ -1,0 +1,47 @@
+{
+  "artists": {
+    "Eagles": ["老鹰乐队", "鹰乐队"],
+    "Linkin Park": ["林肯公园"],
+    "Carpenters": ["卡朋特兄妹", "卡朋特乐队"],
+    "Queen": ["皇后乐队"],
+    "Céline Dion": ["席琳迪翁", "席琳·迪翁"],
+    "George Michael": ["乔治迈克尔"],
+    "John Denver": ["约翰丹佛"],
+    "Richard Marx": ["理查德马克斯"],
+    "Westlife": ["西城男孩"],
+    "米津玄師": ["米津玄师", "Kenshi Yonezu"],
+    "中島みゆき": ["中岛美雪"],
+    "久石譲": ["久石让"],
+    "宇多田ヒカル": ["宇多田光"],
+    "いきものがかり": ["生物股长"],
+    "高橋洋子": ["高桥洋子"],
+    "少女時代": ["少女时代"],
+    "소녀시대": ["少女时代"],
+    "방탄소년단": ["防弹少年团", "BTS"],
+    "싸이": ["鸟叔", "PSY"],
+    "아이유": ["李知恩", "IU"]
+  },
+  "songs": {
+    "Hotel California": ["加州旅馆"],
+    "Yesterday Once More": ["昨日重现"],
+    "My Heart Will Go On": ["我心永恒"],
+    "Bohemian Rhapsody": ["波西米亚狂想曲"],
+    "残酷な天使のテーゼ": ["残酷天使的行动纲领"],
+    "世界が終るまでは…": ["直到世界尽头"],
+    "Take Me Home, Country Roads": ["乡村路带我回家"],
+    "Right Here Waiting": ["此情可待"],
+    "Scarborough Fair": ["斯卡布罗集市"],
+    "Careless Whisper": ["无心呢喃", "无心快语"],
+    "Lemon Tree": ["柠檬树"],
+    "You Raise Me Up": ["你鼓舞了我"],
+    "강남스타일": ["江南风格", "江南Style"],
+    "좋은 날": ["美好的一天"]
+  },
+  "ambiguous_songs": {
+    "初恋": [{"title": "First Love", "artist": "宇多田ヒカル", "artist_aliases": ["宇多田光", "Hikaru Utada"]}],
+    "青鸟": [{"title": "ブルーバード", "artist": "いきものがかり", "artist_aliases": ["生物股长"]}],
+    "秘密": [{"title": "Secret", "artist": "Madonna", "artist_aliases": ["麦当娜"]}],
+    "奇迹": [{"title": "キセキ", "artist": "GReeeeN", "artist_aliases": []}],
+    "自由": [{"title": "Freedom", "artist": "George Michael", "artist_aliases": ["乔治迈克尔"]}]
+  }
+}
