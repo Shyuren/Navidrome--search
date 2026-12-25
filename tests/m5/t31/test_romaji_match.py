@@ -257,3 +257,31 @@ def test_annotation_collisions(snapshot):
     assert match(db, song).reason == "review"
     db = snapshot(single("ignited -ignited-", "T.M.Revolution"))
     assert not match(db, Song("ignited -アナザー-（燃烧）", TMR)).rid
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "(器乐版)", "(不插电版)", "(重录版)", "(伴奏)", "(翻唱版)",
+        "（器樂）", "(不插电)", "(重录)", "(管弦)", "(交响)", "(水之证)（重录版）",
+        "(from アレンジ)", "(from テレビ)", "(from Club Mix)", "(from Ver.)",
+        "(from Radio Edit)", "(from Album Version)", "(器乐版)" + SOURCE_NOTE,
+    ],
+)
+def test_variant_note_cannot_bind_original(snapshot, note):
+    db = snapshot(single("Mizu no Akashi", "田中理恵"))
+    assert match(db, Song(f"水の証 {note}", RIE)).rid is None
+
+
+@pytest.mark.parametrize(
+    "stored,title",
+    [
+        ("Mizu no Akashi", "水の証 (水之证)"),
+        ("ignited -ignited-", "ignited -イグナイテッド-（燃烧）"),
+        (ROMAN, WAVE_TITLE + SOURCE_NOTE),
+        (ROMAN, WAVE_TITLE),
+    ],
+)
+def test_safe_notes_and_wave_subtitle_keep_high_confidence(snapshot, stored, title):
+    hit = match(snapshot(single(stored)), Song(title, "EGOIST"))
+    assert hit.rid == RID and hit.confidence >= 850

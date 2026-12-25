@@ -161,6 +161,15 @@ def _aligned_title(left, right):
 
 _WAVES = str.maketrans("〜∼～", "~~~")
 _NOTE = re.compile(r"\s*\((?:[一-鿿]{2,}|from\s+[^()]+)\)$")
+# versions() 已检查整首标题。只在括注内额外拦截宽泛词，避免误伤主标题。
+_NOTE_VARIANT = re.compile(
+    r"版|器[乐樂楽]|不插[电電]|重[录錄]|再録|再收[录錄]|再収録|管[弦絃]|交[响響]|"
+    r"編曲|编曲|改[编編]|演奏|独奏|獨奏|合奏|重制|重製|再発|再发行|再發行|"
+    r"アレンジ|テレビ|リマスター|ミックス|エディット|ヴァージョン|バージョン|"
+    r"mix|(?<![a-z])(?:ver(?:sion)?|edit(?:ion)?|arr(?:ange(?:ment)?)?|"
+    r"orchestral?|symphonic|unplugged|remaster(?:ed)?|re[ -]?record(?:ed|ing)?|"
+    r"off[\s_-]*vocals?)(?![a-z])"
+)
 _HYPHEN = re.compile(r"(.+?)\s+-([^-]+)-")
 
 
@@ -169,6 +178,8 @@ def _title_parts(raw):
     text = unicodedata.normalize("NFKC", raw.translate(_WAVES)).casefold().strip()
     if text.endswith(")") and not versions(raw, "unknown"):
         while note := _NOTE.search(text):
+            if _NOTE_VARIANT.search(note[0]):
+                break
             text = text[:note.start()]
     if text.endswith("-") and (parts := _HYPHEN.fullmatch(text)):
         return norm(parts[1]), norm(parts[2])
