@@ -142,10 +142,11 @@ def test_exact_and_transliterated_candidates_compete(snapshot):
     assert all(not hit.rid and hit.reason == "review" for hit in results)
 
 
-def test_edgeless_recording_competes_before_work_check(snapshot):
-    rows = single("My Dearest", "supercell")
+@pytest.mark.parametrize(("title", "artist"), [("Believe", "Nami Tamaki"), ("My Dearest", "supercell")])
+def test_edgeless_recording_competes_before_work_check(snapshot, title, artist):
+    rows = single(title, artist)
     other = "vgmdb:track:2"
-    song = Song("My Dearest", "supercell")
+    song = Song(title, artist)
     db = snapshot(rows + [rows[2] | {"id": other}, rows[3] | {"rid": other}])
     assert match(db, song).reason == "review"
     credit = facts.FACTS[6]
