@@ -8,7 +8,6 @@ import json
 import os
 import re
 import sqlite3
-
 import threading
 import unicodedata
 from contextlib import closing
@@ -527,9 +526,10 @@ class QueryExpander:
             # Defer it to the last optional slot even in that case. Edge ranks all
             # extension hits behind exact primary results on separate short leases.
             if bare:
-                deferred = {_key(name) for name, _ in bare}
+                deferred = {_foreign_key(name) for name, _ in bare}
+                deferred.add(_foreign_key(term))
                 choices = [(name, kind) for name, kind in choices
-                           if kind != "song" or _key(name) not in deferred]
+                           if kind != "song" or _foreign_key(name) not in deferred]
                 choices.extend(bare)
         result = {}
         for name, kind in choices:
