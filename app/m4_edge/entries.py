@@ -152,7 +152,8 @@ async def split_quota(reader, request, windows, state):
     parts = []
     state["parts"] = parts
     for kinds in (["song"], [k for k in windows if k != "song"]):
-        part = await reader.run(reader.search_candidates, request, kinds=kinds)
+        # The original is still pinned. Never nest optional leases here.
+        part = await reader.run(reader.search_candidates, request, kinds=kinds, expand=False)
         parts.append(part)
         if part.truncated or (part.generation_id, part.revision) != (
             original.generation_id, original.revision

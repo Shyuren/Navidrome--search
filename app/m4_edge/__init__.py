@@ -13,7 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app.catalog_models import (
@@ -24,6 +24,7 @@ from app.catalog_models import (
     RankedSet,
     SourceIdentity,
 )
+from app.query_aliases import QueryExpander
 from app.query_work import query_deadline
 from app.m4_sync.isolation import evidence
 
@@ -45,6 +46,39 @@ class Snapshot:
     term: str
     ranked: bool = False
     cut: frozenset[str] = frozenset()
+
+
+def _merge_extensions(main, extensions, limit):
+    """Only the main lease owns rank indices. Keep its cut and consistency fence."""
+    strong, weak = {}, {}
+    for hit, index in zip(main.result.hits, main.indices, strict=True):
+        target = weak if all(e.route == "typo" for e in hit.evidence) else strong
+        target[hit.kind, hit.entity_id] = hit, index
+    added = {}
+    spare = limit - len(main.result.hits)
+    for part in extensions:
+        if (part.result.generation_id != main.result.generation_id
+                or part.result.revision != main.result.revision
+                or part.sequence != main.sequence or part.epoch != main.epoch
+                or part.approvals != main.approvals):
+            continue
+        for hit in part.result.hits:
+            key = hit.kind, hit.entity_id
+            if key in strong or key in added or (not spare and key not in weak):
+                continue
+            if key in weak and weak[key][0].library_id != hit.library_id:
+                continue
+            # Expansion must never introduce additional fuzzy noise. Keep only
+            # proofs that can be revalidated against the caller's hydrated row.
+            proofs = tuple(e for e in hit.evidence if e.route in ("literal", "work_kb"))
+            if proofs:
+                added[key] = replace(hit, evidence=proofs), None
+                if weak.pop(key, None) is None:
+                    spare -= 1
+    if added:
+        rows = [*strong.values(), *added.values(), *weak.values()]
+        main.result = replace(main.result, hits=tuple(hit for hit, _ in rows))
+        main.indices = tuple(index for _, index in rows)
 
 
 class Breaker:
@@ -142,6 +176,7 @@ class TantivySidecarBackend(Catalog):
         self.pending = {}
         self.epoch = lambda: None
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="m4-edge")
+        self.expander = QueryExpander(settings, self.pool, kb_version)
         self.slots = threading.BoundedSemaphore(8)
 
     async def run(self, fn, *args, **kwargs):
@@ -207,7 +242,7 @@ class TantivySidecarBackend(Catalog):
         self.release(result)
         return result
 
-    def search_candidates(self, request, *, budget=None, kinds=None):
+    def search_candidates(self, request, *, budget=None, kinds=None, expand=True):
         # Subsonic 会注入整次搜索的 deadline；底层 _search 仍会把上限进一步收紧到服务端租约 TTL
         deadline = query_deadline.get()
         ceiling = 5.0 if kinds and deadline is not None else 0.8
@@ -260,10 +295,17 @@ class TantivySidecarBackend(Catalog):
                         filters={"ids": [], "genres": [], "year_min": None, "year_max": None},
                     )
                     self.release(self._search(gen, seq, synthetic, end, expected=ready["gen"]))
-                result = self._search(gen, seq, params, end)
-                if budget and (budget.cancelled() or budget.stop()):
-                    self.release(result)
-                    raise TimeoutError
+                # Run optional leases first. The primary must stay pinned from
+                # search through caller hydration, rank and the final check.
+                extras = ()
+                extension_time = 0.0
+                if expand and not probe:
+                    started = budget.clock() if budget else None
+                    extras = self._extensions(gen, seq, params, end, budget)
+                    if budget:
+                        extension_time = budget.clock() - started
+                result = self._search(gen, seq, params, end, extensions=extras,
+                                      budget=budget, extension_time=extension_time)
                 failed = False
                 return result
             except (Busy, ValueError):
@@ -274,7 +316,72 @@ class TantivySidecarBackend(Catalog):
         except (ValueError, OSError, RecursionError, TypeError, sqlite3.Error, KeyError):
             return CandidateSet(stop_reason="unavailable")
 
-    def _search(self, gen, seq, params, end, *, expected=None):
+    def _extensions(self, gen, seq, params, end, budget):
+        try:
+            plan = self.expander.plan(params["q"], params["kinds"])
+        except Exception:  # Optional dictionaries must not trip the route breaker.
+            return ()
+        if not plan:
+            return ()
+        # Reserve the native budget's last 40ms for the primary, even when
+        # the caller already spent part of the budget before entering Edge.
+        allowance = min(0.035, budget._hard - budget.clock() - 0.040) if budget else 0.15
+        stop = min(end - 0.15, time.monotonic() + allowance)
+
+        def cleanup_deadline():
+            # A late timeout must still leave a bounded window to release the lease.
+            return min(end, max(stop, time.monotonic() + 0.005))
+
+        parts = []
+        for term, kind in plan[:4]:
+            try:
+                if stop - time.monotonic() < 0.012 or (
+                    budget and (budget.cancelled() or budget.stop(low_priority=True))
+                ):
+                    break
+                sub = dict(params, q=term, kinds=[kind])
+                part = self._fetch(gen, seq, sub, stop - 0.005, cleanup_deadline=cleanup_deadline)
+                try:
+                    usable = time.monotonic() < part.end and not part.cut and part.result.hits
+                finally:
+                    self.query.call("release", lease=part.lease, end=cleanup_deadline())
+                if usable:
+                    parts.append(part)
+            except Exception:
+                # Failures here cannot make the primary unavailable. Avoid
+                # further fan-out after a timeout or an uncertain release.
+                break
+        return parts
+
+    def _search(self, gen, seq, params, end, *, expected=None, extensions=(),
+                budget=None, extension_time=0.0):
+        snap = self._fetch(gen, seq, params, end, expected=expected)
+        try:
+            # If optional work tipped us over the limit, retain the primary
+            # only if it fit the original remaining budget on its own. Never
+            # extend the caller's deadline, lease TTL or shared QueryBudget.
+            if budget and budget.stop():
+                if budget.clock() - extension_time >= budget._hard:
+                    raise TimeoutError
+                extensions = ()
+            # A shared quota cut is recovered by entries.split_quota
+            # using the original candidate set as its coverage proof.
+            if extensions and snap.cut != {"quota"}:
+                _merge_extensions(snap, extensions, params["limit"])
+            if budget and budget.cancelled():
+                raise TimeoutError
+            remaining(snap.end)
+            with self.lock:
+                now = time.monotonic()
+                self.pending = {k: v for k, v in self.pending.items() if v.end > now}
+                require(len(self.pending) < 256)
+                self.pending[id(snap.result)] = snap
+            return snap.result
+        except BaseException:
+            self._release(snap.lease, snap.end)
+            raise
+
+    def _fetch(self, gen, seq, params, end, *, expected=None, cleanup_deadline=None):
         epoch = self.epoch()
         approvals = evidence(self)
         start = time.monotonic()
@@ -321,19 +428,12 @@ class TantivySidecarBackend(Catalog):
             result = CandidateSet(
                 tuple(hits), a["gen"], str(a["rev"]), bool(cut), "cap" if cut else "complete"
             )
-            snap = Snapshot(
+            return Snapshot(
                 result, lease, end, tuple(indices), epoch, self.source_identity, (gen, seq),
                 approvals, a["seq"], params["q"], cut=frozenset(cut)
             )
-            remaining(end)
-            with self.lock:
-                now = time.monotonic()
-                self.pending = {k: v for k, v in self.pending.items() if v.end > now}
-                require(len(self.pending) < 256)
-                self.pending[id(result)] = snap
-            return result
         except BaseException:
-            self._release(lease, end)
+            self._release(lease, cleanup_deadline() if cleanup_deadline else end)
             raise
 
     def _release(self, lease, end):
@@ -377,17 +477,30 @@ class TantivySidecarBackend(Catalog):
         entries = []
         authorized = {}
         complete = set()
+        extras = {}
+        weak = set()
+        seen = set()
         for i, proof, primary in accepted:
             require(type(i) is int and 0 <= i < len(candidates.hits))
             index = snap.indices[i]
             hit = candidates.hits[i]
             require(
-                index not in authorized
+                i not in seen
                 and type(primary) is bool
                 and all(type(p) is int and 0 <= p < len(hit.evidence) for p in proof)
                 and len(set(proof)) == len(proof)
             )
-            authorized[index] = EntityRef(hit.kind, hit.entity_id)
+            seen.add(i)
+            ref = EntityRef(hit.kind, hit.entity_id)
+            if index is None:
+                # Closed extension leases have no valid rank context. Only
+                # caller-verified evidence can admit these rows locally.
+                if proof:
+                    extras[i] = ref
+                continue
+            if all(hit.evidence[p].route == "typo" for p in proof):
+                weak.add(index)
+            authorized[index] = ref
             entries.append({"hit": index, "proof": list(proof), "primary_complete": primary})
             if primary and hit.kind == "song":
                 complete.add(index)
@@ -399,7 +512,13 @@ class TantivySidecarBackend(Catalog):
             k, d = pair["kept"], pair["dropped"]
             require(k in order and d not in order and d not in dropped and {k, d} <= complete)
             dropped.add(d)
-        return RankedSet(tuple(authorized[i] for i in order), len(dropped))
+        if extras:
+            ids = [authorized[i] for i in order if i not in weak]
+            ids.extend(extras[i] for i in sorted(extras))
+            ids.extend(authorized[i] for i in order if i in weak)
+        else:
+            ids = [authorized[i] for i in order]
+        return RankedSet(tuple(ids), len(dropped))
 
     @contextmanager
     def commit_guard(self, snapshot, refs):

@@ -554,7 +554,8 @@ class Session:
 
         require(not self.closed and not self.manifest)
         paths = [Path(__file__).parents[1] / name for name in ("aliases.json", "work_aliases.json")]
-        groups = load_groups(paths + ([Path(aliases)] if aliases else []))
+        builtin = load_groups(paths)
+        custom = load_groups([Path(aliases)] if aliases else [])
         with self.backend.db(True) as db:
             stage = self._generation_id
             # 只有明确指向该歌手的同曲库关系边，才能把无曲库归属的 API 歌手绑定到对应曲库
@@ -579,7 +580,7 @@ class Session:
             )
             db.execute("CREATE INDEX lookup ON names(kind,name)")
 
-            def bind(kind, names, spellings):
+            def bind(kind, names, spellings, *, versions=False):
                 ids = {
                     r[0]
                     for name in names
@@ -587,11 +588,15 @@ class Session:
                         "SELECT id FROM names WHERE kind=? AND name=?", (kind, _normalize(name))
                     )
                 }
-                if len(ids) != 1:
+                if not ids or (not versions and len(ids) != 1):
                     return
+                for ident in sorted(ids)[:64]:
+                    attach(kind, ident, spellings)
+
+            def attach(kind, ident, spellings):
                 for row, data, sent in db.execute(
                     "SELECT rowid,data,sent FROM docs WHERE stage=? AND kind=? AND id=?",
-                    (stage, kind, ids.pop()),
+                    (stage, kind, ident),
                 ).fetchall():
                     doc = json.loads(data)
                     doc["aliases"] = list(dict.fromkeys([*doc["aliases"], *spellings]))
@@ -599,11 +604,18 @@ class Session:
                     db.execute("UPDATE docs SET data=? WHERE rowid=?", (encode(doc), row))
 
             for kind in KINDS:
-                for name, other in groups[kind + "s"].items():
-                    bind(kind, [name, *other], [name, *other])
-            for trigger, names in groups["song_queries"].items():
+                curated = builtin[kind + "s"]
+                extra = custom[kind + "s"]
+                for name, other in curated.items():
+                    if kind == "song" or name not in extra:
+                        bind(kind, [name, *other], [name, *other], versions=kind == "song")
+                for name, other in extra.items():
+                    names = [name, *curated.get(name, ()), *other]
+                    bind(kind, names, names)
+            overrides = custom["song_queries"]
+            for trigger, names in (builtin["song_queries"] | overrides).items():
                 for name in names:
-                    bind("song", [name], [trigger])
+                    bind("song", [name], [trigger], versions=trigger not in overrides)
 
     def verify(self):
         require(not self.closed)

@@ -5,10 +5,16 @@
 """
 
 import json
+import os
+import re
+import sqlite3
 import threading
+import unicodedata
+from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 
-from app.search_text import _normalize, _variants
+from app.search_text import _normalize, _variants, strip_query_quotes
 
 KINDS = ("artists", "albums", "songs")
 
@@ -137,6 +143,13 @@ def bind_catalog_aliases(connection, catalog_version, custom_path=None, verified
         bind(kind, aliases, {ident})
 
 
+@lru_cache(maxsize=2)
+def _builtin_lookup(paths, stamp):
+    # Share only immutable, file-versioned builtins between Edge instances.
+    # Custom paths and their previous known-good snapshots stay caller-local.
+    return _lookup(load_groups(paths))
+
+
 class QueryAliases:
     """线程安全的查询期别名展开器，按需检测词典文件变更并整体替换内存映射。"""
     def __init__(self, custom_path=None, *, builtin_path=None, builtin_queries_path=None):
@@ -164,7 +177,10 @@ class QueryAliases:
                 stamp = tuple(str(path) for path in paths)
             if stamp != self._stamp:
                 try:
-                    lookup = _lookup(load_groups(paths))
+                    if self.custom_path:
+                        lookup = _lookup(load_groups(paths))
+                    else:
+                        lookup = _builtin_lookup(tuple(paths), stamp)
                 except (OSError, ValueError, UnicodeError):
                     # 遇到半写入或损坏 JSON 时保留上份完整快照，等下次文件变化再重试；不记路径与用户文本
                     if self._stamp is None:
@@ -189,3 +205,250 @@ class QueryAliases:
     def expand(self, query, *, kind=None, limit=8):
         groups = self.expand_by_kind(query, kind=kind, limit=limit)
         return list(dict.fromkeys(name for names in groups.values() for name in names))[:limit]
+
+
+# Canonical spellings are also useful before the first rebuild of a Work-KB.
+_ROMANS = "I II III IV V VI VII VIII IX X XI XII XIII XIV XV XVI".split()
+_NUMBERS = {str(i): numeral for i, numeral in enumerate(_ROMANS, 1)}
+_NUMBERS.update({roman: str(i) for i, roman in enumerate(_ROMANS, 1)})
+
+
+def _series():
+    yield from (
+        ("机动战士高达UC", "高达独角兽", "機動戦士ガンダムUC", "高达UC", "Gundam Unicorn"),
+        ("机动战士高达00", "高达00", "機動戦士ガンダム00", "Gundam 00", "高达OO"),
+        ("机动战士高达SEED", "高达SEED", "機動戦士ガンダムSEED", "Gundam SEED"),
+        ("机动战士高达SEED DESTINY", "高达SEED命运", "高达SEED DESTINY",
+         "機動戦士ガンダムSEED DESTINY", "Gundam SEED Destiny"),
+        ("新机动战记高达W", "高达W", "新機動戦記ガンダムW", "Gundam Wing"),
+        ("机动战士高达 铁血的奥尔芬斯", "高达铁血", "機動戦士ガンダム 鉄血のオルフェンズ"),
+        ("机动战士Z高达", "高达Z", "機動戦士Ζガンダム", "Zeta Gundam"),
+        ("机动战士高达 闪光的哈萨维", "闪光的哈萨维", "高达闪光的哈萨维", "機動戦士ガンダム 閃光のハサウェイ"),
+        ("机动战士高达 水星的魔女", "水星的魔女", "高达水星的魔女", "機動戦士ガンダム 水星の魔女"),
+        ("八方旅人", "OCTOPATH TRAVELER", "歧路旅人", "オクトパストラベラー"),
+        ("异度之刃", "ゼノブレイド", "异度神剑", "Xenoblade Chronicles", "Xenoblade"),
+        ("宝可梦", "ポケットモンスター", "口袋妖怪", "神奇宝贝", "宠物小精灵", "Pokémon", "精灵宝可梦"),
+        ("钢之炼金术师", "钢炼", "鋼の錬金術師"),
+        ("鬼灭之刃", "鬼灭", "鬼滅の刃"),
+        ("怪物猎人", "怪猎", "モンスターハンター", "Monster Hunter"),
+        ("最终幻想", "FINAL FANTASY", "FF", "ファイナルファンタジー"),
+        ("女神异闻录", "ペルソナ", "Persona"),
+        ("破晓传说", "テイルズ オブ アライズ", "Tales of Arise"),
+        ("暗喻幻想", "暗喻幻想：ReFantazio", "メタファー：リファンタジオ", "Metaphor: ReFantazio"),
+        ("尼尔", "NieR", "ニーア"),
+        ("尼尔机械纪元", "NieR:Automata", "机械纪元", "ニーア オートマタ", "NieR Automata"),
+        ("塞尔达", "塞尔达传说", "The Legend of Zelda", "ゼルダの伝説", "Zelda"),
+        ("新世纪福音战士", "EVA", "新世紀エヴァンゲリオン", "Neon Genesis Evangelion"),
+        ("名侦探柯南", "名探偵コナン", "柯南", "Detective Conan"),
+        ("海贼王", "ONE PIECE", "航海王", "ワンピース"),
+        ("火影忍者", "NARUTO", "火影", "ナルト"),
+        ("死神", "BLEACH", "ブリーチ"),
+        ("咒术回战", "呪術廻戦", "咒术", "Jujutsu Kaisen"),
+        ("进击的巨人", "進撃の巨人", "Attack on Titan"),
+        ("葬送的芙莉莲", "葬送のフリーレン", "芙莉莲", "Frieren"),
+        ("孤独摇滚", "ぼっち・ざ・ろっく！", "Bocchi the Rock!"),
+        ("摇曳露营", "摇曳露营△", "ゆるキャン△", "Laid-Back Camp"),
+        ("幸运星", "幸运☆星", "らき☆すた", "Lucky Star"),
+        ("排球少年", "ハイキュー!!", "Haikyu!!"),
+        ("反叛的鲁路修", "コードギアス 反逆のルルーシュ", "鲁路修", "Code Geass"),
+        ("命运之夜", "Fate/stay night", "Fate", "フェイト/ステイナイト"),
+        ("刀剑神域", "ソードアート・オンライン", "Sword Art Online", "SAO"),
+        ("凉宫春日的忧郁", "涼宮ハルヒの憂鬱", "凉宫春日", "The Melancholy of Haruhi Suzumiya"),
+        ("犬夜叉", "Inuyasha", "いぬやしゃ"),
+        ("银魂", "銀魂", "Gintama"),
+        ("龙珠", "ドラゴンボール", "七龙珠", "Dragon Ball"),
+        ("圣斗士星矢", "聖闘士星矢", "圣斗士", "Saint Seiya"),
+        ("数码宝贝", "デジモンアドベンチャー", "数码暴龙", "Digimon"),
+        ("灌篮高手", "SLAM DUNK", "スラムダンク"),
+        ("头文字D", "頭文字D", "Initial D"),
+        ("狼与香辛料", "狼と香辛料", "Spice and Wolf"),
+        ("剑风传奇", "ベルセルク", "烙印勇士", "Berserk"),
+        ("甲铁城的卡巴内瑞", "甲鉄城のカバネリ", "甲铁城", "Kabaneri of the Iron Fortress"),
+        ("迷宫饭", "ダンジョン飯", "Delicious in Dungeon"),
+        ("假面骑士", "仮面ライダー", "Kamen Rider"),
+        ("奥特曼", "ウルトラマン", "Ultraman"),
+        ("超级战队", "スーパー戦隊", "Super Sentai"),
+    )
+    for suffix, jp, en in (
+        ("世界", "：ワールド", "World"), ("冰原", "ワールド：アイスボーン", "World: Iceborne"),
+        ("崛起", "ライズ", "Rise"), ("曙光", "ライズ：サンブレイク", "Rise: Sunbreak"),
+    ):
+        yield ("怪物猎人" + suffix, "モンスターハンター" + jp, "怪猎" + suffix,
+               "Monster Hunter " + en, "怪物猎人：" + suffix)
+    for arc, jp in zip("空 零 碧 闪 创 黎 界".split(), "空零碧閃創黎界", strict=True):
+        yield (f"英雄传说 {arc}之轨迹", f"{arc}之轨迹", f"英雄伝説 {jp}の軌跡", f"{jp}の軌跡")
+    for n, roman in enumerate(_ROMANS, 1):
+        yield (f"FINAL FANTASY {roman}", f"最终幻想{n}", f"FF{n}", f"最终幻想{roman}",
+               f"ファイナルファンタジー{roman}", f"FF{roman}", f"FINAL FANTASY {n}")
+        yield (f"真・女神転生{roman}", f"真女神转生{n}", f"真女神転生{n}", f"真女神转生{roman}")
+        if n <= 5:
+            yield (f"ペルソナ{n}", f"女神异闻录{n}", f"Persona {n}", f"P{n}")
+
+
+def _key(value):
+    return _normalize(value).replace(" ", "")
+
+
+_SERIES = {_key(name): group for group in _series() for name in group}
+_EDITION = re.compile(
+    r"\s*(?:第[一二三四五六七八九十0-9]+季|オリジナル[・ ]?サウンドトラック|リロード"
+    r"|(?<![a-z])(?:Evolution|OST|Original Soundtrack|Season\s*\d+|MEMORIAL EDITION"
+    r"|Vengeance|Reload))$", re.I
+)
+_PREFIX = re.compile(
+    r"^(?:机动战士|機動戦士|機動戰士|新机动战记|新機動戦記|英雄传说|英雄伝説|剧场版|劇場版"
+    r"|电影|映画|名侦探|新世纪)\s*"
+)
+_DECORATION = str.maketrans("", "", "☆★△!?·・「」『』:〜~")
+_NUMBER = re.compile(r"(?<!\d)(1[0-6]|[1-9])$|(?<![a-zA-Z])([IVX]+)$")
+_HAN = re.compile("[一-鿿]")
+_BARE = {"高达", "高達", "ガンダム", "轨迹", "軌跡", "gundam", "final"}
+
+
+def work_queries(query):
+    key = _key(query)
+    options = list(_SERIES.get(key, ()))
+    if not options:
+        match = re.fullmatch(r"(?:高达|高達|ガンダム|gundam)(.{2,80})", key)
+        if match and match[1].isalnum():
+            suffix = match[1].upper()
+            options.extend(("机动战士高达" + suffix, "機動戦士ガンダム" + suffix,
+                            "Gundam " + suffix))
+    return [name for name in options if _key(name) != key]
+
+
+def _distinctive(name):
+    key = _key(name)
+    return (key not in _BARE and 3 <= len(key) <= 256
+            and (not key.isascii() or len(key) >= 5))
+
+
+def short_names(title):
+    """Derive bounded candidates. WorkIndex resolves collisions across owners."""
+    base = unicodedata.normalize("NFKC", title).strip()
+    while shorter := _EDITION.search(base):
+        base = base[:shorter.start()].rstrip(" :-〜~")
+    left, separator, right = base.partition(":")
+    stems = [base]
+    if separator:
+        if len(_HAN.findall(left)) >= 3 or len(re.findall("[A-Za-z]", left)) >= 5:
+            stems.append(left.strip())
+        if len(_HAN.findall(right)) >= 4:
+            stems.append(right.strip())
+    choices = []
+    for stem in stems:
+        compact = stem.translate(_DECORATION).strip()
+        stripped = _PREFIX.sub("", compact)
+        choices.extend((stem, compact, stripped))
+        if stripped.startswith("ガンダム") and len(stripped) > 4:
+            choices.append("高达" + stripped[4:].strip())
+        for value in dict.fromkeys((stem, compact, stripped)):
+            choices.extend(_SERIES.get(_key(value), ()))
+            number = _NUMBER.search(value)
+            if number and number[0] in _NUMBERS:
+                choices.append(value[:number.start()] + _NUMBERS[number[0]])
+    return tuple(name for name in dict.fromkeys(choices)
+                 if name != title and _distinctive(name))[:32]
+
+
+class WorkIndex:
+    """Build an optional reverse lookup off the request path; discard collisions."""
+
+    def __init__(self, root=None, executor=None, version=None):
+        root = root or os.getenv("WORK_KB_SNAPSHOT_DIR")
+        self.root = Path(root) if root else None
+        self.executor = executor
+        self.version = version or os.getenv("WORK_KB_VERSION")
+        self._lock = threading.Lock()
+        self._stamp = self._pending = None
+        self._names = {}
+
+    def _read(self):
+        from app.m5_kb.build import open_kb
+
+        names = {}
+        with closing(open_kb(self.root)) as db:
+            if self.version and self.version != dict(db.execute("SELECT * FROM meta"))["kb_version"]:
+                return {}
+            for wid, title, raw in db.execute(
+                "SELECT wid,title,title FROM work UNION ALL "
+                "SELECT wid,title,raw FROM work JOIN alias ON entity_id=wid "
+                "WHERE kind='work' AND form='norm' AND raw<>title"
+            ):
+                for name in (raw, *short_names(raw)):
+                    if name == raw and not _distinctive(raw):
+                        continue
+                    key = _key(name)
+                    if names.setdefault(key, (wid, title)) != (wid, title):
+                        names[key] = None
+        return {key: pair[1] for key, pair in names.items() if pair}
+
+    def _load(self, stamp):
+        try:
+            names = self._read()
+        except (OSError, sqlite3.Error, KeyError, ValueError, TypeError, RecursionError):
+            names = {}
+        with self._lock:
+            if stamp == self._stamp:
+                self._names = names
+            self._pending = None
+
+    def lookup(self, query):
+        if not self.root:
+            return None
+        try:
+            stat = (self.root / "CURRENT").stat()
+            stamp = stat.st_ino, stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return None
+        with self._lock:
+            if stamp != self._stamp:
+                if self._pending:
+                    return None
+                self._stamp = self._pending = stamp
+                self._names = {}
+            else:
+                return self._names.get(_key(query))
+        if self.executor:
+            self.executor.submit(self._load, stamp)
+            return None
+        self._load(stamp)
+        return self._names.get(_key(query))
+
+
+class QueryExpander:
+    def __init__(self, settings, executor, version):
+        path = (getattr(settings, "custom_aliases_path", None) or os.getenv("CUSTOM_ALIASES_PATH")
+                or os.getenv("QUERY_ALIASES_PATH"))
+        self.aliases = QueryAliases(path)
+        self.aliases.expand_by_kind("")
+        root = getattr(settings, "work_kb_snapshot_dir", None) or os.getenv("WORK_KB_SNAPSHOT_DIR")
+        version = version or getattr(settings, "work_kb_version", None)
+        self.index = WorkIndex(root, executor, version) if root else None
+        if self.index:
+            self.index.lookup("")  # Warm the immutable index outside the request path.
+
+    def plan(self, query, kinds):
+        from app.m4_sync.isolation import safe
+
+        term = strip_query_quotes(query)
+        if not safe(term):
+            return []
+        groups = self.aliases.expand_by_kind(term, limit=5)
+        key = _key(term)
+        choices = []
+        if "song" in kinds:
+            title = self.index.lookup(term) if self.index else None
+            if title:
+                choices.append((title, "song"))
+        for kind in ("song", "album", "artist"):
+            if kind in kinds:
+                choices.extend((name, kind) for name in groups[kind + "s"])
+        if "song" in kinds:
+            choices.extend((name, "song") for name in work_queries(term))
+        result = {}
+        for name, kind in choices:
+            candidate = _key(name)
+            if len(name) <= 256 and candidate != key and safe(name):
+                result.setdefault((candidate, kind), (name, kind))
+        return list(result.values())[:4]
