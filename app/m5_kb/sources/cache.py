@@ -8,11 +8,15 @@ import json
 import os
 import re
 import tempfile
+import time
 from hashlib import sha256
 from pathlib import Path
 from unicodedata import normalize
 
+import httpx
+
 PARSER = "1"
+DUMP_ONLY = {"anisongdb", "wikidata"}
 ROUTES = {
     "bangumi": ("api.bgm.tv", {"subject": "/v0/subjects/", "persons": "/v0/subjects/{id}/persons"}),
     "vgmdb": ("vgmdb.info", {"album": "/album/"}),
@@ -80,12 +84,16 @@ def seed_key(seed):
         == {"source", "route", "id", "revision", "locale", "page", "pages", "license", "fields"}
     )
     source = seed["source"]
-    check(source in ROUTES and seed["route"] in (*ROUTES[source][1], "dump"))
+    if source in DUMP_ONLY:
+        check(seed["route"] == "dump")
+    else:
+        check(source in ROUTES and seed["route"] in (*ROUTES[source][1], "dump"))
     check(re.fullmatch(UUID if source == "mb" else "[1-9][0-9]{0,11}", seed["id"]))
     check(re.fullmatch("[a-z]{2,3}(-[A-Z]{2})?", seed["locale"]))
     for field in ("license", "revision"):
         check(re.fullmatch("[A-Za-z0-9_.-]{1,64}", seed[field]))
-    check(seed["license"] in {"approved", "CC0", "CC-BY", "CC-BY-SA", "synthetic"})
+    check(seed["license"] in {"approved", "CC0", "CC-BY", "CC-BY-SA", "synthetic"}
+          or (source == "anisongdb" and seed["license"] == "unspecified"))
     check(
         type(seed["fields"]) is list
         and seed["fields"]
@@ -143,3 +151,49 @@ def pages(root):
     )
     for key, seed in seeds.items():
         yield seed, read_page(root, manifest["objects"][key])
+
+
+class PublicRequests:
+    """One immutable response per request. Without a client, only replay cached pages."""
+
+    def __init__(self, root, client=None, *, sleep=time.sleep):
+        self.root = Path(root)
+        self.client = client
+        self.sleep = sleep
+
+    def get_json(self, url, validate, *, params=None, payload=None):
+        key = digest([url, params, payload])
+        path = self.root / (key + ".json")
+        if path.exists():
+            record = decode(path.read_bytes())
+            data = record["data"]
+            check(record["digest"] == digest([key, data]))
+            validate(data)
+            return data
+        if self.client is None:
+            raise FileNotFoundError(f"incomplete fetch: {path}")
+        self.root.mkdir(parents=True, exist_ok=True)
+        for attempt in range(5):
+            self.sleep(1.0)
+            try:
+                response = self.client.request(
+                    "GET" if payload is None else "POST", url, params=params, json=payload,
+                    timeout=70.0,
+                )
+                response.raise_for_status()
+                data = decode(response.content)
+                validate(data)
+            except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
+                if attempt == 4:
+                    raise
+                delay = 2 ** (attempt + 1)
+                if isinstance(exc, httpx.HTTPStatusError):
+                    if exc.response.status_code not in (408, 429, 500, 502, 503, 504):
+                        raise
+                    retry = exc.response.headers.get("Retry-After", "")
+                    if retry.isdecimal():
+                        delay = max(delay, int(retry))
+                self.sleep(delay)
+            else:
+                publish(path, canonical({"digest": digest([key, data]), "data": data}))
+                return data

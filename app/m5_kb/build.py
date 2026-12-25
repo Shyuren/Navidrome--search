@@ -68,7 +68,10 @@ def offline():
 
 def public(value):
     validate(value, DEFS["Id"])
-    check(re.fullmatch(r"(?:mb|bangumi|vgmdb|tmdb):[a-z0-9_-]+(?::[A-Za-z0-9_.-]+)+", value))
+    check(
+        re.fullmatch(r"(?:mb|bangumi|vgmdb|tmdb):[a-z0-9_-]+(?::[A-Za-z0-9_.-]+)+", value)
+        or re.fullmatch(r"anisongdb:(?:anime|artist|recording):[1-9][0-9]{0,11}", value)
+    )
     return value
 
 

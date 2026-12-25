@@ -6,7 +6,7 @@
 
 import re
 
-from .cache import check, digest
+from .cache import DUMP_ONLY, check, digest
 
 # 元组第一项为必填字段，第二项为可选字段；未声明字段直接拒收，避免悄悄升级成证据
 FIELDS = {
@@ -45,7 +45,7 @@ def adapt(seed, data):
         if route == "dump":
             check(field in seed["fields"] and kind in seed["fields"])
         origin = row.get("origin", source)
-        check(origin in ADAPTERS)
+        check(origin in ADAPTERS if source not in DUMP_ONLY else origin == source)
         yield {
             "source": source,
             "public_id": public_id,
