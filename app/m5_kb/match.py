@@ -8,6 +8,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 
 from .normalize import JAPANESE, norm, romaji_keys
 
@@ -72,6 +73,13 @@ def _artist_names(raw):
     if not name or name in _UNKNOWN_ARTISTS:
         return []
     names = {norm(raw), name}
+    reading = re.search(r"\s*\([ぁ-ゖァ-ヺー][ぁ-ゖァ-ヺー・\s]*\)\s*$", lead)
+    if reading:
+        primary = norm(lead[:reading.start()])
+        if not primary or primary in _UNKNOWN_ARTISTS:
+            return []
+        names.add(primary)
+        name = primary
     if JAPANESE.search(name):
         name = romaji_keys(name)[0]
     # 只在双词全名内处理日式姓名次序和「島」的清浊读法，绝不按单个姓或名召回。
@@ -151,11 +159,40 @@ def _aligned_title(left, right):
     return _same_title(main, bare)
 
 
+_WAVES = str.maketrans("〜∼～", "~~~")
+_NOTE = re.compile(r"\s*\((?:[一-鿿]{2,}|from\s+[^()]+)\)$")
+_HYPHEN = re.compile(r"(.+?)\s+-([^-]+)-")
+
+
+@lru_cache(maxsize=8192)
+def _title_parts(raw):
+    text = unicodedata.normalize("NFKC", raw.translate(_WAVES)).casefold().strip()
+    if text.endswith(")") and not versions(raw, "unknown"):
+        while note := _NOTE.search(text):
+            text = text[:note.start()]
+    if text.endswith("-") and (parts := _HYPHEN.fullmatch(text)):
+        return norm(parts[1]), norm(parts[2])
+    return norm(text), None
+
+
+def _titles_match(local, stored):
+    left, subtitle = local
+    right, other = _title_parts(stored)
+    if subtitle is None and other is None:
+        return _aligned_title(left, right)
+    if not (left and right and subtitle and other and _same_title(left, right)):
+        return False
+    if _same_title(subtitle, other):
+        return True
+    return left == right == "ignited" and {subtitle, other} == {"イグナイテッド", "ignited"}
+
+
 def candidates(db, s, rid, pid, artists):
     """按目录、标题及专辑索引召回，再对严格歌手的曲目补齐跨文字匹配。"""
     if rid:
         return [rid]
     title, album = norm(s.title), norm(s.album)
+    local = _title_parts(s.title)
     catalog = norm(s.catalog)
     cat = "SELECT rid FROM release_track WHERE catalog_no=? AND disc=? AND track_no=?"
     cat_args = (catalog, s.disc, s.track)
@@ -199,7 +236,7 @@ def candidates(db, s, rid, pid, artists):
         for uid in ids:
             if not pid and artists[uid] < 230:
                 continue
-            sql = "SELECT rid,title_norm FROM recording JOIN performer USING(rid) WHERE pid=?"
+            sql = "SELECT rid,title FROM recording JOIN performer USING(rid) WHERE pid=?"
             params = [uid]
             if narrow:
                 sql += f" AND rid IN ({by_album})"
@@ -208,7 +245,7 @@ def candidates(db, s, rid, pid, artists):
                     sql += f" AND rid IN ({cat})"
                     params.extend(cat_args)
             for candidate, name in db.execute(sql, params):
-                if candidate not in found and _aligned_title(title, name):
+                if candidate not in found and _titles_match(local, name):
                     found.add(candidate)
                     if len(found) > 64:
                         return found
@@ -221,6 +258,8 @@ def candidates(db, s, rid, pid, artists):
 
 
 VERSION_MARKERS = {
+    "acoustic": r"\bacoustic\b|アコースティック|原声版|原聲版",
+    "piano": r"\bpiano\b|ピアノ|钢琴|鋼琴",
     "live": r"\blive\b|现场|現場|ライブ|ライヴ",
     "cover": r"\bcover\b|翻唱|翻录|翻錄|カバー|カヴァー",
     "tv_size": r"\btv(?:\s*(?:size|ver(?:sion)?|edit)\b|\s*(?:サイズ|版)|\b)|テレビサイズ",
@@ -281,7 +320,7 @@ def score(db, s, rid, pid, artists, tracks):
         artist = max(artists[uid] for uid in matched)
     if pid:
         artist = 260
-    if artist >= 230 and title < 300 and _aligned_title(norm(s.title), rec["title_norm"]):
+    if artist >= 230 and title < 300 and _titles_match(_title_parts(s.title), rec["title"]):
         title = 300
     album = norm(s.album)
     if re.search(r"\b(ost|op|ed|soundtrack)\b", album):

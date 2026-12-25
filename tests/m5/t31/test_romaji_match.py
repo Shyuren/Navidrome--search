@@ -196,3 +196,64 @@ def test_indexed_candidate_paths(snapshot, narrow):
         "sqlite_autoindex_alias_1 (kind=?)" in plan or plan.startswith("SCAN ")
         for plan in plans
     ), plans
+
+
+WAVE_TITLE = "Departures 〜あなたにおくるアイの歌〜"
+SOURCE_NOTE = " (from BEST AL“ALTER EGO”)"
+RIE = "田中理恵 (たなか りえ)"
+TMR = "T.M.Revolution (ティー・エム・レボリューション)"
+
+
+@pytest.mark.parametrize(
+    "stored,artist,title,local_artist",
+    [
+        (ROMAN, "EGOIST", WAVE_TITLE, "EGOIST"),
+        (ROMAN, "EGOIST", WAVE_TITLE.replace("〜", "∼"), "EGOIST"),
+        (WAVE_TITLE, "EGOIST", ROMAN, "EGOIST"),
+        (ROMAN, "EGOIST", WAVE_TITLE + SOURCE_NOTE, "EGOIST"),
+        ("Mizu no Akashi", "田中理恵", "水の証 (水之证)", RIE),
+        ("ignited -ignited-", "T.M.Revolution", "ignited -イグナイテッド-（燃烧）", TMR),
+        ("Believe -Kokuhaku-", "EGOIST", "Believe -告白-", "EGOIST"),
+    ],
+)
+def test_annotated_tags(snapshot, stored, artist, title, local_artist):
+    db = snapshot(single(stored, artist))
+    hit = match(db, Song(title, local_artist))
+    assert hit.rid == RID and hit.confidence >= 850
+    assert hit.works == ((WID, "op", 850, "kb"),)
+    assert not match(db, Song(title, "Other (たなか りえ)")).rid
+
+
+@pytest.mark.parametrize(
+    "stored,artist,title,local_artist",
+    [
+        (ROMAN, "EGOIST", WAVE_TITLE + " -Instrumental-", "EGOIST"),
+        (ROMAN, "EGOIST", WAVE_TITLE + "(Acoustic Ver.)" + SOURCE_NOTE, "EGOIST"),
+        (ROMAN, "EGOIST", WAVE_TITLE + " -BOOM BOOM SATELLITES Remix-", "EGOIST"),
+        ("Mizu no Akashi", "田中理恵", "水の証 (水之证) (オリジナル・カラオケ)", RIE),
+    ],
+)
+def test_annotated_versions_rejected(snapshot, stored, artist, title, local_artist):
+    db = snapshot(single(stored, artist))
+    song = Song(title, local_artist)
+    assert not match(db, song).rid
+    assert match(db, replace(song, recording_id=RID)).reason == "version"
+
+
+@pytest.mark.parametrize("version", ["off vocal", "伴奏", "TV Edit", "Live", "Piano", "Acoustic"])
+def test_version_inside_source_note(snapshot, version):
+    db = snapshot(single(ROMAN))
+    song = Song(f"{WAVE_TITLE} (from {version})", "EGOIST", recording_id=RID)
+    assert match(db, song).reason == "version"
+
+
+def test_annotation_collisions(snapshot):
+    rows = single("Mizu no Akashi", "田中理恵")
+    song = Song("水の証 (水之证)", RIE)
+    assert match(snapshot(single("Mizu no Akashi", RIE)), song).rid == RID
+    assert not match(snapshot(rows + [rows[1] | {"id": "vgmdb:artist:2", "name": RIE}]), song).rid
+    other = "vgmdb:track:2"
+    db = snapshot(rows + [rows[2] | {"id": other, "name": "水の証"}, rows[3] | {"rid": other}])
+    assert match(db, song).reason == "review"
+    db = snapshot(single("ignited -ignited-", "T.M.Revolution"))
+    assert not match(db, Song("ignited -アナザー-（燃烧）", TMR)).rid
