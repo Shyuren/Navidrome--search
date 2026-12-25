@@ -4,7 +4,8 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from ..normalize import JAPANESE, norm
+from ..match import _aligned_title, _artist_names, _main_title, versions
+from ..normalize import JAPANESE, norm, romaji_keys
 from . import wikidata
 from .cache import check
 
@@ -120,3 +121,247 @@ def load(cache):
 
 def locale(name):
     return "ja" if JAPANESE.search(name) else "en"
+
+
+def _aliases(bridge):
+    return sorted((lang, name) for lang, name in bridge.names if usable(name)) if bridge else []
+
+
+def _work_key(name):
+    return norm(name).replace(" ", "")
+
+
+def title_key(name):
+    return romaji_keys(_main_title(norm(name))[0])[1]
+
+
+def _compatible(wid, media):
+    return not ((media == "movie" and wid.startswith("tmdb:tv:"))
+                or (media == "tv" and wid.startswith("tmdb:movie:")))
+
+
+class WorkIndex:
+    def __init__(self, db):
+        self.ids = dict(db.execute("SELECT public_id,id FROM identity JOIN work ON id=wid"))
+        self.info = {wid: (media, year) for wid, media, year in db.execute(
+            "SELECT wid,media_type,year FROM work")}
+        self.aliases = defaultdict(set)
+        for wid, name in db.execute(
+            "SELECT entity_id,norm FROM alias WHERE kind='work' AND priority<=1 "
+            "AND form IN ('norm','hans','hant')"
+        ):
+            if not wid.startswith("series:"):
+                self.aliases[_work_key(name)].add(wid)
+        self.primary = {_work_key(name) for name, in db.execute("SELECT title FROM work")}
+
+    def resolve(self, ann, anime, bridge):
+        fallback = f"anisongdb:anime:{ann}"
+        external = bridge.ids if bridge else set()
+        matched = {self.ids[key] for key in external | {fallback} if key in self.ids}
+        if matched:
+            return next(iter(matched)) if len(matched) == 1 else None
+        names = anime.names + [name for _, name in _aliases(bridge)]
+        if anime.year:
+            for name in names:
+                for wid in self.aliases.get(_work_key(name), ()):
+                    media, year = self.info[wid]
+                    if (year and abs(year - anime.year) <= 1
+                            and media in ("anime", "tv", "movie")
+                            and (media == anime.media or "anime" in (media, anime.media))
+                            and _compatible(wid, anime.media)):
+                        matched.add(wid)
+        if len(matched) == 1:
+            return next(iter(matched))
+        tmdb = {key for key in external if key.startswith("tmdb:")}
+        if len(tmdb) == 1:
+            key = next(iter(tmdb))
+            if _compatible(key, anime.media):
+                return key
+        return fallback
+
+    def define(self, wid, anime):
+        name = anime.names[0]
+        if _work_key(name) in self.primary:
+            name = f"{name[:200]} ({wid})"
+        self.primary.add(_work_key(name))
+        media = wid.split(":")[1] if wid.startswith("tmdb:") else anime.media
+        return dict(kind="work", id=wid, name=name, locale=locale(name), media=media, year=anime.year)
+
+
+class Recordings:
+    """Index just the performers touched by this import, including prior additions."""
+
+    def __init__(self, db):
+        self.db = db
+        self.by_artist = {}
+        self.added = {}
+        self.reused = set()
+
+    def candidates(self, pid):
+        if pid not in self.by_artist:
+            entries = defaultdict(set)
+            for rid, title, version, alias in self.db.execute(
+                """SELECT rid,title,version,raw FROM performer JOIN recording USING(rid)
+                   LEFT JOIN alias ON entity_id=rid AND form='norm' AND priority<=1
+                   WHERE pid=?""", (pid,)
+            ):
+                if not versions(title, version):
+                    entries[rid].add(norm(title))
+                    if alias and not versions(alias, version):
+                        entries[rid].add(norm(alias))
+            self.by_artist[pid] = entries
+        return self.by_artist[pid]
+
+    def resolve(self, track, performers):
+        name = norm(track.name)
+        # AnisongDB distinguishes different arrangements with a subtitle.
+        # Only use bare-title expansion against old recordings, never to collapse two new cuts.
+        found = set()
+        for pid in performers:
+            for rid, names in self.candidates(pid).items():
+                if any(_aligned_title(name, alias) or name == alias for alias in names):
+                    found.add(rid)
+        if len(found) > 1:
+            return None
+        if found:
+            rid = found.pop()
+            owners = {p for p, in self.db.execute("SELECT pid FROM performer WHERE rid=?", (rid,))}
+            if owners != performers:
+                return None
+            self.reused.add(rid)
+            return rid
+        key = frozenset(performers), name
+        if key not in self.added:
+            self.added[key] = f"anisongdb:recording:{track.number}"
+        return self.added[key]
+
+
+def _artist_keys(names):
+    result = set()
+    for name in names:
+        result.add(norm(name))
+        if re.fullmatch("[a-z]+ [a-z]+", norm(name)) or JAPANESE.search(name):
+            result.update(_artist_names(name))
+    return result
+
+
+class Importer:
+    """Accumulate public dump facts, preserving old canonical identities and provenance."""
+
+    def __init__(self, db, catalog):
+        self.catalog = catalog
+        self.works = WorkIndex(db)
+        self.recordings = Recordings(db)
+        self.artists = defaultdict(set)
+        for pid, name in db.execute(
+            "SELECT entity_id,norm FROM alias WHERE kind='person' AND priority<=1 "
+            "AND form IN ('norm','hans','hant','hepburn')"
+        ):
+            self.artists[name].add(pid)
+        self.people = {}
+        self.by_qid = {}
+        self.known = {uid for uid, in db.execute("SELECT id FROM entity")}
+        self.facts = defaultdict(list)
+        self.stats = defaultdict(int)
+
+    def names(self, number):
+        names = self.catalog.people[number]
+        return names + [name for _, name in _aliases(self.catalog.musicians.get(number))]
+
+    def related(self, anime, titles):
+        for track in anime.tracks:
+            candidates = titles.get(title_key(track.name), ())
+            for name, singers in candidates:
+                if _aligned_title(name, norm(track.name)) and (
+                    not singers or any(singers & _artist_keys(self.names(num))
+                                       for num in track.credits["performer"])
+                ):
+                    return True
+        return False
+
+    def aliases(self, rows, uid, names, bridge):
+        for name in names:
+            rows.append(dict(kind="alias", id=uid, name=name, locale=locale(name), verified=True))
+        for lang, name in _aliases(bridge):
+            self.facts["wikidata", bridge.qid].append(
+                dict(kind="alias", id=uid, name=name, locale=lang, verified=True)
+            )
+
+    def person(self, number, rows):
+        if number in self.people:
+            return self.people[number]
+        names = self.catalog.people[number]
+        bridge = self.catalog.musicians.get(number)
+        keys = _artist_keys(self.names(number))
+        matches = {pid for key in keys for pid in self.artists.get(key, ())}
+        if bridge and bridge.qid in self.by_qid:
+            matches.add(self.by_qid[bridge.qid])
+        if len(matches) > 1:
+            self.people[number] = None
+            self.stats["ambiguous_people"] += 1
+            return None
+        pid = next(iter(matches), f"anisongdb:artist:{number}")
+        if pid not in self.known:
+            rows.append(dict(kind="person", id=pid, name=names[0], locale=locale(names[0])))
+            self.known.add(pid)
+        if bridge:
+            self.by_qid[bridge.qid] = pid
+        self.people[number] = pid
+        self.aliases(rows, pid, names, bridge)
+        return pid
+
+    def add_track(self, rows, wid, track):
+        if versions(track.name, "studio"):
+            self.stats["versions_skipped"] += 1
+            return
+        performers = {self.person(n, rows) for n in track.credits["performer"]}
+        if not performers or None in performers:
+            return
+        rid = self.recordings.resolve(track, performers)
+        if not rid:
+            self.stats["ambiguous_tracks"] += 1
+            return
+        if rid not in self.known:
+            # A clip and the full recording have different durations. Keep unknown;
+            # never copy a catalog user's timings or an anime cut into a public proof.
+            rows.append(dict(kind="recording", id=rid, name=track.name,
+                             locale=locale(track.name), duration=None))
+            rows.extend(dict(kind="performer", rid=rid, pid=pid) for pid in sorted(performers))
+            self.known.add(rid)
+        else:
+            self.aliases(rows, rid, [track.name], None)
+        rows.append(dict(kind="edge", rid=rid, wid=wid, relation=track.relation))
+        self.stats["edges"] += 1
+        for role in ("composer", "arranger"):
+            for number in track.credits.get(role, ()):
+                pid = self.person(number, rows)
+                if pid:
+                    rows.append(dict(kind="credit", rid=rid, pid=pid, role=role))
+
+    def ingest(self, titles):
+        for ann, anime in sorted(self.catalog.anime.items()):
+            bridge = self.catalog.works.get(ann)
+            wid = self.works.resolve(ann, anime, bridge)
+            if not wid or not anime.names:
+                self.stats["unresolved_anime"] += 1
+                continue
+            if wid not in self.works.info and not self.related(anime, titles):
+                continue
+            rows = self.facts["anisongdb", ann]
+            if wid not in self.known:
+                rows.append(self.works.define(wid, anime))
+                self.known.add(wid)
+                self.stats["new_works"] += 1
+            self.aliases(rows, wid, anime.names, bridge)
+            for track in anime.tracks:
+                self.add_track(rows, wid, track)
+            self.stats["included_anime"] += 1
+        return dict(self.stats, reused_recordings=len(self.recordings.reused),
+                    new_recordings=len(self.recordings.added))
+
+    def pages(self):
+        for (source, number), rows in sorted(self.facts.items()):
+            seed = dict(source=source, route="dump", id=str(number), revision="m7-r1",
+                        locale="und", page=1, pages=1, fields=sorted({r["kind"] for r in rows}),
+                        license="CC0" if source == "wikidata" else "unspecified")
+            yield seed, {"facts": rows}
