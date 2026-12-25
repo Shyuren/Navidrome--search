@@ -163,6 +163,9 @@ def _compatible(wid, media):
 class WorkIndex:
     def __init__(self, db):
         self.ids = dict(db.execute("SELECT public_id,id FROM identity JOIN work ON id=wid"))
+        self.namespaces = defaultdict(set)
+        for public_id, wid in self.ids.items():
+            self.namespaces[wid].add(public_id.rpartition(":")[0])
         self.info = {
             wid: (media, year)
             for wid, media, year in db.execute("SELECT wid,media_type,year FROM work")
@@ -186,6 +189,7 @@ class WorkIndex:
             wid = matched.pop()
             return wid if _compatible(wid, anime.media) else None
         names = anime.names + [name for _, name in _aliases(bridge)]
+        namespaces = {key.rpartition(":")[0] for key in external}
         if anime.year:
             for name in names:
                 for wid in self.aliases.get(_work_key(name), ()):
@@ -196,6 +200,7 @@ class WorkIndex:
                         and media in ("anime", "tv", "movie")
                         and (media == anime.media or "anime" in (media, anime.media))
                         and _compatible(wid, anime.media)
+                        and namespaces.isdisjoint(self.namespaces[wid])
                     ):
                         matched.add(wid)
         if len(matched) > 1:
@@ -226,7 +231,8 @@ class Recordings:
     def __init__(self, db):
         self.db = db
         self.by_artist = {}
-        self.added = {}
+        self.added = set()
+        self.by_title = defaultdict(dict)
         self.reused = set()
 
     def candidates(self, pid):
@@ -265,10 +271,25 @@ class Recordings:
                 return None
             self.reused.add(rid)
             return rid
-        key = frozenset(performers), name
-        if key not in self.added:
-            self.added[key] = f"anisongdb:recording:{track.number}"
-        return self.added[key]
+        main, subtitle = _main_title(name)
+        key = (
+            frozenset(performers),
+            romaji_keys(main)[1],
+            romaji_keys(subtitle)[1] if subtitle else None,
+        )
+        aliases = self.by_title[key]
+        found = {
+            rid for alias, rid in aliases.items() if name == alias or _aligned_title(name, alias)
+        }
+        if len(found) > 1:
+            return None
+        if found:
+            rid = found.pop()
+        else:
+            rid = f"anisongdb:recording:{track.number}"
+            self.added.add(rid)
+        aliases[name] = rid
+        return rid
 
 
 def _artist_keys(names):

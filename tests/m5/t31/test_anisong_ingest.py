@@ -354,3 +354,93 @@ def test_ambiguous_recordings_do_not_create_third_candidate(tmp_path):
             assert recordings.resolve(track, {ARTIST}) == (fixtures.RID if n == 1 else None)
             assert not recordings.added
         rows.extend([rows[1] | {"id": "vgmdb:track:2"}, rows[2] | {"rid": "vgmdb:track:2"}])
+
+
+def sparql_form(request):
+    from urllib.parse import parse_qs
+
+    assert request.method == "POST" and str(request.url) == wikidata.URL
+    assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+    assert request.headers["Accept"] == "application/sparql-results+json"
+    assert request.headers["User-Agent"]
+    form = parse_qs(request.content.decode(), strict_parsing=True)
+    assert set(form) == {"query"}
+    (query,) = form["query"]
+    assert len(query.encode()) <= 16 * 1024
+    return query
+
+
+@pytest.fixture(autouse=True)
+def adapt_fixture_api(monkeypatch):
+    original = api
+
+    def respond(request):
+        if request.url.host == "query.wikidata.org":
+            query = sparql_form(request)
+            request = httpx.Request(request.method, request.url, params={"query": query})
+        return original(request)
+
+    monkeypatch.setitem(globals(), "api", respond)
+
+
+def test_conflicting_work_id_overrides_same_year_title(tmp_path):
+    with closing(cli.immutable(old_snapshot(tmp_path))) as db:
+        works = anisongdb.WorkIndex(db)
+        anime = anisongdb.Anime(["罪恶王冠"], 2011, "tv")
+        assert works.resolve(1, anime, None) == CROWN
+        bridge = wikidata.Bridge(3, {"tmdb:tv:99999"})
+        assert works.resolve(1, anime, bridge) == "tmdb:tv:99999"
+
+
+def test_new_recording_across_scripts(tmp_path):
+    tracks = [
+        anisongdb.Track(41, "告白", "ed", {"performer": [2]}),
+        anisongdb.Track(42, "Kokuhaku", "insert", {"performer": [3]}),
+    ]
+    anime = {
+        1: anisongdb.Anime(["罪恶王冠"], 2011, "tv", tracks[:1]),
+        2: anisongdb.Anime(["奥特曼"], 1966, "tv", tracks[1:]),
+    }
+    works = {2: wikidata.Bridge(2, {ULTRAMAN})}
+    catalog = anisongdb.Catalog(anime, {2: ["supercell"], 3: ["Supercell"]}, works, {})
+    with closing(cli.immutable(old_snapshot(tmp_path))) as db:
+        importer = anisongdb.Importer(db, catalog)
+        assert importer.ingest({})["new_recordings"] == 1
+        cli.append_pages(tmp_path / "base", importer.pages())
+    build(tmp_path / "base", tmp_path / "new")
+    with closing(open_kb(tmp_path / "new")) as db:
+        rows = db.execute("SELECT rid FROM recording WHERE rid LIKE 'anisongdb:%'")
+        (rid,) = [row[0] for row in rows]
+        names = {row[0] for row in db.execute("SELECT raw FROM alias WHERE entity_id=?", (rid,))}
+        assert {"告白", "Kokuhaku"} <= names
+        hits = match_batch(db, [Song(track.name, "supercell") for track in tracks])
+        assert len(hits) == 2
+        for hit in hits:
+            assert hit.rid == rid and hit.confidence >= 850
+            assert {edge[:2] for edge in hit.works} == {(CROWN, "ed"), (ULTRAMAN, "insert")}
+
+
+def test_long_musician_form_batches(tmp_path):
+    people = {number: [f"A{number:03d}" + "歌" * 250] for number in range(45)}
+    batches = []
+
+    def respond(request):
+        query = sparql_form(request)
+        assert request.headers["User-Agent"] == "KB-Test/1.0"
+        batch = [
+            pid for pid, (name,) in people.items()
+            if json.dumps(name, ensure_ascii=False) + "@en" in query
+        ]
+        assert 0 < len(batch) <= 40
+        batches.append(batch)
+        rows = [binding(pid + 1, "ja", "歌手", lookup=people[pid][0]) for pid in batch]
+        return httpx.Response(200, json={"results": {"bindings": rows}})
+
+    with httpx.Client(
+        transport=httpx.MockTransport(respond), headers={"User-Agent": "KB-Test/1.0"}
+    ) as client:
+        pages = cache.PublicRequests(tmp_path, client, sleep=lambda _: None)
+        result = wikidata.musicians(pages, people)
+    assert len(batches) >= 3 and sum(batches, []) == list(people)
+    assert result.keys() == people.keys()
+    assert wikidata.musicians(cache.PublicRequests(tmp_path), people) == result
