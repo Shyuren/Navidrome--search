@@ -79,7 +79,12 @@ def songs():
             animeVintage="Fall 2011" if ann == 13001 else "Fall 2002",
         )
         for i, (ann, kind, title, pid, _) in enumerate(
-            TRACKS + [(8, "Opening 1", "Other", 1, "")], 1
+            TRACKS
+            + [
+                (8, "Opening 1", "Other", 1, ""),
+                (13001, "Insert Song", "Euterpe ~Silence~", 1, ""),
+            ],
+            1,
         )
     ]
 
@@ -208,6 +213,7 @@ def test_offline_rebuild_and_match_all(tmp_path, capsys):
         )
     report = json.loads(capsys.readouterr().out)
     assert report["missing"] == report["ambiguous"] == 0
+    assert report["alternate_cuts_skipped"] == 1
     assert report["reused_recordings"] == 2 and report["new_recordings"] == 9
     assert report["included_anime"] == 2 and report["new_works"] == 1
     assert (base / "manifest.json").read_bytes() == manifest
@@ -281,3 +287,70 @@ def test_retry_resume_and_integrity(tmp_path):
     page.unlink()
     with pytest.raises(FileNotFoundError):
         anisongdb.load(cache.PublicRequests(tmp_path))
+
+
+def test_ann_batch_bound_and_partial_response(tmp_path):
+    sizes = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={str(i): {"linked_ids": {}} for i in range(1, 502)})
+        batch = json.loads(request.content)["ann_ids"]
+        sizes.append(len(batch))
+        return httpx.Response(
+            200, json=[dict(annId=i, annSongId=i, songName="A", songType="Ending 1") for i in batch]
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        pages = cache.PublicRequests(tmp_path, client, sleep=lambda _: None)
+        index = pages.get_json(anisongdb.API + "annid_linked_ids", anisongdb._index)
+        assert len(index) == 501
+        with pytest.raises(ValueError):
+            anisongdb._batch(songs(), {8, 883, 13001, 13002})
+
+        # Check the split without relying on a live SPARQL endpoint.
+        def route(request):
+            if request.url.host == "query.wikidata.org":
+                return httpx.Response(200, json={"results": {"bindings": []}})
+            return respond(request)
+
+        with httpx.Client(transport=httpx.MockTransport(route)) as routed:
+            catalog = anisongdb.load(cache.PublicRequests(tmp_path, routed, sleep=lambda _: None))
+            assert len(catalog.anime) == 501 and sizes == [500, 1]
+
+
+def test_unique_work_and_recording_fallbacks(tmp_path):
+    old = old_snapshot(tmp_path)
+    with closing(cli.immutable(old)) as db:
+        works = anisongdb.WorkIndex(db)
+        anime = anisongdb.Anime(["罪惡王冠"], 2012, "tv")
+        assert works.resolve(1, anime, None) == CROWN
+        anime.year = 2013
+        assert works.resolve(1, anime, None) == "anisongdb:anime:1"
+        anime.year = 2011
+        anime.media = "movie"
+        assert works.resolve(1, anime, None) == "anisongdb:anime:1"
+        movie = wikidata.Bridge(3, {"tmdb:movie:42"})
+        assert works.resolve(1, anime, movie) == "tmdb:movie:42"
+        movie.ids.add("tmdb:movie:43")
+        assert works.resolve(1, anime, movie) == "anisongdb:anime:1"
+        anime.media = "tv"
+        bridge = wikidata.Bridge(3, {CROWN, ULTRAMAN})
+        assert works.resolve(1, anime, bridge) is None
+
+
+def test_ambiguous_recordings_do_not_create_third_candidate(tmp_path):
+    rows = [
+        {"kind": "person", "id": ARTIST, "name": "田中理恵"},
+        {"kind": "recording", "id": fixtures.RID, "name": "水の証"},
+        {"kind": "performer", "rid": fixtures.RID, "pid": ARTIST},
+    ]
+    track = anisongdb.Track(1, "Mizu no Akashi", "insert", {"performer": [6]})
+    for n in (1, 2):
+        fixtures.cache(tmp_path, rows)
+        build(tmp_path, tmp_path)
+        with closing(open_kb(tmp_path)) as db:
+            recordings = anisongdb.Recordings(db)
+            assert recordings.resolve(track, {ARTIST}) == (fixtures.RID if n == 1 else None)
+            assert not recordings.added
+        rows.extend([rows[1] | {"id": "vgmdb:track:2"}, rows[2] | {"rid": "vgmdb:track:2"}])

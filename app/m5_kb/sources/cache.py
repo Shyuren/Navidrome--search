@@ -92,8 +92,10 @@ def seed_key(seed):
     check(re.fullmatch("[a-z]{2,3}(-[A-Z]{2})?", seed["locale"]))
     for field in ("license", "revision"):
         check(re.fullmatch("[A-Za-z0-9_.-]{1,64}", seed[field]))
-    check(seed["license"] in {"approved", "CC0", "CC-BY", "CC-BY-SA", "synthetic"}
-          or (source == "anisongdb" and seed["license"] == "unspecified"))
+    check(
+        seed["license"] in {"approved", "CC0", "CC-BY", "CC-BY-SA", "synthetic"}
+        or (source == "anisongdb" and seed["license"] == "unspecified")
+    )
     check(
         type(seed["fields"]) is list
         and seed["fields"]
@@ -177,7 +179,10 @@ class PublicRequests:
             self.sleep(1.0)
             try:
                 response = self.client.request(
-                    "GET" if payload is None else "POST", url, params=params, json=payload,
+                    "GET" if payload is None else "POST",
+                    url,
+                    params=params,
+                    json=payload,
                     timeout=70.0,
                 )
                 response.raise_for_status()

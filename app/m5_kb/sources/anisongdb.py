@@ -181,7 +181,10 @@ class WorkIndex:
         external = bridge.ids if bridge else set()
         matched = {self.ids[key] for key in external | {fallback} if key in self.ids}
         if matched:
-            return next(iter(matched)) if len(matched) == 1 else None
+            if len(matched) != 1:
+                return None
+            wid = matched.pop()
+            return wid if _compatible(wid, anime.media) else None
         names = anime.names + [name for _, name in _aliases(bridge)]
         if anime.year:
             for name in names:
@@ -195,8 +198,10 @@ class WorkIndex:
                         and _compatible(wid, anime.media)
                     ):
                         matched.add(wid)
-        if len(matched) == 1:
-            return next(iter(matched))
+        if len(matched) > 1:
+            return None
+        if matched:
+            return matched.pop()
         tmdb = {key for key in external if key.startswith("tmdb:")}
         if len(tmdb) == 1:
             key = next(iter(tmdb))
@@ -393,7 +398,14 @@ class Importer:
                 self.known.add(wid)
                 self.stats["new_works"] += 1
             self.aliases(rows, wid, anime.names, bridge)
+            # 同一部作品单列原曲和带副标题的另一剪辑时，不能把两种关系都挂到
+            # 无副标题的 RID。保留独立原曲，待有版本证据再接纳歧义剪辑。
+            exact = {(frozenset(t.credits["performer"]), norm(t.name)) for t in anime.tracks}
             for track in anime.tracks:
+                main, subtitle = _main_title(norm(track.name))
+                if subtitle and (frozenset(track.credits["performer"]), main) in exact:
+                    self.stats["alternate_cuts_skipped"] += 1
+                    continue
                 self.add_track(rows, wid, track)
             self.stats["included_anime"] += 1
         return dict(
