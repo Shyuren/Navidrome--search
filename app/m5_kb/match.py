@@ -1,14 +1,15 @@
 """高置信度录音解析器：先在公开知识库中确认唯一录音（RID），再决定挂哪些作品或词曲作者边。
 
-匹配门槛极严（标题/歌手/发行三项各有保底分、总分>=850 且领先第二名>=120，且版本标签与
-时长必须吻合），宁可不绑也绝不把普通同名曲误绑到某部动漫/电影主题曲。
+普通匹配要求标题、歌手和发行佐证。缺时长或曲目表的完整版单曲另核验作品关系。
+两种路径均要求置信度>=850、领先第二名>=120，并拦截版本和时长冲突。
 """
 
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .normalize import norm
+from .normalize import JAPANESE, norm, romaji_keys
 
 
 @dataclass(frozen=True)
@@ -58,53 +59,164 @@ def identity(db, key, kind):
     return row[0] if row else None
 
 
-def candidates(db, s, rid, pid):
-    """按目录编号（catalog_no+disc+track）或“标题 + 歌手/专辑”召回至多 64 个候选 RID，超限则先收窄再溢出拒绝。"""
+_FULL_NAME = re.compile(r"[a-z]{2,} [a-z]{2,}")
+_UNKNOWN_ARTISTS = {"unknown", "unknown artist", "various", "various artists", "未知歌手", "群星"}
+
+
+def _artist_names(raw):
+    # feat. 后的客串者不能替代主唱。角色 CV 和 [nZk]: 后才是实际演唱者。
+    text = unicodedata.normalize("NFKC", raw).casefold()
+    lead = re.split(r"\b(?:feat(?:uring)?|ft)\b\.?|[×&,、]", text, maxsplit=1)[0]
+    lead = re.split(r"\[nzk\]\s*:|\bcv\b\.?\s*:?", lead, maxsplit=1)[-1]
+    name = norm(lead)
+    if not name or name in _UNKNOWN_ARTISTS:
+        return []
+    names = {norm(raw), name}
+    if JAPANESE.search(name):
+        name = romaji_keys(name)[0]
+    # 只在双词全名内处理日式姓名次序和「島」的清浊读法，绝不按单个姓或名召回。
+    if _FULL_NAME.fullmatch(name):
+        first, last = name.split()
+        for a, b in ((first, last), (last, first)):
+            names.add(f"{a} {b}")
+            for old, new in (("jima", "shima"), ("shima", "jima")):
+                if a.endswith(old):
+                    alt = a.removesuffix(old) + new
+                    names.update((f"{alt} {b}", f"{b} {alt}"))
+    return sorted(names)
+
+
+def _artist_scores(db, raw):
+    names = _artist_names(raw)
+    if not names:
+        return {}
+    marks = ",".join("?" for _ in names)
+    scores = {}
+    strong = set()
+    for uid, form, name, ambiguous, priority in db.execute(
+        f"""SELECT entity_id,form,norm,ambiguous,priority FROM alias
+            WHERE kind='person' AND form IN ('norm','hans','hant','pinyin','hepburn')
+              AND norm IN ({marks})""", names
+    ):
+        if form == "pinyin" or (form == "hepburn" and not _FULL_NAME.fullmatch(name)):
+            points = 80
+        else:
+            strong.add(uid)
+            points = 230 if not ambiguous and priority <= 1 else 0
+        scores[uid] = max(scores.get(uid, 0), points)
+    # 倒序、转写和原名跨键发生碰撞时同样需要公开 ID 消歧。
+    if len(strong) > 1:
+        for uid in strong:
+            scores[uid] = 0
+    return scores
+
+
+_GENERIC = {
+    "ost", "op", "ed", "soundtrack", "original soundtrack", "theme", "theme song",
+    "opening", "ending", "opening theme", "ending theme", "intro", "outro", "track",
+    "song", "unknown", "untitled", "bonus track", "main theme", "主題歌", "主题曲",
+    "主題曲", "片頭曲", "片尾曲", "片头曲", "挿入歌", "插曲", "無題", "无题",
+}
+
+
+def _main_title(text):
+    parts = text.split("~")
+    if len(parts) == 3 and not parts[-1] and parts[0].strip() and parts[1].strip():
+        return parts[0].strip(), parts[1].strip()
+    return text, None
+
+
+def _same_title(left, right):
+    if left == right:
+        return True
+    # 只跨文字体系音译，避免将不同汉字的同音歌或两个英文歌名折成同一首。
+    if bool(JAPANESE.search(left)) == bool(JAPANESE.search(right)):
+        return False
+    compact = romaji_keys(left)[1]
+    return bool(compact) and compact == romaji_keys(right)[1]
+
+
+def _aligned_title(left, right):
+    main, subtitle = _main_title(left)
+    bare, other = _main_title(right)
+    if subtitle and other:
+        return _same_title(main, bare) and _same_title(subtitle, other)
+    if not (subtitle or other):
+        return "~" not in left + right and _same_title(left, right)
+    for name in (main, bare):
+        if "~" in name or name in _GENERIC or (
+            len(re.findall("[a-z]", name)) < 4 and len(re.findall("[一-鿿]", name)) < 2
+        ):
+            return False
+    return _same_title(main, bare)
+
+
+def candidates(db, s, rid, pid, artists):
+    """按目录、标题及专辑索引召回，再对严格歌手的曲目补齐跨文字匹配。"""
     if rid:
         return [rid]
-    title, artist, album = map(norm, (s.title, s.artist, s.album))
+    title, album = norm(s.title), norm(s.album)
     catalog = norm(s.catalog)
     cat = "SELECT rid FROM release_track WHERE catalog_no=? AND disc=? AND track_no=?"
     cat_args = (catalog, s.disc, s.track)
     by_catalog = catalog and s.disc and s.track
-    title_sql = "SELECT entity_id FROM alias WHERE kind='recording' AND form IN ('norm','hans','hant','pinyin','hepburn') AND norm=?"
     by_album = "SELECT rid FROM release_track WHERE album_norm=?"
-    by_artist = (
-        "SELECT rid FROM performer WHERE pid=?"
-        if pid
-        else """SELECT rid FROM performer JOIN alias ON pid=entity_id
-        WHERE kind='person' AND form IN ('norm','hans','hant','pinyin','hepburn') AND norm=?"""
-    )
+    title_sql = """SELECT entity_id AS rid FROM alias WHERE kind='recording'
+                   AND form IN ('norm','hans','hant','pinyin','hepburn') AND norm=?"""
+    ids = [pid] if pid else list(artists)
+    marks = ",".join("?" for _ in ids)
+    by_artist = f"SELECT rid FROM performer WHERE pid IN ({marks})"
 
-    def query(sql, args):
-        return [
-            row[0] for row in db.execute("SELECT DISTINCT rid FROM (" + sql + ") LIMIT 65", args)
-        ]
-
-    paths = []
-    args = []
-    if by_catalog:
-        paths.append(cat)
-        args.extend(cat_args)
-    if title and (pid or artist or album):
-        paths.append(
-            f"SELECT entity_id AS rid FROM ({title_sql}) WHERE entity_id IN ({by_artist}) OR entity_id IN ({by_album})"
-        )
-        args.extend((title, pid or artist, album))
-    if not paths:
-        return []
-    found = query(" UNION ALL ".join(paths), args)
-    if len(found) > 64:
+    def lookup(narrow=False):
+        found = set()
         if by_catalog:
-            found = query(cat, cat_args)
-        if len(found) > 64 and (artist or pid) and album and title:
-            sql = f"SELECT entity_id AS rid FROM ({title_sql}) WHERE entity_id IN ({by_artist}) AND entity_id IN ({by_album})"
-            narrowed = [title, pid or artist, album]
-            if by_catalog:
-                sql += f" AND entity_id IN ({cat})"
-                narrowed.extend(cat_args)
-            found = query(sql, narrowed)
-    return found
+            found.update(row[0] for row in db.execute(cat + " LIMIT 65", cat_args))
+            if not narrow and len(found) > 64:
+                return found
+            if narrow:
+                if len(found) <= 64 or not (ids and title and album):
+                    return found
+                found.clear()
+        if not title or not (ids or album):
+            return found
+        paths, args = [], [title]
+        if ids:
+            paths.append(f"entity_id IN ({by_artist})")
+            args.extend(ids)
+        if album:
+            paths.append(f"entity_id IN ({by_album})")
+            args.append(album)
+        if narrow and by_catalog:
+            paths.append(f"entity_id IN ({cat})")
+            args.extend(cat_args)
+        join = " AND " if narrow else " OR "
+        sql = title_sql + " AND (" + join.join(paths) + ")"
+        found.update(row[0] for row in db.execute(sql + " GROUP BY entity_id LIMIT 65", args))
+        if len(found) > 64:
+            return found
+        # 只检查已消歧歌手的主标题。即使已有精确命中，也要保留竞争录音参与分差判断。
+        for uid in ids:
+            if not pid and artists[uid] < 230:
+                continue
+            sql = "SELECT rid,title_norm FROM recording JOIN performer USING(rid) WHERE pid=?"
+            params = [uid]
+            if narrow:
+                sql += f" AND rid IN ({by_album})"
+                params.append(album)
+                if by_catalog:
+                    sql += f" AND rid IN ({cat})"
+                    params.extend(cat_args)
+            for candidate, name in db.execute(sql, params):
+                if candidate not in found and _aligned_title(title, name):
+                    found.add(candidate)
+                    if len(found) > 64:
+                        return found
+        return found
+
+    found = lookup()
+    if len(found) > 64 and (by_catalog or (ids and title and album)):
+        found = lookup(narrow=True)
+    return sorted(found)
 
 
 VERSION_MARKERS = {
@@ -135,10 +247,11 @@ def versions(text, version):
     return marks
 
 
-def score(db, s, rid, pid, tracks=None):
+def score(db, s, rid, pid, artists, tracks):
     """对单个候选录音按版本、时长、年份、标题、演唱者、发行信息打分；硬冲突直接返回冲突原因字符串。"""
     rec = db.execute("SELECT * FROM recording WHERE rid=?", (rid,)).fetchone()
-    if versions(s.title, s.version) != versions(rec["title"], rec["version"]):
+    markers = versions(rec["title"], rec["version"])
+    if versions(s.title, s.version) != markers:
         return "version"
     duration = year = 0
     if s.duration_ms and rec["duration_ms"]:
@@ -161,34 +274,17 @@ def score(db, s, rid, pid, tracks=None):
     if pid and pid not in performers:
         return "artist_id"
     if s.artist and performers:
-        for form, ambiguous, priority in db.execute(
-            """SELECT form, ambiguous OR EXISTS (
-                   SELECT 1 FROM alias AS other
-                   WHERE other.kind='person' AND other.form IN ('norm','hans','hant')
-                     AND other.norm=a.norm AND other.entity_id<>a.entity_id
-               ), priority FROM performer JOIN alias AS a ON pid=a.entity_id
-               WHERE rid=? AND a.norm=?""",
-            (rid, norm(s.artist)),
-        ):
-            if form in ("pinyin", "hepburn"):
-                artist = max(artist, 80)
-            elif not ambiguous and priority <= 1:
-                artist = max(artist, 230)
-            else:
-                artist = max(artist, 1)
-        if not artist:
+        matched = performers.intersection(artists)
+        if not matched:
             return "artist"
-        if artist == 1:
-            artist = 0
+        artist = max(artists[uid] for uid in matched)
     if pid:
         artist = 260
+    if artist >= 230 and title < 300 and _aligned_title(norm(s.title), rec["title_norm"]):
+        title = 300
     album = norm(s.album)
     if re.search(r"\b(ost|op|ed|soundtrack)\b", album):
         release = 40
-    if tracks is None:
-        tracks = db.execute(
-            "SELECT catalog_no,disc,track_no,album_norm FROM release_track WHERE rid=?", (rid,)
-        )
     known_catalog = False
     for cat, disc, track, name in tracks:
         if cat and s.catalog and s.disc and s.track:
@@ -215,7 +311,20 @@ def score(db, s, rid, pid, tracks=None):
         )
     ):
         return "catalog"
-    return title, artist, release, duration, year
+    scores = title, artist, release, duration, year
+    # 保留五项实测分，不把缺失的时长或发行信息伪装成命中。仅对有高置信作品边的
+    # 完整版主标题 + 严格歌手启用保底，已有曲目表时仍须核对专辑或目录。
+    sparse = (
+        title == 300 and artist >= 230
+        and (not rec["duration_ms"] or (not tracks and duration == 100))
+        and (not tracks or release >= 220)
+        and not markers
+        and not (s.year and rec["year"] and not year)
+        and db.execute(
+            "SELECT 1 FROM work_recording WHERE rid=? AND confidence>=850 LIMIT 1", (rid,)
+        ).fetchone() is not None
+    )
+    return scores, sparse
 
 
 def edges(db, rid, confidence):
@@ -267,10 +376,11 @@ def prepare(db, s):
     pid = identity(db, s.artist_id, "person") if s.artist_id else None
     if (s.recording_id and not rid) or (s.artist_id and not pid):
         return Match(reason="public_id")
-    bucket = candidates(db, s, rid, pid)
+    artists = _artist_scores(db, s.artist)
+    bucket = candidates(db, s, rid, pid, artists)
     if len(bucket) > 64:
         return Match(reason="overflow")
-    return rid, pid, bucket
+    return rid, pid, bucket, artists
 
 
 def match_batch(db, songs, *, album=False):
@@ -295,23 +405,25 @@ def match(db, s):
     return match_batch(db, [s])[0]
 
 
-def resolve(db, s, rid, pid, bucket, tracks, *, album=False):
+def resolve(db, s, rid, pid, bucket, artists, tracks, *, album=False):
     ranked = []
     conflicts = set()
     for candidate in bucket:
-        scores = score(db, s, candidate, pid, tracks[candidate])
-        if isinstance(scores, str):
-            conflicts.add(scores)
+        result = score(db, s, candidate, pid, artists, tracks[candidate])
+        if isinstance(result, str):
+            conflicts.add(result)
         else:
-            ranked.append((sum(scores), candidate, scores))
+            scores, sparse = result
+            total = max(850, sum(scores)) if sparse else sum(scores)
+            ranked.append((total, candidate, scores, sparse))
     if not ranked:
         return Match(reason=",".join(sorted(conflicts)) or "missing")
     ranked.sort(reverse=True)
-    total, chosen, scores = ranked[0]
+    total, chosen, scores, sparse = ranked[0]
     runner = ranked[1][0] if len(ranked) > 1 else 0
     if rid and (scores[0] >= 270 or scores[1] >= 230):
         confidence = 980
-    elif qualifies(scores, runner):
+    elif qualifies(scores, runner) or (sparse and total - runner >= 120):
         confidence = total
     else:
         confidence = 0
