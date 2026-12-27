@@ -118,9 +118,19 @@ fn identity(path: &Path) -> Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // Linux File::open sets O_CLOEXEC, but a forked child still shares the
+        // open file description until exec. Release flock before closing our fd.
+        let _ = self.0.unlock();
+    }
+}
+
 /// The directory itself is locked. Removing a lock file cannot grant a second owner.
 pub struct OwnerLease {
-    _lock: File,
+    _lock: DirectoryLock,
     path: PathBuf,
     ids: [(u64, u64); 3],
     token: String,
@@ -131,6 +141,7 @@ impl OwnerLease {
         let dir = identity(&path)?;
         let lock = File::open(&path)?;
         lock.try_lock().map_err(|_| Invalid)?;
+        let lock = DirectoryLock(lock);
         let marker = path.join(".initialized");
         let db = path.join("journal.db");
         if create {
@@ -139,7 +150,7 @@ impl OwnerLease {
             file.write_all(random()?.as_bytes())?;
             file.sync_all()?;
             File::create_new(&db)?.sync_all()?;
-            lock.sync_all()?;
+            lock.0.sync_all()?;
         }
         let ids = [dir, identity(&marker)?, identity(&db)?];
         let token = fs::read_to_string(marker)?;

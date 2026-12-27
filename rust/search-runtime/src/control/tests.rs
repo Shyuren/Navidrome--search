@@ -778,3 +778,53 @@ fn restart_publication_matrix() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reopen_while_child_holds_inherited_directory_fd() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+    use std::time::Duration;
+
+    unsafe extern "C" {
+        fn read(fd: i32, buf: *mut u8, len: usize) -> isize;
+        fn write(fd: i32, buf: *const u8, len: usize) -> isize;
+    }
+
+    let d = Temp::new();
+    let mut owner = d.active();
+    for _ in 0..50 {
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        for socket in [&parent, &child] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "control::tests::competing_process"])
+            .env("CONTROL_TEST_LOCK", &d.0)
+            .stdout(std::process::Stdio::null());
+        let fd = child.as_raw_fd();
+        // SAFETY: child stays alive throughout spawn. Only async-signal-safe
+        // syscalls use the inherited fd and a single stack byte before exec.
+        unsafe {
+            command.pre_exec(move || {
+                let mut byte = 1;
+                if write(fd, &byte, 1) != 1 || read(fd, &mut byte, 1) != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let process = std::thread::spawn(move || command.status().unwrap());
+        parent.read_exact(&mut [0]).unwrap();
+        drop(owner);
+        let reopened = CoordinatorControl::open(&d.0, source(), false);
+        parent.write_all(&[1]).unwrap();
+        assert!(process.join().unwrap().success());
+        owner = reopened.unwrap();
+        assert!(CoordinatorControl::open(&d.0, source(), false).is_err());
+    }
+}
