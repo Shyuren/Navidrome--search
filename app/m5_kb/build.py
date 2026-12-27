@@ -230,13 +230,17 @@ def foreign_groups(path):
         yield [trigger, *names]
 
 
+def person_alias_key(value):
+    return norm(value).replace(" ", "")
+
+
 def _foreign_people(db, path):
     # Resolve both dictionary orientations against the original snapshot only.
     owners, occupied = defaultdict(set), defaultdict(set)
     for pid, key, form, priority in db.execute(
         "SELECT entity_id,norm,form,priority FROM alias WHERE kind='person'"
     ):
-        occupied[norm(key).replace(" ", "")].add(pid)
+        occupied[person_alias_key(key)].add(pid)
         if form in ("norm", "hans", "hant") and priority <= 1:
             owners[key].add(pid)
     pending = []
@@ -249,11 +253,11 @@ def _foreign_people(db, path):
                 continue
             forms = keys(raw, "zh")
             for key in forms.values():
-                occupied[norm(key).replace(" ", "")].update(ids)
+                occupied[person_alias_key(key)].update(ids)
             if len(ids) == 1:
                 pending.append((next(iter(ids)), raw, forms, digest(group)))
     for pid, raw, forms, revision in pending:
-        if any(occupied[norm(key).replace(" ", "")] != {pid} for key in forms.values()):
+        if any(occupied[person_alias_key(key)] != {pid} for key in forms.values()):
             continue
         row = dict(kind="alias", id=public(pid), name=raw, locale="zh", verified=True)
         _save_proof(db, dict(source="foreign_aliases", public_id="foreign_aliases:artists:" + revision,

@@ -4,10 +4,11 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from ..build import person_alias_key
 from ..match import (
     _aligned_title, _artist_names, _main_title, _title_parts, _titles_match, title_stem, versions,
 )
-from ..normalize import JAPANESE, norm, romaji_keys
+from ..normalize import JAPANESE, keys, norm, romaji_keys
 from . import wikidata
 from .cache import check
 
@@ -52,6 +53,8 @@ class Catalog:
     people: dict[int, list[str]]
     works: dict[int, wikidata.Bridge]
     musicians: dict[int, wikidata.Bridge]
+    solo_members: dict[int, list[str]] = field(default_factory=dict)
+    solo_bridges: dict[int, wikidata.Bridge] = field(default_factory=dict)
 
     def stats(self):
         return dict(
@@ -106,13 +109,22 @@ def _anime(entry, row):
     return Anime(names, int(year[0]) if year else None, media)
 
 
+def distinctive(name):
+    return JAPANESE.search(name) or len(name.split()) > 1
+
+
 def solo_names(artist):
     members = artist.get("members")
     count = artist.get("member_count")
     if (artist.get("type") == "group" and isinstance(members, list) and len(members) == 1
             and (count is None or (type(count) is int and count == 1))
             and isinstance(members[0], dict) and isinstance(members[0].get("names"), list)):
-        return members[0]["names"]
+        names = members[0]["names"]
+        return [
+            name for name in names if usable(name) and (
+                distinctive(name) or (len(names) == 1 and len(name.strip()) >= 6)
+            )
+        ]
     return []
 
 
@@ -121,6 +133,7 @@ def load(cache):
     index = cache.get_json(API + "annid_linked_ids", _index)
     ids = sorted(map(int, index))
     anime, people = {}, defaultdict(list)
+    solo_members = defaultdict(list)
     for start in range(0, len(ids), 500):
         batch = ids[start : start + 500]
         rows = cache.get_json(
@@ -139,15 +152,21 @@ def load(cache):
             for group, role in ROLES.items():
                 for artist in row.get(group) or []:
                     pid = artist["id"]
-                    extra = solo_names(artist) if group == "artists" else []
-                    for name in artist["names"] + extra:
+                    if group == "artists":
+                        for name in solo_names(artist):
+                            if name not in solo_members[pid]:
+                                solo_members[pid].append(name)
+                    for name in artist["names"]:
                         if usable(name) and name not in people[pid]:
                             people[pid].append(name)
                     if people[pid] and pid not in credits[role]:
                         credits[role].append(pid)
             if credits["performer"]:
                 anime[ann].tracks.append(Track(row["annSongId"], row["songName"], rel, credits))
-    return Catalog(anime, people, wikidata.works(cache, index), wikidata.musicians(cache, people))
+    return Catalog(
+        anime, people, wikidata.works(cache, index), wikidata.musicians(cache, people),
+        solo_members, wikidata.musicians(cache, solo_members),
+    )
 
 
 def locale(name):
@@ -327,11 +346,14 @@ class Importer:
         self.works = WorkIndex(db)
         self.recordings = Recordings(db)
         self.artists = defaultdict(set)
-        for pid, name in db.execute(
-            "SELECT entity_id,norm FROM alias WHERE kind='person' AND priority<=1 "
-            "AND form IN ('norm','hans','hant','hepburn')"
+        self.occupied = defaultdict(set)
+        self.pending_solo = []
+        for pid, name, form, priority in db.execute(
+            "SELECT entity_id,norm,form,priority FROM alias WHERE kind='person'"
         ):
-            self.artists[name].add(pid)
+            self.occupied[person_alias_key(name)].add(pid)
+            if priority <= 1 and form in ("norm", "hans", "hant", "hepburn"):
+                self.artists[name].add(pid)
         self.people = {}
         self.by_qid = {}
         self.known = {uid for (uid,) in db.execute("SELECT id FROM entity")}
@@ -364,6 +386,12 @@ class Importer:
                 dict(kind="alias", id=uid, name=name, locale=lang, verified=True)
             )
 
+    def reserve(self, pid, name, lang):
+        forms = {person_alias_key(key) for key in keys(name, lang).values()}
+        for key in forms:
+            self.occupied[key].add(pid)
+        return forms
+
     def person(self, number, rows):
         if number in self.people:
             return self.people[number]
@@ -385,6 +413,23 @@ class Importer:
             self.by_qid[bridge.qid] = pid
         self.people[number] = pid
         self.aliases(rows, pid, names, bridge)
+        for name in names:
+            self.reserve(pid, name, locale(name))
+        for lang, name in _aliases(bridge):
+            self.reserve(pid, name, lang)
+
+        # Reserve all candidates first so later identities win over member aliases
+        # and two competing projects cannot claim the same member by traversal order.
+        members = self.catalog.solo_members.get(number, [])
+        solo = self.catalog.solo_bridges.get(number)
+        candidates = [(rows, locale(name), name) for name in members]
+        for lang, name in _aliases(solo):
+            if distinctive(name):
+                candidates.append((self.facts["wikidata", solo.qid], lang, name))
+        for target, lang, name in candidates:
+            forms = self.reserve(pid, name, lang)
+            row = dict(kind="alias", id=pid, name=name, locale=lang, verified=True)
+            self.pending_solo.append((target, row, forms))
         return pid
 
     def add_track(self, rows, wid, track):
@@ -447,6 +492,10 @@ class Importer:
                     continue
                 self.add_track(rows, wid, track)
             self.stats["included_anime"] += 1
+        for target, row, forms in self.pending_solo:
+            if all(self.occupied[key] == {row["id"]} for key in forms):
+                target.append(row)
+        self.pending_solo.clear()
         return dict(
             self.stats,
             reused_recordings=len(self.recordings.reused),
@@ -455,6 +504,8 @@ class Importer:
 
     def pages(self):
         for (source, number), rows in sorted(self.facts.items()):
+            if not rows:
+                continue
             seed = dict(
                 source=source,
                 route="dump",
