@@ -27,6 +27,9 @@ pub trait Api {
         end: usize,
         deadline: Instant,
     ) -> Result<Response>;
+    fn full_scan_budget(&self) -> (usize, Duration) {
+        (20, Duration::from_secs(60))
+    }
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -43,6 +46,7 @@ struct Requests<'a, A> {
     next: Instant,
     deadline: Instant,
     pages: usize,
+    max_pages: usize,
 }
 impl<A: Api> Requests<'_, A> {
     fn wait(&mut self) -> Result<()> {
@@ -61,7 +65,7 @@ impl<A: Api> Requests<'_, A> {
     fn page(&mut self, k: Kind, start: usize, size: usize) -> Result<Page> {
         loop {
             self.pages += 1;
-            if self.pages > 20 {
+            if self.pages > self.max_pages {
                 return Err(Error::Deadline);
             }
             self.wait()?;
@@ -88,12 +92,18 @@ impl<A: Api> Source for ApiSource<A> {
             return Err(Error::Invalid);
         }
         let next = self.api.now();
-        let deadline = next + Duration::from_secs(60);
+        let (max_pages, timeout) = if lower.is_none() {
+            self.api.full_scan_budget()
+        } else {
+            (20, Duration::from_secs(60))
+        };
+        let deadline = next.checked_add(timeout).ok_or(Error::Deadline)?;
         let mut req = Requests {
             api: &mut self.api,
             next,
             deadline,
             pages: 0,
+            max_pages,
         };
         req.wait()?;
         let (before, scan) = req.api.probe(deadline)?;

@@ -8,10 +8,12 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use hyper::body::{Frame, SizeHint};
+use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::{TokioExecutor, TokioTimer},
 };
+use rustls::{ClientConfig, RootCertStore};
 use std::{
     future::Future,
     net::SocketAddr,
@@ -122,7 +124,7 @@ impl HttpBody for StreamBody {
 }
 #[derive(Clone)]
 pub struct Pool {
-    client: Client<HttpConnector, Body>,
+    client: Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>,
     pub(super) config: Arc<Config>,
     base: Arc<str>,
 }
@@ -130,7 +132,30 @@ impl Pool {
     pub fn new(config: Config) -> Result<Self, InvalidConfig> {
         config.validate()?;
         let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
         connector.set_connect_timeout(Some(config.request_timeout));
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Ok(path) = std::env::var("NAVIDROME_CA_CERT_PATH") {
+            let file = std::fs::File::open(path).map_err(|_| InvalidConfig)?;
+            let mut reader = std::io::BufReader::new(file);
+            for cert in rustls_pemfile::certs(&mut reader) {
+                let cert = cert.map_err(|_| InvalidConfig)?;
+                roots.add(cert).map_err(|_| InvalidConfig)?;
+            }
+        }
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| InvalidConfig)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(connector);
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(60))

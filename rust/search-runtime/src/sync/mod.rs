@@ -1,5 +1,7 @@
 //! One store per source. Only Outbox stages work. Publication belongs to the coordinator.
 mod delta;
+mod online;
+pub use online::OnlineReader;
 mod outbox;
 mod scan;
 mod sqlite;

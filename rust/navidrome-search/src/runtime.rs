@@ -1,3 +1,4 @@
+mod disk;
 mod transport;
 use crate::{
     config::{InvalidConfig, Mode, RuntimeConfig},
@@ -28,6 +29,12 @@ use tokio::net::TcpListener;
 use transport::Peer;
 
 pub trait SessionFactory: Send + Sync + 'static {
+    fn activity(&self) -> (&'static str, &'static str, &'static str, u64) {
+        ("external", "idle", "none", 0)
+    }
+    fn libraries(&self) -> Option<Vec<i32>> {
+        None
+    }
     fn control(&self) -> &CoordinatorControl;
     fn probe(&self, route: &RouteSnapshot) -> bool;
     fn open(&self, fence: SessionFence, budget: &Budget) -> Result<InProcessSession, SearchError>;
@@ -109,6 +116,9 @@ impl Source {
 impl native::Backend for Source {
     type Session = InProcessSession;
     type CommitGuard<'guard> = InProcessSession;
+    fn libraries(&self) -> Option<Vec<i32>> {
+        self.factory.libraries()
+    }
     fn ready(&self) -> bool {
         self.lease().is_ok()
     }
@@ -306,13 +316,14 @@ impl SearchHook for Cold {
     }
 }
 fn application(
+    aliases: Arc<QueryExpander>,
+    pool: Pool,
     config: RuntimeConfig,
     factory: Option<Arc<dyn SessionFactory>>,
 ) -> Result<Router, InvalidConfig> {
     let Some(factory) = factory else {
         return http::router(config.http, Cold);
     };
-    let aliases = Arc::new(QueryExpander::new(config.aliases));
     aliases.start_polling();
     let source = Source {
         factory,
@@ -329,14 +340,55 @@ fn application(
         source.clone(),
         aliases,
         subsonic::Config {
-            libraries: Some(config.libraries),
+            libraries: (!config.libraries.is_empty()).then_some(config.libraries),
             stock_version: config.stock_version,
             require_atomic_acl: config.atomic_acl,
             wan: config.wan,
             batch: None,
         },
     );
-    http::managed_router(config.http, Hooks { native, subsonic }, source)
+    http::pooled(pool, Hooks { native, subsonic }, Some(source))
+}
+fn status_response(
+    status: Option<Arc<dyn SessionFactory>>,
+    aliases: Arc<QueryExpander>,
+) -> Response {
+    let route = status.as_ref().map(|factory| factory.control().snapshot());
+    let stamp = route.as_ref().and_then(|route| route.stamp.as_ref());
+    let (mode, poll, publish, errors) = status
+        .as_ref()
+        .map_or(("off", "idle", "none", 0), |factory| factory.activity());
+    let ready = status.is_some_and(|factory| {
+        let source = Source {
+            factory,
+            aliases: aliases.clone(),
+        };
+        source.lease().is_ok()
+            && route
+                .as_ref()
+                .is_some_and(|saved| Arc::ptr_eq(saved, &source.route()))
+    });
+    let stamp = stamp.filter(|_| ready);
+    let body = serde_json::json!({
+        "ready": ready,
+        "source_mode": mode,
+        "generation": stamp.map(|value|&value.generation),
+        "logical_revision": stamp.map(|value|value.logical_revision.0),
+        "seq": stamp.map(|value|value.visible_seq.0),
+        "alias_version": aliases.snapshot().alias_version,
+        "kb_version": stamp.map(|value|&value.kb_version),
+        "last_poll": poll,
+        "last_publish": publish,
+        "errors": errors
+    });
+    (
+        [
+            ("content-type", "application/json"),
+            ("cache-control", "no-store"),
+        ],
+        body.to_string(),
+    )
+        .into_response()
 }
 pub async fn serve(
     listener: TcpListener,
@@ -344,17 +396,30 @@ pub async fn serve(
     factory: Option<Arc<dyn SessionFactory>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    let mut config = config;
+    let pool = Pool::new(config.http.clone()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let (factory, background) = if factory.is_none() && config.state.is_some() {
+        let (disk, worker) = disk::start(&mut config, pool.clone(), signal)?;
+        (Some(disk), Some(worker))
+    } else {
+        (factory, None)
+    };
     let monitor = factory.as_ref().map(Arc::downgrade);
     let shutdown_timeout = config.http.shutdown_timeout;
     let status = factory.clone();
-    let app = application(config, factory)
+    let aliases = Arc::new(QueryExpander::new(std::mem::take(&mut config.aliases)));
+    let app = application(aliases.clone(), pool, config, factory)
         .map_err(|_| io::ErrorKind::InvalidInput)?
         .layer(middleware::from_fn(subsonic::legacy_query))
         .layer(middleware::from_fn(
             move |request: Request, next: middleware::Next| {
                 let status = status.clone();
+                let aliases = aliases.clone();
                 async move {
-                    if request.uri().path().trim_end_matches('/') != "/metrics" {
+                    let path = http::classify::path(request.uri().path());
+                    let endpoint = path.trim_end_matches('/');
+                    if !matches!(endpoint, "/metrics" | "/statusz") {
                         return next.run(request).await;
                     }
                     if request.method() != Method::GET
@@ -368,6 +433,9 @@ pub async fn serve(
                             .is_some_and(|peer| peer.0.address.ip().is_loopback())
                     {
                         return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if endpoint == "/statusz" {
+                        return status_response(status, aliases);
                     }
                     let epoch = status.map_or(0, |authority| {
                         authority.control().snapshot().routing_epoch.0
@@ -392,7 +460,19 @@ pub async fn serve(
             }
         });
     }
-    transport::serve(listener, app, shutdown, shutdown_timeout).await;
+    transport::serve(
+        listener,
+        app,
+        async move {
+            shutdown.await;
+            let _ = stop.send(true);
+        },
+        shutdown_timeout,
+    )
+    .await;
+    if let Some(task) = background {
+        task.await.map_err(|_| io::ErrorKind::Other)?;
+    }
     workers.shutdown().await;
     Ok(())
 }

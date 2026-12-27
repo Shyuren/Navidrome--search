@@ -112,12 +112,20 @@ fn request(addr: SocketAddr, path: &str) -> TcpStream {
 }
 #[test]
 fn cold_probes_and_signal_drain() {
-    let failure = Command::new(env!("CARGO_BIN_EXE_navidrome-search"))
-        .env_clear()
-        .env("NAVIDROME_URL", "https://invalid")
-        .output()
-        .unwrap();
-    assert_eq!(failure.status.code(), Some(2));
+    for invalid in [
+        "ftp://invalid",
+        "https://:443",
+        "http:///invalid",
+        "https://reader:secret-value@example.test",
+    ] {
+        let failure = Command::new(env!("CARGO_BIN_EXE_navidrome-search"))
+            .env_clear()
+            .env("NAVIDROME_URL", invalid)
+            .output()
+            .unwrap();
+        assert_eq!(failure.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&failure.stderr).contains("secret-value"));
+    }
     for signal in ["-TERM", "-INT"] {
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         let (mut child, addr) = launch(origin.local_addr().unwrap());

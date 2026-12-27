@@ -29,7 +29,7 @@ fn decode(raw: &str, form: bool) -> Result<String, u16> {
     }
     String::from_utf8(decoded).map_err(|_| 400u16)
 }
-pub(super) fn path(raw: &str) -> String {
+pub(crate) fn path(raw: &str) -> String {
     decode(raw, false).unwrap_or_default()
 }
 type Pairs = Vec<(String, String)>;

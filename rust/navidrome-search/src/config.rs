@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, env, net::SocketAddr, path::PathBuf, time::Dura
 
 #[derive(Default)]
 pub struct RuntimeConfig {
+    pub sync: SyncConfig,
     pub http: Config,
     pub index: Option<PathBuf>,
     pub state: Option<PathBuf>,
@@ -15,6 +16,54 @@ pub struct RuntimeConfig {
     pub wan: bool,
 }
 
+#[derive(Default)]
+pub struct SyncConfig {
+    pub db: Option<PathBuf>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub interval: Option<Duration>,
+    pub mode: &'static str,
+}
+fn setting(key: &str) -> Result<Option<String>, InvalidConfig> {
+    let short = key
+        .strip_prefix("NAVIDROME_")
+        .or_else(|| key.strip_prefix("SEARCH_"))
+        .unwrap_or(key);
+    Ok(value(&format!("SONARA_{key}"))?
+        .or(value(&format!("SONARA_{short}"))?)
+        .or(value(key)?))
+}
+impl SyncConfig {
+    fn from_env() -> Result<Self, InvalidConfig> {
+        let db = setting("NAVIDROME_DB_PATH")?.map(PathBuf::from);
+        let user = setting("NAVIDROME_SYNC_USER")?.or(setting("NAVIDROME_USER")?);
+        let password = setting("NAVIDROME_SYNC_PASS")?.or(setting("NAVIDROME_PASSWORD")?);
+        let api = user.is_some() && password.is_some() && setting("NAVIDROME_URL")?.is_some();
+        let mode = match setting("SEARCH_SYNC_MODE")?.as_deref().unwrap_or("auto") {
+            "db" | "auto" if db.is_some() => "db",
+            "api" | "auto" if api => "api",
+            "off" | "auto" => "off",
+            _ => return Err(InvalidConfig),
+        };
+        let interval = setting("SEARCH_POLL_SECONDS")?
+            .or(setting("SEARCH_SYNC_INTERVAL_SECONDS")?)
+            .map(|raw| {
+                raw.parse::<u64>()
+                    .ok()
+                    .filter(|seconds| (1..=86400).contains(seconds))
+                    .map(Duration::from_secs)
+                    .ok_or(InvalidConfig)
+            })
+            .transpose()?;
+        Ok(Self {
+            db,
+            user,
+            password,
+            interval,
+            mode,
+        })
+    }
+}
 impl RuntimeConfig {
     pub fn from_env() -> Result<Self, InvalidConfig> {
         let libraries = value("SEARCH_LIBRARY_IDS")?.unwrap_or_default();
@@ -32,10 +81,19 @@ impl RuntimeConfig {
             (Some(path), Some(other)) if path != other => return Err(InvalidConfig),
             (path, other) => path.or(other).map(Into::into),
         };
+        let sync = SyncConfig::from_env()?;
+        let mut state = setting("SEARCH_STATE_DIR")?.map(PathBuf::from);
+        if state.is_none() && sync.mode != "off" {
+            state = Some("./sonara-state".into());
+        }
+        let index = setting("SEARCH_INDEX_DIR")?
+            .map(PathBuf::from)
+            .or_else(|| state.as_ref().map(|root| root.join("index")));
         let config = Self {
+            sync,
             http: Config::from_env()?,
-            index: value("SEARCH_INDEX_DIR")?.map(Into::into),
-            state: value("SEARCH_STATE_DIR")?.map(Into::into),
+            index,
+            state,
             bindings,
             aliases: AliasConfig {
                 directory: value("SEARCH_ALIASES_DIR")?.map(Into::into),
@@ -129,7 +187,7 @@ impl Config {
         if let Some(raw) = value("LISTEN_ADDR")? {
             config.listen = raw.parse().map_err(|_| InvalidConfig)?;
         }
-        if let Some(raw) = value("NAVIDROME_URL")? {
+        if let Some(raw) = setting("NAVIDROME_URL")? {
             if raw.contains('#') {
                 return Err(InvalidConfig);
             }
@@ -160,7 +218,7 @@ impl Config {
         Ok(config)
     }
     pub(crate) fn validate(&self) -> Result<(), InvalidConfig> {
-        if self.upstream.scheme_str() != Some("http")
+        if !matches!(self.upstream.scheme_str(), Some("http" | "https"))
             || self.upstream.host().is_none_or(str::is_empty)
             || self
                 .upstream

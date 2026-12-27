@@ -1,4 +1,4 @@
-mod classify;
+pub(crate) mod classify;
 mod pool;
 use crate::config::{Config, InvalidConfig, Mode};
 use axum::{
@@ -119,7 +119,13 @@ fn build(
     hook: impl SearchHook,
     control: Option<impl Control>,
 ) -> Result<Router, InvalidConfig> {
-    let pool = Pool::new(config)?;
+    pooled(Pool::new(config)?, hook, control)
+}
+pub(crate) fn pooled(
+    pool: Pool,
+    hook: impl SearchHook,
+    control: Option<impl Control>,
+) -> Result<Router, InvalidConfig> {
     let hook = Arc::new(hook);
     let control = control.map(Arc::new);
     Ok(Router::new().fallback(move |mut request: Request| {
@@ -152,7 +158,20 @@ fn build(
                 );
             }
             if let Some(control) = control {
-                if trimmed.starts_with("/rest/search") || native(trimmed).is_some() {
+                let list = matches!(path.as_str(), "/api/song" | "/api/album" | "/api/artist")
+                    && request.method() == Method::GET
+                    && request
+                        .uri()
+                        .query()
+                        .unwrap_or_default()
+                        .split('&')
+                        .all(|pair| {
+                            matches!(
+                                pair.split('=').next(),
+                                Some("" | "_start" | "_end" | "_sort" | "_order")
+                            )
+                        });
+                if trimmed.starts_with("/rest/search") || native(trimmed).is_some() && !list {
                     let Some(lease) = control.acquire() else {
                         return failure(503);
                     };

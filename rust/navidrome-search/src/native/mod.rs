@@ -33,6 +33,9 @@ pub trait Backend: Send + Sync + 'static {
     type CommitGuard<'guard>: Send + 'static
     where
         Self: 'guard;
+    fn libraries(&self) -> Option<Vec<i32>> {
+        None
+    }
     fn ready(&self) -> bool;
     fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError>;
     fn aliases(&self) -> Arc<AliasSnapshot>;
@@ -114,10 +117,12 @@ impl<Source: Backend> NativeHook<Source> {
             return Err(Stop::Fallback);
         }
         let _slot = self.slots.try_acquire().map_err(|_| Stop::Fallback)?;
-        let mut libraries = spec.libraries(&self.libraries).ok_or(Stop::Fallback)?;
+        let discovered = self.source.libraries();
+        let allowed = discovered.as_deref().unwrap_or(&self.libraries);
+        let mut libraries = spec.libraries(allowed).ok_or(Stop::Fallback)?;
         libraries.sort();
         libraries.dedup();
-        let single = self.libraries.len() == 1 && libraries == [self.libraries[0].to_string()];
+        let single = allowed.len() == 1 && libraries == [allowed[0].to_string()];
         let control = recall::Cancel(Budget::default());
         let budget = &control.0;
         let recall::Recall {

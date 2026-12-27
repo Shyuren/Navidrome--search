@@ -7,11 +7,13 @@ use std::{
 use tokio::net::TcpListener;
 
 const USAGE: &str = "Usage: navidrome-search [--version | --health | --help]
-LISTEN_ADDR, NAVIDROME_URL (HTTP only), REQUEST_TIMEOUT_SECONDS, SEARCH_ENHANCEMENT_TIMEOUT_SECONDS
+LISTEN_ADDR, NAVIDROME_URL (HTTP/HTTPS), NAVIDROME_CA_CERT_PATH, REQUEST_TIMEOUT_SECONDS, SEARCH_ENHANCEMENT_TIMEOUT_SECONDS
 SHUTDOWN_TIMEOUT_MS (default 30000)
 SUBSONIC_SEARCH_MODE, NATIVE_SEARCH_MODE (ids, legacy, passthrough)
 SEARCH_LIBRARY_IDS (comma-separated), NAVIDROME_SERVER_VERSION, SEARCH_PROFILE (lan, wan), SEARCH_REQUIRE_ATOMIC_ACL
-SEARCH_INDEX_DIR and SEARCH_STATE_DIR require a linked publication authority. Without it ids searches and /readyz return 503.
+SEARCH_STATE_DIR (default ./sonara-state), SEARCH_INDEX_DIR (STATE_DIR/index)
+SEARCH_SYNC_MODE (auto/db/api/off), SEARCH_POLL_SECONDS (default 300)
+NAVIDROME_DB_PATH or NAVIDROME_SYNC_USER and NAVIDROME_SYNC_PASS (also NAVIDROME_USER and NAVIDROME_PASSWORD)
 SEARCH_ALIASES_DIR, CUSTOM_ALIASES_PATH, WORK_KB_SNAPSHOT_DIR, WORK_KB_VERSION, WORK_KB_BINDINGS_PATH";
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -43,14 +45,11 @@ async fn main() -> ExitCode {
         (Some("--help" | "-h"), None) => println!("{USAGE}"),
         (None, None) if first.is_none() => {
             let Ok(config) = RuntimeConfig::from_env() else {
-                eprintln!("Invalid configuration. NAVIDROME_URL requires HTTP without userinfo or query. See --help.");
+                eprintln!("Invalid configuration. NAVIDROME_URL requires HTTP or HTTPS without userinfo or query. See --help.");
                 return ExitCode::from(2);
             };
             if !signals() {
                 return ExitCode::FAILURE;
-            }
-            if config.index.is_some() {
-                eprintln!("Publication authority unavailable. Indexed search is closed.");
             }
             let Ok(listener) = TcpListener::bind(config.http.listen).await else {
                 eprintln!("Cannot bind listener");

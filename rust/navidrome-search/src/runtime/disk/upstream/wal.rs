@@ -1,0 +1,207 @@
+use super::{record, sync, Error, Kind, Result, Scan, Upstream};
+use rusqlite::{Connection, OpenFlags};
+use std::{os::unix::fs::MetadataExt, path::Path};
+
+#[derive(Debug, PartialEq)]
+struct FileMark {
+    device: u64,
+    inode: u64,
+    length: u64,
+    seconds: i64,
+    nanos: i64,
+}
+fn marker(path: &Path) -> Result<Vec<FileMark>> {
+    ["", "-wal", "-shm"]
+        .into_iter()
+        .map(|suffix| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = std::fs::symlink_metadata(name).map_err(|_| Error::Drift)?;
+            if !file.is_file() {
+                return Err(Error::Drift);
+            }
+            let shared = suffix == "-shm";
+            Ok(FileMark {
+                device: file.dev(),
+                inode: file.ino(),
+                length: if shared { 0 } else { file.len() },
+                seconds: if shared { 0 } else { file.mtime() },
+                nanos: if shared { 0 } else { file.mtime_nsec() },
+            })
+        })
+        .collect()
+}
+fn storage(_: rusqlite::Error) -> Error {
+    Error::Storage
+}
+impl Upstream {
+    pub(super) fn database(&mut self, lower: Option<i64>) -> Result<Scan> {
+        let path = self
+            .config
+            .db
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .canonicalize()
+            .map_err(|_| Error::Storage)?;
+        let mark = marker(&path)?;
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(storage)?;
+        db.busy_timeout(std::time::Duration::ZERO)
+            .map_err(storage)?;
+        db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF")
+            .map_err(storage)?;
+        let scalar = |sql: &str| {
+            db.query_row(sql, [], |row| row.get::<_, i64>(0))
+                .map_err(storage)
+        };
+        let version = scalar("PRAGMA data_version")?;
+        let check = || {
+            if marker(&path)? != mark || scalar("PRAGMA data_version")? != version {
+                return Err(Error::Drift);
+            }
+            Ok(())
+        };
+        let mode = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .map_err(storage)?;
+        let views = scalar("SELECT count(*) FROM sqlite_schema WHERE type='view' AND name IN ('library','property','media_file','album','artist','library_artist')")?;
+        if !db.is_readonly("main").map_err(storage)?
+            || scalar("PRAGMA query_only")? != 1
+            || mode != "wal"
+            || views != 0
+        {
+            return Err(Error::Storage);
+        }
+        self.libraries = db
+            .prepare("SELECT id FROM library")
+            .map_err(storage)?
+            .query_map([], |row| row.get::<_, i32>(0))
+            .map_err(storage)?
+            .map(|id| {
+                id.ok()
+                    .filter(|id| *id > 0)
+                    .map(|id| id.to_string())
+                    .ok_or(Error::Scope)
+            })
+            .collect::<Result<_>>()?;
+        let property = |key: &str| {
+            db.query_row(
+                "SELECT min(CAST(value AS TEXT)) FROM property WHERE key=? HAVING count(*)=1",
+                [key],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+        };
+        let mut scope = self.scope(
+            property("InstanceUUID")?,
+            property("IDGeneration")?,
+            Some(path.to_str().ok_or(Error::Invalid)?.into()),
+        );
+        scope.db_identity = Some((mark[0].device, mark[0].inode));
+        let mut counts = sync::Counts::default();
+        let mut rows = Vec::new();
+        let linked = db.table_exists(None, "library_artist").map_err(storage)?;
+        let artist_library = if linked {
+            "NULL"
+        } else if scalar(
+            "SELECT count(*) FROM pragma_table_info('artist') WHERE name='library_id'",
+        )? == 1
+        {
+            "library_id"
+        } else if self.libraries.len() == 1 {
+            self.libraries.first().unwrap()
+        } else {
+            return Err(Error::Scope);
+        };
+        for (table, kind, name, library, count) in [
+            (
+                "media_file",
+                Kind::Song,
+                "title",
+                "library_id",
+                &mut counts.song,
+            ),
+            (
+                "album",
+                Kind::Album,
+                "name",
+                "library_id",
+                &mut counts.album,
+            ),
+            (
+                "artist",
+                Kind::Artist,
+                "name",
+                artist_library,
+                &mut counts.artist,
+            ),
+        ] {
+            *count = scalar(&format!("SELECT count(*) FROM {table}"))? as usize;
+            let mut cursor = String::new();
+            let mut seen = 0;
+            let mut query=db.prepare(&format!("SELECT id,{name},{library},updated_at FROM {table} WHERE id>? ORDER BY id LIMIT 1000")).map_err(storage)?;
+            while seen < *count {
+                if *self.stop.borrow() {
+                    return Err(Error::Deadline);
+                }
+                let page = query
+                    .query_map([&cursor], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<i32>>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(storage)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(storage)?;
+                if page.is_empty() {
+                    return Err(Error::Inventory);
+                }
+                seen += page.len();
+                for (id, title, library, stamp) in page {
+                    cursor = id;
+                    let updated = sync::timestamp(&stamp)?;
+                    if lower.is_some_and(|min| updated < min) {
+                        continue;
+                    }
+                    let libraries = if kind == Kind::Artist && linked {
+                        db.prepare_cached("SELECT library_id FROM library_artist WHERE artist_id=? ORDER BY library_id").map_err(storage)?.query_map([&cursor],|row|row.get::<_,i32>(0)).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?
+                    } else {
+                        vec![library.ok_or(Error::Scope)?]
+                    };
+                    if libraries.is_empty() {
+                        return Err(Error::Scope);
+                    }
+                    for library in libraries {
+                        rows.push(record(
+                            kind,
+                            &cursor,
+                            &title,
+                            &library.to_string(),
+                            updated,
+                        )?);
+                    }
+                    if lower.is_some() && rows.len() > sync::MAX_CLOSURE {
+                        return Err(Error::Limit("closure"));
+                    }
+                }
+                check()?;
+            }
+            if seen != *count {
+                return Err(Error::Inventory);
+            }
+        }
+        check()?;
+        Ok(Scan {
+            before: scope.clone(),
+            after: scope,
+            complete: true,
+            stable: true,
+            authoritative_counts: counts,
+            rows,
+            scan: super::hash(format!("{mark:?}").as_bytes()),
+        })
+    }
+}
