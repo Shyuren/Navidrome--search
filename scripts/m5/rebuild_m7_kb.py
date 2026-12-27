@@ -22,7 +22,7 @@ import httpx
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from app.m5_kb.build import build, checksum, offline, open_kb
+from app.m5_kb.build import build, checksum, foreign_groups, offline, open_kb
 from app.m5_kb.m6_album import validate_publish
 from app.m5_kb.m6_series import add_reviewed_series
 from app.m5_kb.match import _artist_names, versions
@@ -151,8 +151,8 @@ def build_kb(source, base_cache, old_db, parts, output, overrides, foreign_alias
         catalog = anisongdb.load(cache.PublicRequests(source))
         importer = anisongdb.Importer(old, catalog)
         titles = public_titles(parts)
-        if foreign_aliases:
-            from app.m5_kb.build import foreign_groups
+        if foreign_aliases is not None:
+            foreign_aliases = Path(foreign_aliases).read_bytes()
 
             equivalents = defaultdict(set)
             for group in foreign_groups(foreign_aliases):

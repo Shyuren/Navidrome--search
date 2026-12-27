@@ -515,3 +515,17 @@ def test_t33_ambiguous_theme_not_bound_to_catalog(tmp_path):
         with backend.db() as db:
             doc = json.loads(db.execute("SELECT data FROM docs").fetchone()[0])
             assert "高达SEED" not in doc["aliases"]
+
+
+def test_t33_english_parent_and_derived_collision(tmp_path, snapshot):
+    from types import SimpleNamespace
+
+    from app.query_aliases import QueryExpander
+
+    title = "Mobile Suit Gundam SEED"
+    snapshot([dict(kind="work", id="tmdb:tv:1", name=title, media="anime"),
+              dict(kind="work", id="tmdb:tv:2", name="Cloud Journey", media="anime"),
+              dict(kind="work", id="tmdb:tv:3", name="Cloud Journey Season 2", media="anime")])
+    expander = QueryExpander(SimpleNamespace(work_kb_snapshot_dir=tmp_path), None, None)
+    assert expander.index.lookup("Cloud Journey") == "Cloud Journey"
+    assert expander.plan("高达 seed", ("song",))[0] == (title, "song")

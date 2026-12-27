@@ -219,7 +219,8 @@ def _save_proof(db, proof):
 
 
 def foreign_groups(path):
-    artists = decode(Path(path).read_bytes())["artists"]
+    raw = path if isinstance(path, bytes) else Path(path).read_bytes()
+    artists = decode(raw)["artists"]
     check(isinstance(artists, dict))
     for trigger, names in artists.items():
         check(isinstance(names, list))
@@ -255,7 +256,7 @@ def _foreign_people(db, path):
         if any(occupied[norm(key).replace(" ", "")] != {pid} for key in forms.values()):
             continue
         row = dict(kind="alias", id=public(pid), name=raw, locale="zh", verified=True)
-        _save_proof(db, dict(source="foreign_aliases", public_id="foreign_aliases:artists:"+revision,
+        _save_proof(db, dict(source="foreign_aliases", public_id="foreign_aliases:artists:" + revision,
                              revision=revision, field="artists", digest=digest(row),
                              license="unspecified", origin="foreign_aliases", locale="zh", row=row))
         db.executemany(
@@ -486,7 +487,7 @@ def rules_digest():
 _SEQUEL = re.compile(
     r"^(?:(?:the )?(?:movie|film|special|ova|oad|ona|season|part|chapter|episode|final|"
     r"second|third|fourth|destiny|freedom|alternative|extra|sequel|recap|theatrical|"
-    r"unlimited|progressive|alicization|[ivx]+|\d+(?:nd|rd|th)?|s\d+|r\d+)\b|"
+    r"unlimited|progressive|alicization|[ivx]+|[1-9]\d*(?:nd|rd|th)?|s\d+|r\d+)\b|"
     r"劇場版|剧场版|特別編|特别篇|第[一二三四五六七八九十0-9]+[季期])"
 )
 
@@ -536,6 +537,7 @@ def aggregate_subseries(db):
             if tail and (_SEQUEL.match(tail) or boundary[0].strip() or tail.startswith("- ")):
                 groups[root].add(child)
                 root_lengths[root] = min(root_lengths.get(root, len(prefix)), len(prefix))
+
     # Prefer the earliest main series. Count every proposed descendant before
     # attaching any child, so an oversized franchise cannot absorb a first batch.
     def oversized(root):

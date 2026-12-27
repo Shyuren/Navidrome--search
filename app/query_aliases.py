@@ -37,9 +37,14 @@ def load_groups(paths, *, query_only=False):
             # Query-only fallbacks must never become aliases on every same-title
             # recording at catalog reconciliation.
             fallback = data.pop("query_only", {})
+            if not isinstance(fallback, dict) or not isinstance(data.get("song_queries"), dict):
+                raise ValueError("Invalid work queries")
             if query_only:
                 for trigger, names in fallback.items():
-                    data["song_queries"].setdefault(trigger, []).extend(names)
+                    current = data["song_queries"].setdefault(trigger, [])
+                    if not isinstance(names, list) or not isinstance(current, list):
+                        raise ValueError("Invalid query-only aliases")
+                    current.extend(names)
         if not isinstance(data, dict) or data.keys() - groups.keys():
             raise ValueError("Invalid alias groups")
         for kind, entries in data.items():
@@ -306,7 +311,7 @@ _EDITION = re.compile(
 )
 _PREFIX = re.compile(
     r"^(?:机动战士|機動戦士|機動戰士|新机动战记|新機動戦記|英雄传说|英雄伝説|剧场版|劇場版"
-    r"|电影|映画|名侦探|新世纪)\s*"
+    r"|电影|映画|名侦探|新世纪|mobile suit (?=Gundam\b))\s*", re.I
 )
 _DECORATION = str.maketrans("", "", "☆★△!?·・「」『』:〜~")
 _NUMBER = re.compile(r"(?<!\d)(1[0-6]|[1-9])$|(?<![a-zA-Z])([IVX]+)$")
@@ -375,7 +380,7 @@ class WorkIndex:
     def _read(self):
         from app.m5_kb.build import open_kb
 
-        names = {}
+        names, exact = {}, {}
         with closing(open_kb(self.root)) as db:
             if self.version and self.version != dict(db.execute("SELECT * FROM meta"))["kb_version"]:
                 return {}
@@ -388,8 +393,11 @@ class WorkIndex:
                     if name == raw and not _distinctive(raw):
                         continue
                     key = _key(name)
-                    if names.setdefault(key, (wid, title)) != (wid, title):
-                        names[key] = None
+                    table = exact if name == raw else names
+                    if table.setdefault(key, (wid, title)) != (wid, title):
+                        table[key] = None
+        # A derived short form from a sequel must not hide a real parent title.
+        names.update(exact)
         return {key: pair[1] for key, pair in names.items() if pair}
 
     def _load(self, stamp):
@@ -521,10 +529,6 @@ class QueryExpander:
         normal, bare = self.foreign.lookup(term)
         works = work_queries(term) if "song" in kinds else []
         title = self.index.lookup(term) if self.index and "song" in kinds else None
-        if not title and self.index and works:
-            resolved = {hit for name in works if (hit := self.index.lookup(name))}
-            if len(resolved) == 1:
-                title = resolved.pop()
         choices = [(title, "song")] if title else []
         choices.extend((name, kind) for name, kind in normal if kind in kinds)
         for kind in ("song", "album", "artist"):
