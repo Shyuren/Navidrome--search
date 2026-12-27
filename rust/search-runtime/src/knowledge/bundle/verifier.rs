@@ -1,0 +1,223 @@
+use super::sqlite::Connection;
+use super::*;
+use std::{
+    fs::{self, File},
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+pub const PUBLIC_SCHEMA: &str = "0ac800d5fe9b9f10ccfe4f58a9e400f414a9416fb054655e5f632012013d21d3";
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Matched,
+    EvaluatedEmpty,
+    Rejected,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outcome {
+    pub task_id: String,
+    pub status: Status,
+    pub base_digest: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub member_digest: Option<String>,
+    pub result_digest: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingReceipt {
+    pub schema: String,
+    pub task_digest: String,
+    pub bundle_sha256: String,
+    pub bindings_sha256: String,
+    pub results: Vec<Outcome>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Current {
+    sha256: String,
+    kb_version: String,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+fn stamp(path: &Path) -> Result<Stamp> {
+    let meta = path.symlink_metadata()?;
+    require(
+        (meta.is_dir() || meta.is_file() && meta.nlink() == 1)
+            && path.is_absolute()
+            && path.canonicalize()? == path,
+    )?;
+    Ok(Stamp(
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ))
+}
+struct Files(Vec<(PathBuf, Stamp)>);
+impl Files {
+    fn track(&mut self, path: PathBuf, directory: bool) -> Result<PathBuf> {
+        let before = stamp(&path)?;
+        require(path.is_dir() == directory)?;
+        self.0.push((path.clone(), before));
+        Ok(path)
+    }
+    fn check(&self) -> Result<()> {
+        for (path, before) in &self.0 {
+            require(*before == stamp(path)?)?;
+        }
+        Ok(())
+    }
+}
+fn snapshot(path: &Path, expected: &str) -> Result<Connection> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        require(
+            matches!(fs::symlink_metadata(side),Err(error) if error.kind()==std::io::ErrorKind::NotFound),
+        )?;
+    }
+    let mut file = File::open(path)?;
+    let mut header = [0; 20];
+    file.read_exact(&mut header)?;
+    require(&header[..16] == b"SQLite format 3\0" && header[18..] == [1, 1])?;
+    let mut hash = Sha256::new();
+    hash.update(header);
+    std::io::copy(&mut file, &mut hash)?;
+    require(format!("{:x}", hash.finalize()) == expected)?;
+    let db = Connection::immutable(path).ok_or(Error::Database)?;
+    db.rows(c"PRAGMA trusted_schema=OFF", |_row: [String; 0]| {})
+        .ok_or(Error::Database)?;
+    Ok(db)
+}
+fn metadata(path: &Path) -> Result<Vec<u8>> {
+    require(path.metadata()?.len() <= 32 * 1024 * 1024)?;
+    Ok(fs::read(path)?)
+}
+
+pub struct CandidateVerifier<'scope> {
+    pub root: &'scope Path,
+    pub queue: &'scope TaskQueue,
+    pub base_bindings: &'scope Path,
+    pub rules_version: &'scope str,
+    pub norm_version: &'scope str,
+    pub album_proof: &'scope dyn Fn(&AlbumTask, &Member) -> Option<AlbumProof>,
+}
+pub struct AlbumProof {
+    pub wid: String,
+    pub score: u64,
+    pub runner: u64,
+    pub required_components: bool,
+    pub eligible: bool,
+}
+impl AlbumProof {
+    pub(super) fn qualifies(&self) -> bool {
+        self.eligible
+            && self.required_components
+            && (900..=1000).contains(&self.score)
+            && self.score.saturating_sub(self.runner) >= 150
+    }
+}
+pub struct Verified {
+    pub manifest: BundleManifest,
+    pub receipt: BindingReceipt,
+    original: Shard,
+    files: Files,
+}
+impl Verified {
+    pub fn recheck(&self, queue: &TaskQueue, live: &Shard) -> Result<()> {
+        self.files.check()?;
+        if live != &self.original
+            || queue.load(&self.original.envelope.task_digest)? != self.original
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+}
+impl CandidateVerifier<'_> {
+    pub fn verify(&self, id: &str, live: &Shard) -> Result<Verified> {
+        require(hex(id))?;
+        let mut files = Files(Vec::new());
+        let root = files.track(self.root.join(id), true)?;
+        let raw = metadata(&files.track(root.join("bundle.json"), false)?)?;
+        let manifest: BundleManifest = serde_json::from_slice(&raw)?;
+        let current: Current =
+            serde_json::from_slice(&metadata(&files.track(root.join("CURRENT"), false)?)?)?;
+        let receipt: BindingReceipt =
+            serde_json::from_slice(&metadata(&files.track(root.join("receipt.json"), false)?)?)?;
+        require(
+            receipt.schema == "nd-search-binding-receipt/v1"
+                && manifest.task_digest == id
+                && receipt.task_digest == id
+                && [
+                    &manifest.owner_fingerprint,
+                    &manifest.rules_version,
+                    &manifest.norm_version,
+                    &manifest.alias_version,
+                    &manifest.kb_sha256,
+                    &manifest.bindings_sha256,
+                ]
+                .iter()
+                .all(|field| hex(field)),
+        )?;
+        let mut ids = HashSet::new();
+        for entry in &receipt.results {
+            require(
+                hex(&entry.task_id)
+                    && hex(&entry.base_digest)
+                    && hex(&entry.result_digest)
+                    && entry.member_digest.as_deref().is_none_or(hex)
+                    && ids.insert(&entry.task_id),
+            )?;
+        }
+        let public = files.track(root.join(&manifest.kb_sha256), true)?;
+        let kb_path = files.track(public.join("work_kb.db"), false)?;
+        let private = files.track(root.join("bindings.db"), false)?;
+        require(
+            receipt.bundle_sha256 == sha(raw)
+                && current.sha256 == manifest.kb_sha256
+                && receipt.bindings_sha256 == manifest.bindings_sha256,
+        )?;
+        let kb = snapshot(&kb_path, &manifest.kb_sha256)?;
+        let bindings = snapshot(&private, &manifest.bindings_sha256)?;
+        files.check()?;
+        require(
+            current.kb_version == manifest.kb_version
+                && manifest.rules_version == self.rules_version
+                && manifest.norm_version == self.norm_version,
+        )?;
+        projection::public(&kb, &manifest)?;
+        let original = self.queue.load(id)?;
+        let identity = &original.envelope.identity;
+        let base = files.track(self.base_bindings.into(), false)?;
+        let previous = snapshot(&base, &identity.base_bindings_sha256)?;
+        projection::verify(self, &kb, &bindings, &previous, &original, &receipt)?;
+        require(
+            identity.source_instance == manifest.source_instance
+                && identity.owner_fingerprint == manifest.owner_fingerprint
+                && identity.kb_version == manifest.kb_version
+                && identity.kb_sha256 == manifest.kb_sha256
+                && identity.rules_version == manifest.rules_version
+                && identity.norm_version == manifest.norm_version
+                && identity.alias_version == manifest.alias_version
+                && identity.base_generation == manifest.base_generation
+                && identity.base_visible_seq == manifest.base_visible_seq
+                && identity.policy_version == manifest.policy_version,
+        )?;
+        let verified = Verified {
+            manifest,
+            receipt,
+            original,
+            files,
+        };
+        verified.recheck(self.queue, live)?;
+        Ok(verified)
+    }
+}
