@@ -10,7 +10,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .normalize import JAPANESE, japanese_form, norm, romaji_keys, simplified_form, title_form
+from .normalize import (
+    JAPANESE, japanese_form, kana_reading_matches, norm, romaji_keys, simplified_form, title_form,
+)
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,7 @@ _NOTE_VARIANT = re.compile(
     r"版|器[乐樂楽]|不插[电電]|重[录錄]|再録|再收[录錄]|再収録|管[弦絃]|交[响響]|"
     r"編曲|编曲|改[编編]|演奏|独奏|獨奏|合奏|重制|重製|再発|再发行|再發行|"
     r"デモ|リメイク|ロング|オルゴール|オーケストラ|アンプラグド|メドレー|ヴォーカル|ボーカル|"
+    r"アカペラ|カペラ|リプライズ|アンビエント|オーバードライブ|ダブ|エクステンデッド|"
     r"アレンジ|テレビ|リマスター|ミックス|エディット|ヴァージョン|バージョン|"
     r"(?<![a-z])mix(?![a-z])|(?<![a-z])(?:ver(?:sion)?|edit(?:ion)?|arr(?:ange(?:ment)?)?|"
     r"orchestral?|symphonic|unplugged|remaster(?:ed)?|re[ -]?record(?:ed|ing)?|"
@@ -194,7 +197,14 @@ def _title_parts(raw):
             text = text[:note.start()]
     if text.endswith("-") and (parts := _HYPHEN.fullmatch(text)):
         subtitle = parts[2].strip()
-        return norm(parts[1]), subtitle if _KATA.fullmatch(subtitle) else norm(subtitle)
+        main = norm(parts[1])
+        if _KATA.fullmatch(subtitle):
+            kana = subtitle.replace("・", "").replace(" ", "")
+            if (_NOTE_VARIANT.search(kana) or versions(kana, "unknown")
+                    or not kana_reading_matches(main, kana)):
+                return norm(text), None
+            return main, subtitle
+        return main, norm(subtitle)
     return norm(text), None
 
 

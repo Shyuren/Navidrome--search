@@ -21,8 +21,8 @@ snapshot = kb_fixtures.snapshot
 @pytest.mark.parametrize(("title", "alias", "count"), [
     ("We Are the World", "四海一家", 11),
     ("The Sound of Silence", "寂静之声", 5),
-    ("INVOKE", "高达SEED", 5),
-    ("あんなに一緒だったのに", "高达SEED", 5),
+    ("一生所爱", "大话西游", 5),
+    ("My Heart Will Go On", "泰坦尼克号", 5),
 ])
 def test_catalog_binds_each_version(tmp_path, title, alias, count):
     backend = TantivySidecarBackend(make_settings(tmp_path, FakeSidecar(tmp_path)))
@@ -68,7 +68,10 @@ def test_kind_scoped_plan_and_hot_reload(tmp_path):
         assert ("The Sound of Silence", "song") in plan("寂静之声")
         assert ("机动战士高达00", "song") in plan("高达00")
         seed = plan("高达seed")
-        assert {("INVOKE", "song"), ("あんなに一緒だったのに", "song")} <= set(seed)
+        assert ("机动战士高达SEED", "song") in seed
+        assert ("INVOKE", "song") not in seed
+        assert ("Realize", "song") not in seed
+        assert ("一生所爱", "song") in plan("大话西游")
         assert not plan("高达seed", "artist", "album")
         assert not plan("INVOKE")
         assert not plan("高达")

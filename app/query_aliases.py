@@ -192,7 +192,9 @@ class QueryAliases:
             if stamp != self._stamp:
                 try:
                     if self.custom_path:
-                        lookup = _lookup(load_groups(paths, query_only=True))
+                        # A valid custom dictionary owns optional query-only fallbacks.
+                        # Still merge all regular builtins and explicit song_queries.
+                        lookup = _lookup(load_groups(paths))
                     else:
                         lookup = _builtin_lookup(tuple(paths), stamp)
                 except (OSError, ValueError, UnicodeError):

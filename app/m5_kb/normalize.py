@@ -5,6 +5,7 @@
 
 import re
 import unicodedata as ud
+from difflib import SequenceMatcher
 from functools import cache, lru_cache
 from hashlib import sha256
 from importlib.metadata import version
@@ -229,6 +230,35 @@ def romaji_keys(text):
     reading = " ".join(reading.replace("~", " ").split())
     folded = _fold_vowels(reading)
     return folded, folded.replace(" ", "")
+
+
+def _loanword_sounds(word):
+    word = re.sub("vu(?=[aeio])", "v", word)
+    word = word.replace("ph", "f").replace("sh", "s").replace("zi", "ji")
+    word = re.sub("ge$", "j", word)
+    word = word.translate(str.maketrans("lvfcqze", "rbhkksi"))
+    return re.sub(r"(.)\1+", r"\1", word)
+
+
+def kana_reading_matches(main, kana):
+    """仅接受首音、辅音顺序和整体读音同时相符的片假名注音。"""
+    roman = hepburn(kana)
+    base = romaji_keys(main)[1] if JAPANESE.search(main) else main.replace(" ", "")
+    if not roman or not re.fullmatch("[a-z]+", base):
+        return False
+    reading = _loanword_sounds(roman)
+    # 英语词尾非卷舌 r 常转成长音，复数 s 仍保留。
+    base = re.sub(r"(?<=[aeiou])r(?=s?$)", "", base)
+    for th in ("s", "t") if "th" in base else ("t",):
+        source = _loanword_sounds(base.replace("th", th))
+        if source == reading:
+            return True
+        skeleton = re.sub("[aeiou]", "", source)
+        if (source[0] == reading[0] and len(skeleton) >= 2
+                and skeleton == re.sub("[aeiou]", "", reading)
+                and SequenceMatcher(None, source, reading).ratio() >= 0.7):
+            return True
+    return False
 
 
 def keys(raw, locale="und"):

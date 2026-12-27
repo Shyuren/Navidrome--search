@@ -211,3 +211,30 @@ def test_katakana_editions_are_not_readings(snapshot):
 def test_artist_reading_minimum_length(snapshot, artist, local, expected):
     db = snapshot(single("Meteor", artist))
     assert bool(match(db, Song("Meteor", local)).rid) is expected
+
+
+@pytest.mark.parametrize("title,annotated", [
+    ("Meteor", "Meteor -ミーティア- (流星)"),
+    ("ignited", "ignited -イグナイテッド-（燃烧）"),
+    ("INVOKE", "INVOKE -インヴォーク-"),
+    ("vestige", "vestige -ヴェスティージ-"),
+    ("Believe", "Believe -ビリーヴ-"),
+    ("Realize", "Realize -リアライズ-"),
+    ("桜", "桜 -サクラ-"),
+])
+def test_kana_reading_on_catalog_side(snapshot, title, annotated):
+    db = snapshot(single(annotated))
+    assert match(db, Song(title, "EGOIST")).rid == RID
+    assert anisongdb.title_key(annotated) == anisongdb.title_key(title)
+
+
+@pytest.mark.parametrize("title,kana", [
+    ("Meteor", "アカペラ"), ("Meteor", "ア・カペラ"), ("Meteor", "リプライズ"),
+    ("Meteor", "ランダム"), ("Meteor", "ミラクル"), ("Acapella", "ア・カペラ"),
+    ("Ambient", "アンビエント"), ("Dub", "ダブ"),
+])
+def test_unrelated_or_version_kana_preserved(snapshot, title, kana):
+    annotated = f"{title} -{kana}-"
+    db = snapshot(single(title))
+    assert not match(db, Song(annotated, "EGOIST")).rid
+    assert anisongdb.title_key(annotated) != anisongdb.title_key(title)
