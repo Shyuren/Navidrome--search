@@ -67,6 +67,8 @@ _UNKNOWN_ARTISTS = {"unknown", "unknown artist", "various", "various artists", "
 def _artist_names(raw):
     # feat. 后的客串者不能替代主唱。角色 CV 和 [nZk]: 后才是实际演唱者。
     text = unicodedata.normalize("NFKC", raw).casefold()
+    if re.search(r"\([^()]*\b(?:feat(?:uring)?|ft|cover|with)\b[^()]*\)\s*$", text, re.ASCII):
+        return [norm(raw)] if norm(raw) else []
     lead = re.split(r"\b(?:feat(?:uring)?|ft)\b\.?|[×&,、]", text, maxsplit=1)[0]
     lead = re.split(r"\[nzk\]\s*:|\bcv\b\.?\s*:?", lead, maxsplit=1)[-1]
     name = norm(lead)
@@ -184,6 +186,11 @@ def _title_parts(raw):
     if text.endswith("-") and (parts := _HYPHEN.fullmatch(text)):
         return norm(parts[1]), norm(parts[2])
     return norm(text), None
+
+
+def title_stem(raw):
+    main, subtitle = _title_parts(raw)
+    return main if not subtitle or _KATA.fullmatch(subtitle) or subtitle == main else norm(raw)
 
 
 def _titles_match(local, stored):
