@@ -933,3 +933,139 @@ fn rank_contract_and_caps() {
         }
     }
 }
+
+#[tokio::test]
+async fn failed_first_hop_never_echoes_username() {
+    let (config, server) = serve(Router::new().fallback(|r: Request| async move {
+        assert_eq!(r.uri().path(), "/rest/getMusicFolders.view");
+        assert!(r.uri().query().unwrap().contains("u=alice"));
+        r#"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"alice"}}}"#
+    }))
+    .await;
+    let mut s = search();
+    s.params[1].1 = "alice".into();
+    let response = hook(Fixture::default())
+        .handle(
+            s,
+            Request::get("/rest/search3?u=alice")
+                .body(Body::empty())
+                .unwrap(),
+            Pool::new(config).unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let data = body(response).await;
+    assert!(data.contains(r#""code":40"#) && data.contains("Request rejected"));
+    assert!(!data.contains("alice"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn fallback_checks_xml_attributes_and_nested_text() {
+    for (song, status) in [
+        ("<song><title>sentinel</title></song>", 502),
+        ("<song><title lang='en'>sent&#105;nel</title></song>", 502),
+        ("<song title='sentinel'/>", 502),
+        ("<song><title>token:abc</title></song>", 502),
+        ("<song><title>ordinary</title></song>", 200),
+    ] {
+        let (config, server) = serve(Router::new().fallback(move |r: Request| async move {
+            match r.uri().path() {
+                "/rest/getMusicFolders.view" => FOLDERS.to_owned(),
+                "/rest/search3" => format!(r#"<subsonic-response status="ok"><searchResult3>{song}</searchResult3></subsonic-response>"#),
+                _ => panic!("unexpected read"),
+            }
+        })).await;
+        let mut h = hook(Fixture::default());
+        h.config.stock_version = None;
+        let mut s = search();
+        s.params[0].1 = "xml".into();
+        let response = h
+            .handle(
+                s,
+                Request::get("/rest/search3?p=sentinel")
+                    .body(Body::empty())
+                    .unwrap(),
+                Pool::new(config).unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), status, "{song}");
+        let data = body(response).await;
+        if status == 502 {
+            assert!(data.is_empty());
+        } else {
+            assert!(data.contains(song));
+        }
+        server.abort();
+    }
+}
+
+#[test]
+fn nested_library_must_match_before_collecting_proof() {
+    for (field, library, allowed) in [
+        ("artists", "2", false),
+        ("album", "2", false),
+        ("artists", "1", true),
+    ] {
+        let mut song = row(Song, 0);
+        let edge = V::Obj(Obj::from([
+            ("id".into(), V::Str("a".into())),
+            ("role".into(), V::Str("main".into())),
+            ("musicFolderId".into(), V::Atom(library.into())),
+        ]));
+        song.insert(
+            field.into(),
+            if field == "artists" {
+                V::Array(vec![edge])
+            } else {
+                edge
+            },
+        );
+        let mut refs = vec![];
+        let result = verify(
+            &Fixture::default(),
+            &stamp(),
+            &spec(),
+            &candidate(Song, 0),
+            song,
+            false,
+            &mut refs,
+        );
+        assert_eq!(result.is_ok(), allowed);
+        assert_eq!(refs.is_empty(), !allowed);
+    }
+}
+
+#[tokio::test]
+async fn expired_primary_budget_at_commit_never_falls_back() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fallbacks = Arc::new(AtomicUsize::new(0));
+    let (folders, searches) = (reads.clone(), fallbacks.clone());
+    let (config, server) = serve(Router::new().fallback(move |r: Request| {
+        let (folders, searches) = (folders.clone(), searches.clone());
+        async move {
+            if r.uri().path() == "/rest/search3" {
+                searches.fetch_add(1, Ordering::SeqCst);
+                return DENY;
+            }
+            assert_eq!(r.uri().path(), "/rest/getMusicFolders.view");
+            // Empty plan: the fourth authorization immediately precedes the guard.
+            if folders.fetch_add(1, Ordering::SeqCst) == 3 {
+                tokio::time::sleep(Budget::HARD + Duration::from_millis(10)).await;
+            }
+            FOLDERS
+        }
+    }))
+    .await;
+    let response = hook(Fixture::default())
+        .handle(
+            search(),
+            Request::get("/rest/search3").body(Body::empty()).unwrap(),
+            Pool::new(config).unwrap(),
+        )
+        .await;
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(fallbacks.load(Ordering::SeqCst), 0);
+    assert_eq!(response.status(), 503);
+    server.abort();
+}

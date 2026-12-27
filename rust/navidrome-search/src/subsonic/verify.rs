@@ -99,6 +99,31 @@ impl Verified {
         require(self.row.values().all(|v| c.safe_fallback(v)))
     }
 }
+// Recall already scoped the hit. An ID alone cannot bind a relation in another library.
+fn check_libraries(row: &Obj, library: &str) -> Flow<()> {
+    fn nested(value: &V, library: &str) -> Flow<()> {
+        match value {
+            V::Obj(m) => check_libraries(m, library),
+            V::Array(a) => a.iter().try_for_each(|v| nested(v, library)),
+            _ => Ok(()),
+        }
+    }
+    for k in [
+        "libraryIds",
+        "libraries",
+        "musicFolderIds",
+        "library_ids",
+        "library",
+    ] {
+        require(!row.contains_key(k))?
+    }
+    for k in ["musicFolderId", "libraryId", "library_id"] {
+        if let Some(v) = row.get(k) {
+            require(v.text() == Some(library))?
+        }
+    }
+    row.values().try_for_each(|v| nested(v, library))
+}
 pub(super) fn verify(
     runtime: &impl Runtime,
     stamp: &ReadStamp,
@@ -122,20 +147,7 @@ pub(super) fn verify(
             .all(|k| row.get(*k).is_none_or(|v| v.string() == Some(instance)))
             && runtime.instance(stamp, &hit.library, key, instance),
     )?;
-    for k in [
-        "libraryIds",
-        "libraries",
-        "musicFolderIds",
-        "library_ids",
-        "library",
-    ] {
-        require(!row.contains_key(k))?
-    }
-    for k in ["musicFolderId", "libraryId", "library_id"] {
-        if let Some(v) = row.get(k) {
-            require(v.text() == Some(&hit.library))?
-        }
-    }
+    check_libraries(&row, &hit.library)?;
     if let Some(v) = row.get("isDir") {
         require(v.text() == Some(if kind == Song { "false" } else { "true" }))?
     }

@@ -250,13 +250,19 @@ impl<R: Runtime> Hook<R> {
             items,
             strict,
         };
-        result.check(&[])?;
+        result.budget.check(Instant::now()).map_err(engine)?;
+        result.check_sessions(&[])?;
         Ok(result)
     }
 }
 impl<S: SearchSession> Catalog<S> {
-    pub fn check(&self, refs: &[EntityRef]) -> Flow<()> {
-        self.budget.check(Instant::now()).map_err(engine)?;
+    // Inside the commit guard even a deadline or cancellation is terminal.
+    pub fn check_commit(&self, refs: &[EntityRef]) -> Flow<()> {
+        self.budget.check(Instant::now()).map_err(|_| Stale)?;
+        self.check_sessions(refs)?;
+        self.budget.check(Instant::now()).map_err(|_| Stale)
+    }
+    fn check_sessions(&self, refs: &[EntityRef]) -> Flow<()> {
         for session in &self.sessions {
             session.check(refs).map_err(|_| Stale)?
         }

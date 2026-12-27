@@ -228,12 +228,13 @@ impl Caller {
                     .and_then(V::text)
                     .and_then(|x| x.parse().ok())
                     .ok_or(Unsafe)?;
-                let msg = error
-                    .get("message")
-                    .and_then(V::string)
-                    .filter(|x| clean(x) && !self.echo(x))
-                    .unwrap_or("Request rejected");
-                reject(failure(self.json, &metadata(&m)?, 200, code, msg))
+                reject(failure(
+                    self.json,
+                    &metadata(&m)?,
+                    200,
+                    code,
+                    "Request rejected",
+                ))
             }
             _ => Err(Unsafe),
         }
@@ -250,7 +251,7 @@ impl Caller {
             .split('&')
             .filter_map(|p| p.split_once('='))
             .any(|(k, v)| {
-                matches!(k, "p" | "s" | "t")
+                matches!(k, "u" | "p" | "s" | "t")
                     && (contains(v) || unquote(v).is_some_and(|v| contains(&v)))
             })
             || self.headers.iter().any(|(k, v)| {

@@ -305,12 +305,16 @@ fn xml(raw: &str) -> Option<Obj> {
                 stack.push((k, m, String::new()))
             }
             Event::End(_) => {
-                let (k, m, t) = stack.pop()?;
+                let (k, mut m, t) = stack.pop()?;
                 if let Some((parent, p, _)) = stack.last_mut() {
                     let v = if k == "musicFolderId" && m.is_empty() {
                         V::Str(t)
                     } else {
                         if !clean(&t) {
+                            return None;
+                        }
+                        // Keep mixed content alongside attributes and children for fallback scanning.
+                        if !t.is_empty() && m.insert("#text".into(), V::Str(t)).is_some() {
                             return None;
                         }
                         V::Obj(m)

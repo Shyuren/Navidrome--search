@@ -318,6 +318,10 @@ impl<R: Runtime> Hook<R> {
         if scope.target.is_empty() {
             let (stamp, route) = self.runtime.current();
             let _guard = self.runtime.guard(&stamp, route, &[]).ok_or(Stale)?;
+            let response = render(s, meta, vec![])?;
+            if tokio::time::Instant::now() >= c.deadline {
+                return Err(Stale);
+            }
             proof
                 .0
                 .set(CommitGuard {
@@ -326,7 +330,7 @@ impl<R: Runtime> Hook<R> {
                     refs: vec![],
                 })
                 .map_err(|_| Stale)?;
-            return render(s, meta, vec![]);
+            return Ok(response);
         }
         if s.pages.iter().any(|p| p.end() > 5000) {
             return reject(failure(
@@ -401,15 +405,15 @@ impl<R: Runtime> Hook<R> {
             .runtime
             .guard(&catalog.stamp, catalog.route, &refs)
             .ok_or(Stale)?;
-        catalog.check(&refs)?;
+        catalog.check_commit(&refs)?;
         let response = render(s, meta, ranked)?;
-        catalog.check(&refs)?;
         if !self.expander.is_current(&catalog.aliases)
             || self.runtime.current() != (catalog.stamp.clone(), catalog.route)
             || tokio::time::Instant::now() >= c.deadline
         {
             return Err(Stale);
         }
+        catalog.check_commit(&refs)?;
         proof
             .0
             .set(CommitGuard {
