@@ -361,7 +361,7 @@ impl WorkKbSnapshot {
     pub fn open_at(root: &Path, snapshot: &Path, config: &WorkKbConfig) -> R<Self> {
         let identity = config.identity.clone();
         identity.validate()?;
-        use rusqlite::{Connection, OpenFlags};
+        use work_kb::compatibility::open_sealed;
         let pointer: serde_json::Value =
             serde_json::from_slice(&fs::read(snapshot.join("CURRENT")).map_err(bad)?)
                 .map_err(bad)?;
@@ -376,9 +376,7 @@ impl WorkKbSnapshot {
         let public = directory.join("work_kb.db");
         node(&public, false)?;
         node(&config.bindings, false)?;
-        require(!directory.join("work_kb.db-wal").try_exists().map_err(bad)?)?;
-        let db =
-            Connection::open_with_flags(&public, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(bad)?;
+        let db = open_sealed(&public).map_err(bad)?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")
             .map_err(bad)?;
         for (key, expected) in [
@@ -436,11 +434,7 @@ impl WorkKbSnapshot {
             .query_map([], |row| Ok(SeriesEdge { parent: row.get(0)?, child: row.get(1)? })).map_err(bad)?
             .collect::<Result<Vec<_>,_>>().map_err(bad)?;
 
-        let wal = PathBuf::from(format!("{}-wal", config.bindings.display()));
-        require(!wal.try_exists().map_err(bad)? || fs::metadata(wal).map_err(bad)?.len() == 0)?;
-        let private =
-            Connection::open_with_flags(&config.bindings, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(bad)?;
+        let private = open_sealed(&config.bindings).map_err(bad)?;
         private
             .execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")
             .map_err(bad)?;
