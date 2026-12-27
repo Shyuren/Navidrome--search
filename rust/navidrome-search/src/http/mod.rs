@@ -54,7 +54,7 @@ pub trait Control: Send + Sync + 'static {
     fn bind(&self, _lease: &Self::Lease, _request: &mut Request) {}
     fn commit(&self, lease: Self::Lease) -> impl Future<Output = bool> + Send;
 }
-struct Standalone;
+pub(crate) struct Standalone;
 impl Control for Standalone {
     type Lease = ();
     fn acquire(&self) -> Option<()> {

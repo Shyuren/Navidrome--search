@@ -8,71 +8,61 @@ use std::{
 
 #[test]
 fn disk_http_acceptance() {
-    let executable = std::env::current_exe().unwrap();
-    let deps = executable.parent().unwrap();
+    let build = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--locked",
+            "--lib",
+            "-p",
+            "navidrome-search",
+            "--config",
+            "profile.dev.package.search-sidecar.opt-level=1",
+            "--message-format=json-render-diagnostics",
+        ])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(build.status.success());
+    let artifacts: Vec<serde_json::Value> = build
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let mut compiler = Command::new("rustc");
+    compiler.args(["--edition=2021", "tests/disk/acceptance.rs"]);
+    for name in [
+        "navidrome_search",
+        "tokio",
+        "axum",
+        "search_runtime",
+        "search_sidecar",
+        "rusqlite",
+        "serde_json",
+    ] {
+        let mut libraries = artifacts
+            .iter()
+            .filter(|entry| {
+                entry["reason"] == "compiler-artifact" && entry["target"]["name"] == name
+            })
+            .filter_map(|entry| entry["filenames"].as_array())
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|path| path.ends_with(".rlib"));
+        let path = libraries.next().unwrap_or_else(|| panic!("missing {name}"));
+        assert!(libraries.next().is_none(), "ambiguous {name}");
+        if name == "search_runtime" {
+            let deps = std::path::Path::new(path).parent().unwrap();
+            compiler
+                .arg("-L")
+                .arg(format!("dependency={}", deps.display()));
+        }
+        compiler.arg("--extern").arg(format!("{name}={path}"));
+    }
     let directory = std::env::temp_dir().join(format!("nd-acceptance-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     let binary = directory.join("disk-http");
-    let mut compiler = Command::new("rustc");
-    compiler
-        .args(["--edition=2021", "tests/disk/acceptance.rs", "-L"])
-        .arg(format!("dependency={}", deps.display()))
-        .arg("-o")
-        .arg(&binary);
-    let fingerprints = deps.parent().unwrap().join(".fingerprint");
-    let suffix = executable
-        .file_stem()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .strip_prefix("runtime-")
-        .unwrap();
-    let test = fs::read_to_string(fingerprints.join(format!(
-        "navidrome-search-{suffix}/test-integration-test-runtime.json"
-    )))
-    .unwrap();
-    let mut link = |parent: &str, name: &str| {
-        let fingerprint = parent
-            .split_once(&format!("\"{name}\",false,"))
-            .unwrap()
-            .1
-            .split_once(']')
-            .unwrap()
-            .0
-            .parse::<u64>()
-            .unwrap();
-        let expected = format!("{:016x}", fingerprint.swap_bytes());
-        let library = format!("lib-{name}");
-        let record = fs::read_dir(&fingerprints)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path().join(&library))
-            .find(|file| fs::read_to_string(file).is_ok_and(|value| value == expected))
-            .unwrap_or_else(|| panic!("missing Cargo fingerprint for {name}"));
-        let hash = record
-            .parent()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .rsplit_once('-')
-            .unwrap()
-            .1;
-        let artifact = deps.join(format!("lib{name}-{hash}.rlib"));
-        compiler
-            .arg("--extern")
-            .arg(format!("{name}={}", artifact.display()));
-        fs::read_to_string(record.with_extension("json")).unwrap()
-    };
-    for name in ["navidrome_search", "tokio", "axum"] {
-        link(&test, name);
-    }
-    let runtime = link(&test, "search_runtime");
-    let sidecar = link(&runtime, "search_sidecar");
-    link(&sidecar, "rusqlite");
-    link(&sidecar, "serde_json");
-    let compiled = compiler.status().unwrap().success();
+    let compiled = compiler.arg("-o").arg(&binary).status().unwrap().success();
     let passed = compiled && Command::new(&binary).status().unwrap().success();
     fs::remove_dir_all(directory).unwrap();
     assert!(passed);

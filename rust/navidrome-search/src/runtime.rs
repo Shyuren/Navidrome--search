@@ -322,7 +322,7 @@ fn application(
     factory: Option<Arc<dyn SessionFactory>>,
 ) -> Result<Router, InvalidConfig> {
     let Some(factory) = factory else {
-        return http::router(config.http, Cold);
+        return http::pooled(pool, Cold, None::<http::Standalone>);
     };
     aliases.start_polling();
     let source = Source {
@@ -397,7 +397,6 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let mut config = config;
-    let pool = Pool::new(config.http.clone()).map_err(|_| io::ErrorKind::InvalidInput)?;
     let (stop, signal) = tokio::sync::watch::channel(search_runtime::sync::Cancellation::default());
     let shutdown_timeout = config.http.shutdown_timeout;
     let shutdown = async move {
@@ -405,32 +404,37 @@ pub async fn serve(
         stop.send_modify(|signal| signal.cancel());
     };
     tokio::pin!(shutdown);
-    let (mut config, factory, background) = if factory.is_none() && config.state.is_some() {
-        let disk_pool = pool.clone();
-        let startup = async move {
-            tokio::task::spawn_blocking(move || {
-                let (disk, worker) = disk::start(&mut config, disk_pool, signal)?;
-                Ok::<_, io::Error>((config, Some(disk), Some(worker)))
-            })
-            .await
-            .map_err(io::Error::other)?
+    let mut startup = tokio::task::spawn_blocking(move || {
+        let pool = Pool::new(config.http.clone()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let (factory, background) = if factory.is_none() && config.state.is_some() {
+            let (disk, worker) = disk::start(&mut config, pool.clone(), signal)?;
+            (Some(disk), Some(worker))
+        } else {
+            (factory, None)
         };
-        tokio::pin!(startup);
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => {
-                drop(listener);
-                let _ = tokio::time::timeout(shutdown_timeout, &mut startup).await;
-                return Ok(());
-            }
-            result = &mut startup => result?,
+        Ok::<_, io::Error>((config, pool, factory, background))
+    });
+    let (mut config, pool, factory, background) = tokio::select! {
+        biased;
+        _ = &mut shutdown => {
+            drop(listener);
+            let _ = tokio::time::timeout(shutdown_timeout, &mut startup).await;
+            return Ok(());
         }
-    } else {
-        (config, factory, None)
+        result = &mut startup => result.map_err(io::Error::other)??,
     };
     let monitor = factory.as_ref().map(Arc::downgrade);
     let status = factory.clone();
-    let aliases = Arc::new(QueryExpander::new(std::mem::take(&mut config.aliases)));
+    let settings = std::mem::take(&mut config.aliases);
+    let loading = tokio::task::spawn_blocking(move || Arc::new(QueryExpander::new(settings)));
+    let aliases = tokio::select! {
+        biased;
+        _ = &mut shutdown => {
+            drop(listener);
+            return drain(background, tokio::time::Instant::now() + shutdown_timeout).await;
+        }
+        result = loading => result.map_err(io::Error::other)?,
+    };
     let app = application(aliases.clone(), pool, config, factory)
         .map_err(|_| io::ErrorKind::InvalidInput)?
         .layer(middleware::from_fn(subsonic::legacy_query))
@@ -484,6 +488,13 @@ pub async fn serve(
     }
     let deadline = transport::serve(listener, app, shutdown, shutdown_timeout).await;
     workers.abort_all();
+    drain(background, deadline).await
+}
+
+async fn drain(
+    background: Option<tokio::task::JoinHandle<()>>,
+    deadline: tokio::time::Instant,
+) -> io::Result<()> {
     if let Some(mut task) = background {
         match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(result) => result.map_err(|_| io::ErrorKind::Other)?,

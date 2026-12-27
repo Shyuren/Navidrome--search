@@ -464,3 +464,92 @@ async fn wal_sigterm_during_published_generation_recovery() {
     assert!(source() == before);
     server.abort();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_during_large_work_kb_load() {
+    let root = Temp::new("work-kb-stop");
+    let (url, _, server) = origin(&root, false).await;
+    let first = Edge::launch(&root, &url, false, false).await;
+    first.wait("ready", json!(true)).await;
+    first.shutdown().await;
+
+    let version = "a".repeat(64);
+    let versions: [String; 3] = serde_json::from_str(include_str!(
+        "../../search-runtime/src/knowledge/aliases/versions.json"
+    ))
+    .unwrap();
+    let path = root.0.join("work_kb.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE meta(key PRIMARY KEY,value);
+         CREATE TABLE alias(form,norm,kind,entity_id,priority,locale,raw,ambiguous);
+         CREATE TABLE work(wid TEXT PRIMARY KEY,title,parent_wid);
+         WITH RECURSIVE works(number) AS (
+             VALUES(1) UNION ALL SELECT number+1 FROM works WHERE number<200000
+         ) INSERT INTO work SELECT 'work'||number,'Aurora Symphony '||number,NULL FROM works;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO meta VALUES('kb_version',?1),('schema',?2),('rules_version',?3),('norm_version',?4)",
+        [&version, &versions[0], &versions[1], &versions[2]],
+    )
+    .unwrap();
+    drop(db);
+    let sha = search_runtime::journal::hash(&fs::read(&path).unwrap());
+    let snapshot = root.0.join(&sha);
+    fs::create_dir(&snapshot).unwrap();
+    let database = snapshot.join("work_kb.db");
+    fs::rename(path, &database).unwrap();
+    fs::write(
+        root.0.join("CURRENT"),
+        json!({"sha256":sha,"kb_version":version}).to_string(),
+    )
+    .unwrap();
+
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_navidrome-search"))
+        .env_clear()
+        .env("LISTEN_ADDR", addr.to_string())
+        .env("SONARA_URL", url)
+        .env("SONARA_SYNC_USER", "reader")
+        .env("NAVIDROME_PASSWORD", "secret-value")
+        .env("SEARCH_STATE_DIR", root.0.join("bad"))
+        .env("WORK_KB_SNAPSHOT_DIR", &root.0)
+        .env("SHUTDOWN_TIMEOUT_MS", "400")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut edge = Edge(child, addr);
+    let descriptors = format!("/proc/{}/fd", edge.0.id());
+    timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(edge.0.try_wait().unwrap().is_none());
+            let handles = fs::read_dir(&descriptors)
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .filter(|target| target == &database)
+                .count();
+            if handles >= 2 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    TcpStream::connect(addr).await.unwrap();
+    let start = std::time::Instant::now();
+    timeout(Duration::from_secs(2), edge.shutdown())
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    eprintln!("Work-KB 200000 SIGTERM and port closure elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2));
+    server.abort();
+}
