@@ -322,6 +322,23 @@ impl CoordinatorControl {
             Ok(())
         })
     }
+    /// Lift isolation only for an empty bootstrap. Keep the backend fixed and
+    /// readers closed until the first publication supplies verified evidence.
+    pub fn resume_boot(&self) -> Result<()> {
+        self.write(|s, _| {
+            ensure(
+                s.log.active.is_none()
+                    && s.log.pending.is_none()
+                    && s.log.pending_stage().is_none(),
+            )?;
+            if s.log.route.blocked {
+                s.log.route(s.log.route.backend.clone(), false, true)?;
+            }
+            s.recovery = RecoveryState::Boot;
+            s.healthy = None;
+            Ok(())
+        })
+    }
     pub fn isolate(&self) -> Result<()> {
         self.write(|s, _| {
             s.log.route(s.log.route.backend.clone(), true, false)?;

@@ -690,3 +690,91 @@ fn isolated_revoked_prepare_requires_proof_and_switch() {
     assert!(c.prepare(p.clone()).unwrap().is_none());
     assert_eq!(c.publish(applied).unwrap(), Some(p.receipt()));
 }
+
+#[test]
+fn restart_publication_matrix() {
+    for active in [false, true] {
+        for pending in [false, true] {
+            for blocked in [false, true] {
+                let d = Temp::new();
+                let c = if active { d.active() } else { d.open(true) };
+                let mut p = if active { delta(&c) } else { initial(&c) };
+                let mut old = active.then(|| initial(&c).target);
+                if pending {
+                    c.prepare(p.clone()).unwrap();
+                    c.revoke().unwrap();
+                    if let Some(m) = &mut old {
+                        m.stamp.authorization_epoch = AuthEpoch(1);
+                    }
+                }
+                if blocked {
+                    c.isolate().unwrap();
+                }
+                drop(c);
+
+                let c = d.open(false);
+                let expected = if blocked {
+                    RecoveryState::Blocked
+                } else if pending {
+                    RecoveryState::Recovering
+                } else {
+                    RecoveryState::Boot
+                };
+                assert_eq!(c.snapshot().recovery, expected);
+                assert_eq!(c.snapshot().stamp.is_some(), active);
+                c.refresh(|_| true).unwrap();
+                assert!(c.acquire(reader).is_err());
+                if pending {
+                    assert!(c.resume_boot().is_err());
+                    assert_eq!(c.pending().unwrap(), Some(p.clone()));
+                    c.recover(|_| Observation::Unwritten(old.as_ref().map(evidence)))
+                        .unwrap();
+                    assert!(c.pending().unwrap().is_none());
+                    p.target.stamp.authorization_epoch = AuthEpoch(1);
+                    if !active {
+                        p.target.stamp.generation = "g2".into();
+                        if let Body::Publish { tx, .. } = &mut p.body {
+                            *tx = "fresh".into();
+                        }
+                    }
+                }
+                drop(c);
+
+                let c = d.open(false);
+                assert!(c.pending().unwrap().is_none());
+                assert_eq!(c.inspect(|l| l.route.blocked).unwrap(), blocked);
+                if let Some(m) = &old {
+                    assert!(c.resume_boot().is_err());
+                    if blocked {
+                        assert!(c.verify_active(&evidence(m)).is_err());
+                        c.switch("sqlite", || Some(*evidence(m))).unwrap();
+                    } else {
+                        c.verify_active(&evidence(m)).unwrap();
+                    }
+                } else {
+                    if blocked {
+                        c.resume_boot().unwrap();
+                    }
+                    assert_eq!(c.snapshot().recovery, RecoveryState::Boot);
+                    assert!(c.snapshot().stamp.is_none());
+                    c.refresh(|_| true).unwrap();
+                    assert!(c.acquire(reader).is_err());
+                }
+                drop(c);
+
+                let c = d.open(false);
+                assert_eq!(c.snapshot().recovery, RecoveryState::Boot);
+                if let Some(m) = &old {
+                    c.verify_active(&evidence(m)).unwrap();
+                }
+                assert!(c.prepare(p.clone()).unwrap().is_none());
+                c.refresh(|_| true).unwrap();
+                assert!(c.acquire(reader).is_err());
+                assert_eq!(c.publish(applied).unwrap(), Some(p.receipt()));
+                assert_eq!(c.snapshot().stamp, Some(p.target.stamp));
+                c.refresh(|_| true).unwrap();
+                assert!(c.acquire(reader).is_ok());
+            }
+        }
+    }
+}
