@@ -36,7 +36,6 @@ services:
       - /run/nd-search/rust:/run/nd-search/rust:ro
       - /var/lib/nd-search/control:/var/lib/nd-search/control
       - /var/lib/nd-search/sqlite:/var/lib/nd-search/sqlite
-      - ../../scripts/m3_delta.py:/app/scripts/m3_delta.py:ro
     restart: on-failure
 
   sidecar:

@@ -47,9 +47,9 @@ async def main():
         task = asyncio.create_task(alias.run(stop))
         delta = None
         if settings.m3_delta_enabled:
-            from scripts.m3_delta import run_delta
+            from .delta import run_delta
 
-            delta = asyncio.create_task(run_delta([], control=control))
+            delta = asyncio.create_task(run_delta(control=control))
             delta.add_done_callback(lambda _: stop.set())
         try:
             due = loop.time() + BROADCAST_INTERVAL_S

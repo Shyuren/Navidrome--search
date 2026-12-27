@@ -1,13 +1,12 @@
-"""Independent v5 catalog worker and start-to-visible latency runner."""
+"""Coordinator-managed v5 catalog worker."""
 
-import argparse
 import asyncio
 import json
-import math
 import os
 import sqlite3
 import time
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
+from dataclasses import replace
 
 import httpx
 
@@ -16,7 +15,6 @@ from app.catalog_delta import (
     GenerationConflict,
     ScanRefused,
     apply_delta,
-    evaluate_delta_latency,
     probe_visible,
     record_ref,
     recover_delta,
@@ -58,7 +56,7 @@ class _DBWake:
 
 
 def _write(control, operation, *args):
-    with control.write_lock() if control else nullcontext():
+    with control.write_lock():
         return operation(*args)
 
 
@@ -104,41 +102,23 @@ def _forbidden(error):
     return False
 
 
-async def run_delta(argv=None, *, source_factory=_source, online_pool=None, control=None):
+async def run_delta(*, control):
     """Run with a private client and no allocations when the feature is disabled."""
     enabled = os.getenv("M3_DELTA_ENABLED", "false").strip().lower() or "false"
     if enabled in {"false", "0", "no", "off"}:
         return 0
     if enabled not in {"true", "1", "yes", "on"}:
         raise ValueError("M3_DELTA_ENABLED must be a boolean")
-    parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--once", action="store_true", help="Run one poll or required reconciliation")
-    mode.add_argument("--rounds", type=int, help="Record a finite number of measured rounds")
-    parser.add_argument("--poll-seconds", type=float, default=5)
-    args = parser.parse_args(argv)
-    if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
-        parser.error("--poll-seconds must be positive and finite")
-    if args.rounds is not None and args.rounds < 30:
-        parser.error("--rounds requires at least 30 samples")
-    settings = Settings.from_env()
-    if os.getenv("M4_STATE_DIR") and control is None:
-        raise RuntimeError("Managed delta requires coordinator ownership")
-    if control is not None:
-        from dataclasses import replace
-
-        settings = replace(settings, search_backend="sqlite")
+    poll_seconds = 5
+    settings = replace(Settings.from_env(), search_backend="sqlite")
     period = min(72, max(24, settings.full_reconcile_hours)) * 3600
     limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
     async with httpx.AsyncClient(limits=limits, trust_env=False, timeout=30) as client:
-        source = source_factory(settings, client=client)
+        source = _source(settings, client=client)
         builder = create_builder(settings, source=source)
-        if control is not None:
-            builder.backend.publication_lock = control.write_lock
+        builder.backend.publication_lock = control.write_lock
         kind = builder.source_kind
         checkpoint = await asyncio.to_thread(_write, control, recover_delta, builder.backend)
-        samples = []
-        result = 0
         with ExitStack() as resources:
             wake = _DBWake(source) if isinstance(source, NavidromeDbSyncSource) else None
             if wake is not None:
@@ -161,8 +141,7 @@ async def run_delta(argv=None, *, source_factory=_source, online_pool=None, cont
                             # without a supported delta index cannot trigger one every poll.
                             next_reconciliation = started + 300
                             builder = create_builder(settings, source=source)
-                            if control is not None:
-                                builder.backend.publication_lock = control.write_lock
+                            builder.backend.publication_lock = control.write_lock
                             await builder.build()
                             checkpoint = builder.backend.delta_checkpoint()
                             reason = None
@@ -178,17 +157,11 @@ async def run_delta(argv=None, *, source_factory=_source, online_pool=None, cont
                               "outcome": "reconciliation", "poll_wait_s": poll_wait}
                 print(json.dumps({**sample, "source": kind, "reason": reason}, sort_keys=True),
                       flush=True)
-                if args.rounds is not None:
-                    samples.append(sample)
                 if reason == "forbidden":
-                    result = 1
-                    break
-                if args.once or args.rounds is not None and len(samples) >= args.rounds:
-                    result = int(sample["outcome"] == "timeout" or reason is not None)
-                    break
+                    return 1
                 waiting = time.monotonic()
-                delay = args.poll_seconds if reason is None else max(30, args.poll_seconds)
-                if wake is not None and checkpoint and args.rounds is None and reason is None:
+                delay = poll_seconds if reason is None else max(30, poll_seconds)
+                if wake is not None and checkpoint and reason is None:
                     while time.monotonic() - waiting < min(60, period):
                         await asyncio.sleep(delay)
                         try:
@@ -199,12 +172,3 @@ async def run_delta(argv=None, *, source_factory=_source, online_pool=None, cont
                 else:
                     await asyncio.sleep(delay)
                 poll_wait = time.monotonic() - waiting
-        if args.rounds is not None:
-            report = evaluate_delta_latency(kind, samples)
-            print(json.dumps({"source": kind, **report}, sort_keys=True), flush=True)
-            result = max(result, int(not report["passed"]))
-        return result
-
-
-if __name__ == "__main__":
-    raise SystemExit(asyncio.run(run_delta()))

@@ -2,7 +2,7 @@
 
 在 Navidrome Web UI 或 Subsonic 客户端中，用拼音、首字母、译名或作品名找到曲库里的歌。部署搜索代理即可，无需修改音乐文件标签、Navidrome 源码或客户端协议。登录、播放、下载和封面可由网关直接交给 Navidrome。
 
-[快速启动](#轻量单容器) · [网关分流](#网关分流) · [生产部署](#生产容器编排) · [热回切](#热降级与回切) · [配置参考](#配置参考) · [知识库](#知识库工具链) · [开发验证](#本地开发与验证)
+[快速启动](#轻量单容器) · [网关分流](#网关分流) · [生产部署](#生产容器编排) · [热回切](#热降级与回切) · [配置参考](#配置参考) · [知识库](#知识库工具链)
 
 | 选择 | 搜索路径 | 适用场景 |
 | --- | --- | --- |
@@ -14,7 +14,6 @@
 - **作品检索**可从“未闻花名”这样的作品名找到内置规则列出的代表曲。启用 Work-KB 后，可用影视、动漫、游戏的原名、译名、系列名或词曲作者检索已绑定的 OP、ED、OST 和角色曲。结果受本地曲库与当前用户权限约束。
 - **M6 自动流水线**支持公开作品候选发现、去重缓存、受控专辑与系列绑定、统一隔离检查、候选灰度和异常回滚。Work-KB、自动发布和远端 AI 都需要显式配置或接入。
 
-> **性能口径**｜项目实库抽样中，45 万+ 曲目、62 万+ 实体的常见中英日与模糊查询热延迟约为 **10–35 ms**。这是特定环境的观测范围，未给出端到端分位数保证。百万曲发布仍需完成 2,000 用户、连续 1,800 s 的独立实机压测及[发布门禁](docs/m4/release.md)。[M5 小规模验收](docs/m5-acceptance.md)仅覆盖其列明的场景。
 
 ## 架构总览
 
@@ -242,13 +241,13 @@ docker compose -f deploy/m4/compose.yaml ps
 curl -fsS http://127.0.0.1:4534/readyz
 ```
 
-- 走 API 同步时，在 `coordinator.env` 配置 `M3_DELTA_ENABLED=true`、`M3_DELTA_API_USER`、`M3_DELTA_API_PASSWORD`。由 Coordinator 托管 [v5 同步任务](scripts/m3_delta.py)，避免另启同目录写入者。切至 Tantivy 前另行核对 Sidecar 发布回执、双端水位及回切证明。
+- 走 API 同步时，在 `coordinator.env` 配置 `M3_DELTA_ENABLED=true`、`M3_DELTA_API_USER`、`M3_DELTA_API_PASSWORD`。由 Coordinator 托管 [v5 同步任务](app/m4_control/delta.py)，避免另启同目录写入者。切至 Tantivy 前另行核对 Sidecar 发布回执、双端水位及回切证明。
 - 离线导入时，先在 Compose 插值环境提供 `IMPORT_TX` 和 `IMPORT_INSTANCE`。在受保护的目录接收 `docker compose -f deploy/m4/compose.yaml --profile import run --rm -T importer` 的输出。退出非零时丢弃整批，成功后核验尾部摘要，再由授权写入者发布。
-- 放量前按 [M3 验收矩阵](docs/m3-acceptance.md) 核实上游版本、按 ID 回源能力、非管理员授权和撤权行为。逐项开启 Native 白名单。按 [M4 发布流程](docs/m4/release.md) 验证影子结果，再修改路由文件为 `SEARCH_BACKEND=tantivy_sidecar` 并重载 Coordinator。
+- 放量前核实上游版本、按 ID 回源能力、非管理员授权和撤权行为。逐项开启 Native 白名单。验证影子结果，再修改路由文件为 `SEARCH_BACKEND=tantivy_sidecar` 并重载 Coordinator。
 
 ### 宿主机 systemd 部署
 
-沿用上表 UID 和目录，预先创建独立系统身份。在 `/opt/nd-search` 安装项目及 `venv`，把 `search-sidecar` 和 `importer` 安装到 `/usr/local/bin/`。将 [systemd 模板](deploy/m4/systemd/) 的 `.service` 文件放入 `/etc/systemd/system/`，`nd-search.conf` 放入 `/etc/tmpfiles.d/`。准备与容器版一致的环境文件和路由文件。可选导入任务另读 `/etc/nd-search/importer.env`。
+沿用上表 UID 和目录，预先创建独立系统身份。在 `/opt/nd-search` 安装项目及 `venv`，把 `search-sidecar` 和 `importer` 安装到 `/usr/local/bin/`。将 部署目录 `deploy/m4/systemd/` 下的 `.service` 文件放入 `/etc/systemd/system/`，`nd-search.conf` 放入 `/etc/tmpfiles.d/`。准备与容器版一致的环境文件和路由文件。可选导入任务另读 `/etc/nd-search/importer.env`。
 
 ```sh
 systemd-tmpfiles --create /etc/tmpfiles.d/nd-search.conf
@@ -293,7 +292,7 @@ docker compose -f deploy/m4/compose.yaml kill -s SIGUSR1 sidecar
    docker compose -f deploy/m4/compose.yaml kill -s SIGHUP coordinator
    ```
 
-3. 确认 Worker 已切换至新 epoch，记录最后旧响应 T1 和首个安全新响应 T2。隔离 Rust 后用六入口复核授权、撤权、删除和重加。要求 `max(T1, T2) − T0 ≤ 3 s`，且 T2 后无旧响应、越权或删除复活。任何一项失败立即停止放量，按[值班手册](docs/m4/runbook.md)处置。
+3. 确认 Worker 已切换至新 epoch，记录最后旧响应 T1 和首个安全新响应 T2。隔离 Rust 后用六入口复核授权、撤权、删除和重加。要求 `max(T1, T2) − T0 ≤ 3 s`，且 T2 后无旧响应、越权或删除复活。任何一项失败立即停止放量，保持已验证的安全路由。
 
 ## 配置参考
 
@@ -324,7 +323,7 @@ docker compose -f deploy/m4/compose.yaml kill -s SIGUSR1 sidecar
 | `NATIVE_SEARCH_MODE` / `SUBSONIC_SEARCH_MODE` | 均为 `legacy` | 可选 `ids`、`passthrough`。生产 Edge 在内部为两个后端选择 `ids` |
 | `NATIVE_SEARCH_ENTITY_ALLOWLIST` | 空 | 验证后按需填入 `song,album,artist` 的子集 |
 | `M3_LIBRARY_IDS` / `M3_STOCK_VERIFIED_VERSION` | `*` / 空 | 限定库范围和已验证的上游版本，仍须逐请求鉴权 |
-| `SUBSONIC_BATCH_ENABLED` | `false` | 启用前部署并验证[私网批接口与双向 TLS](docs/m3-private-batch.md) |
+| `SUBSONIC_BATCH_ENABLED` | `false` | 启用前部署并验证私网批接口与双向 TLS |
 | `AI_ALIAS_CACHE_PATH` | `/data/ai_alias_cache.db` | 轻量 AI 别名缓存，独立于检索索引 |
 
 ### Rust Sidecar 与多 Worker 协调
@@ -341,7 +340,7 @@ docker compose -f deploy/m4/compose.yaml kill -s SIGUSR1 sidecar
 | `SEARCH_SIDECAR_DATA_DIR` / `SEARCH_SIDECAR_OWNER` | 模板 `/var/lib/nd-search/tantivy` / 必填 | Rust 存储目录与 bootstrap 生成的身份 |
 | `SEARCH_SIDECAR_QUERY_SOCK` / `SEARCH_SIDECAR_ADMIN_SOCK` | 模板 `/run/nd-search/rust/` 下的 `query.sock` / `admin.sock` | Rust 读写分离的 Unix 域套接字（UDS） |
 | `SEARCH_SIDECAR_QUERY_UIDS` / `SEARCH_SIDECAR_ADMIN_UIDS` | 未指定时各限自身 UID | 生产白名单见[服务表](#生产容器编排) |
-| `SEARCH_SIDECAR_SCHEMA` | 模板固定 | 与[协议定义](contracts/m4/README.md)配套，CLI 参数优先于同名环境变量 |
+| `SEARCH_SIDECAR_SCHEMA` | 模板固定 | 与[协议定义](app/m4_edge/schema.py)配套，CLI 参数优先于同名环境变量 |
 | `M3_DELTA_ENABLED` | `false` | Coordinator 托管 v5 增量同步，API 账号变量默认空 |
 
 ### Work-KB 作品知识库与 M6 自动流水线
@@ -368,13 +367,13 @@ docker compose -f deploy/m4/compose.yaml kill -s SIGUSR1 sidecar
 | `AI_ALIAS_TIMEOUT_SECONDS` / `AI_ALIAS_MAX_CONCURRENT` | `2.5` / `2` | 请求超时（秒）与并发上限 |
 | `AI_ALIAS_REQUEST_BUDGET` / `AI_ALIAS_BUDGET_WINDOW_SECONDS` | `30` / `60` | 滑动窗口内的请求预算 |
 | `AI_ALIAS_FAILURE_BACKOFF_SECONDS` / `AI_ALIAS_MIN_LOCAL_HITS` | `15` / `3` | 失败退避秒数，本地命中达到阈值时跳过 AI |
-| `M3_AI_ENABLED` | `false` | 独立的本地候选建议队列，详见 [M3 发布说明](docs/m3-release.md) |
+| `M3_AI_ENABLED` | `false` | 独立的本地候选建议队列 |
 
 #### 外部别名与热加载
 
 复制 [示例 JSON](deploy/custom-aliases.example.json) 为 `custom-aliases/aliases.json`，在根 Compose 取消目录挂载 `./custom-aliases:/aliases:ro` 的注释，设置 `CUSTOM_ALIASES_PATH=/aliases/aliases.json` 并重建代理。此后原子替换该文件，查询时按修改时间加载，无需重扫音乐库。
 
-- `artists`、`albums`、`songs` 分类型追加双向别名。`song_queries` 把作品名或俗称单向展开为 1–3 个核心歌名，同名触发词覆盖内置规则。详见[代表曲清单](docs/work-aliases.md)。
+- `artists`、`albums`、`songs` 分类型追加双向别名。`song_queries` 把作品名或俗称单向展开为 1–3 个核心歌名，同名触发词覆盖内置规则。详见[代表曲清单](app/work_aliases.json)。
 - 轻量 AI 返回的建议还需通过本地曲库验证。M3 队列和 M6 作品发现各有独立门禁。密钥只通过私有环境注入，禁止写入仓库、请求 URL 或日志。
 
 ## 知识库工具链
@@ -401,43 +400,37 @@ python scripts/m5/build.py bind "$KB_ROOT" "$BINDINGS" "$SOURCE_INSTANCE" "$SONG
 
 | 环节 | 如何限制错误传播 |
 | --- | --- |
-| [L1–L3 公开作品发现](app/m5_kb/m6_discovery/) | 隐私检查后清洗名称，优先本地事实，再查公开源，按版本缓存去重。可选 L3 仅发送清洗后的单个公开名，提案须回到 L2 验证 |
+| [L1–L3 公开作品发现](app/m5_kb/m6_discovery/pipeline.py) | 隐私检查后清洗名称，优先本地事实，再查公开源，按版本缓存去重。可选 L3 仅发送清洗后的单个公开名，提案须回到 L2 验证 |
 | [L4 专辑与系列绑定](app/m5_kb/m6_album.py) | 核对原声发行与作品类型，检查系列父子关系、歧义和闭包上限 |
 | [增量轮询](app/m4_sync/m6_poll.py)与 [Quarantine](app/m4_sync/m6_quarantine.py) | 从已核验的全量检查点开始。全量、增量和发布清单共用隔离门禁，隔离规则绑定来源，不能跨库照搬 |
-| [候选切换与回滚](app/m6_rollout/) | 合并受影响专辑，独立验证候选。各阶段检查轮询与授权探针，异常时熔断回滚，无法证明回滚安全则阻断 |
+| [候选切换与回滚](app/m6_rollout/router.py) | 合并受影响专辑，独立验证候选。各阶段检查轮询与授权探针，异常时熔断回滚，无法证明回滚安全则阻断 |
 
-[M6 路由器](app/m6_rollout/router.py)的阶段为影子 → 1% → 10% → 100%。[M5 验收规范](docs/m5-acceptance.md)另要求 50% 档，每档至少 24 h 且满 10,000 请求。按该规范发布时需在外部补齐验收档位和观察窗口。发现泄露、越权、混代或热备失配立即停止放量。
+[M6 路由器](app/m6_rollout/router.py)的阶段为影子 → 1% → 10% → 100%。发现泄露、越权、混代或热备失配立即停止放量。
 
-## 文档导航
+### M7 离线重建与 T-33 别名绑定
 
-| 任务 | 手册与工具 |
-| --- | --- |
-| 冻结查询与回放 | [M2 验证](docs/m2-validation.md) · [质量回放](scripts/m2_replay.py) · [基准测量](scripts/m2_benchmark.py) |
-| 核实上游权限与版本 | [M3 验收](docs/m3-acceptance.md) · [M3 发布与回滚](docs/m3-release.md) · [私网批接口](docs/m3-private-batch.md) |
-| 大规模部署与止损 | [M4 值班手册](docs/m4/runbook.md) · [发布与灰度](docs/m4/release.md) · [UDS 协议](contracts/m4/README.md) |
-| 构造隔离负载 | [M4 工具目录](scripts/m4/) · [模拟曲库](scripts/m4/generate.py) · [开环负载](scripts/m4/load.py) · [双引擎 A/B](scripts/m4/ab.py) |
-| 维护作品知识库 | [内置作品别名](docs/work-aliases.md) · [M5 工具目录](scripts/m5/) · [公开抓取](scripts/m5/fetch.py) · [构建与绑定](scripts/m5/build.py) |
-| 验证知识库收益 | [M5 验收与灰度](docs/m5-acceptance.md) · [三路对比](scripts/m5/ab.py) · [小规模基准](scripts/m5/bench.py) |
-
-## 本地开发与验证
-
-**Python 3.11+**。使用支持 FTS5 和 trigram 的 SQLite。在仓库根目录创建虚拟环境，安装 [开发依赖](pyproject.toml)。下面的测试覆盖部署、文档和基准脚本。
+在仓库根目录使用 Python 3.11+ 虚拟环境执行 `python -m pip install .`。运行[重建工具](scripts/m5/rebuild_m7_kb.py)前，准备 M6 基础缓存、已封存且无待合并 WAL 的旧版 `work_kb.db` 和经审核的公开 JSON 分片目录。抓取缓存与基础缓存分开存放，输出目录独立于所有输入。
 
 ```sh
-python -m venv .venv
-. .venv/bin/activate
-python -m pip install -e '.[dev]'
-python -m pytest -q -p no:cacheprovider tests/test_deployment.py tests/m5/t24/test_docs.py tests/m4/bench/
-python -m ruff check --no-cache app tests scripts
+# 联网获取公开资料。中断后复用原缓存续抓，刷新时换新目录。
+python scripts/m5/rebuild_m7_kb.py fetch --cache "$M7_CACHE"
+
+# 断网构建。旧快照与输入分片仅在本地读取。
+python scripts/m5/rebuild_m7_kb.py build-kb \
+  --cache "$M7_CACHE" --base-cache "$BASE_CACHE" --old-db "$OLD_DB" \
+  --parts "$PUBLIC_PARTS" --output "$NEW_KB" \
+  --foreign-aliases app/foreign_aliases.json
 ```
 
-**Rust Sidecar**。在 Linux 上使用[固定工具链](rust/search-sidecar/rust-toolchain.toml)（rustc 1.90.0，含 rustfmt 和 Clippy）。以下命令独立于上述 Python 检查。
+T-33 的 `--foreign-aliases` 是 `build-kb` 的可选参数。重建时只读取一次[外语别名文件](app/foreign_aliases.json)，用同一份艺人别名扩展录音匹配并写入人物证据。歌曲译名用于查询，不能据此推断录音归属。严格构建和旧证据核对通过后，工具才更新输出目录的 `CURRENT`。用新目录重新执行上文的 `bind`，复核绑定和代次后再切换。
+
+### M8 外语别名挖掘
+
+[挖掘工具](scripts/m5/mine_foreign_aliases.py)会向 Wikidata 提交艺人名和歌名。仅使用允许对外查询的公开分片，禁止传入私有清单。需要离线复现时，在同一命令末尾加 `--offline`，使用已填充的请求缓存。
 
 ```sh
-cd rust/search-sidecar
-rustc --version
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
-cargo build --release --locked --bins
+python scripts/m5/mine_foreign_aliases.py mine \
+  --parts "$PUBLIC_PARTS" --cache "$ALIAS_CACHE" --output "$CANDIDATE_JSON"
 ```
+
+将候选输出到独立文件。逐项检查 `artists`、`songs` 和 `ambiguous_songs`，对同名、短译名和多首录音共用的译名保留歌名与艺人约束。审核后才更新应用内的别名文件，重新构建并部署 Python 包或镜像。需要同步更新 Work-KB 时，将审核后的同一文件传给上面的重建命令。

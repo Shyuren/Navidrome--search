@@ -28,6 +28,5 @@ custom-aliases
 .claude
 .idea
 .vscode
-tests
 scripts
 docker-compose*.yml
