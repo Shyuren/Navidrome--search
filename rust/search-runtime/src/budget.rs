@@ -1,0 +1,82 @@
+use crate::SearchError;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+pub type Budget = QueryBudget;
+
+/// Clones share both the absolute request deadlines and cancellation.
+#[derive(Debug, Clone)]
+pub struct QueryBudget {
+    start: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Default for QueryBudget {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            cancelled: Arc::default(),
+        }
+    }
+}
+
+impl QueryBudget {
+    pub const SOFT: Duration = Duration::from_millis(60);
+    pub const HARD: Duration = Duration::from_millis(100);
+    pub const RANK: Duration = Duration::from_millis(20);
+    pub const EXPAND: Duration = Duration::from_millis(35);
+    pub const RESERVE_MAIN: Duration = Duration::from_millis(40);
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn soft_deadline(&self) -> Instant {
+        self.start + Self::SOFT
+    }
+    pub fn hard_deadline(&self) -> Instant {
+        self.start + Self::HARD
+    }
+    pub fn rank_deadline(&self, now: Instant) -> Instant {
+        (now + Self::RANK).min(self.hard_deadline())
+    }
+    pub fn expand_deadline(&self, now: Instant) -> Instant {
+        (now + Self::EXPAND).min(self.hard_deadline() - Self::RESERVE_MAIN)
+    }
+    pub fn check(&self, now: Instant) -> Result<(), SearchError> {
+        if self.is_cancelled() {
+            Err(SearchError::Cancelled)
+        } else if now >= self.hard_deadline() {
+            Err(SearchError::Deadline)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_deadlines_and_shared_cancel() {
+        let b = QueryBudget::default();
+        let ms = |n| b.start + Duration::from_millis(n);
+        assert_eq!(b.expand_deadline(ms(0)), ms(35));
+        assert_eq!(b.expand_deadline(ms(50)), ms(60));
+        assert_eq!(b.soft_deadline(), ms(60));
+        assert_eq!(b.rank_deadline(ms(60)), ms(80));
+        assert_eq!(b.rank_deadline(ms(90)), ms(100));
+        assert_eq!(b.check(ms(99)), Ok(()));
+        assert_eq!(b.check(ms(100)), Err(SearchError::Deadline));
+        b.clone().cancel();
+        assert_eq!(b.check(ms(1)), Err(SearchError::Cancelled));
+    }
+}
