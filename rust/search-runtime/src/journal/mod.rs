@@ -236,6 +236,7 @@ enum Record {
     Route(Route),
     Prepare(Box<PublishIntent>),
     Finish(Receipt),
+    AbortStale,
     Revoke(AuthEpoch),
     Delete(Vec<SourceFence>),
 }
@@ -331,7 +332,12 @@ impl EventLog {
                 self.validate(&p)?;
                 self.pending = Some(*p);
             }
+            Record::AbortStale => {
+                ensure(self.pending_stale()?)?;
+                self.pending = None;
+            }
             Record::Finish(receipt) => {
+                self.pending_current()?;
                 let p = self.pending.take().ok_or(Invalid)?;
                 ensure(receipt == p.receipt())?;
                 if let Body::Delta { events, .. } = &p.body {
@@ -520,29 +526,41 @@ impl EventLog {
                             entity_id: e.key.id.clone(),
                             entity_instance: d.instance.clone(),
                         };
-                        self.tombstones.check(&key)?;
-                        ensure(!p.fences.iter().any(|f| {
-                            f.entity.same_entity(&key)
-                                && (f.entity.entity_instance.is_empty() || f.entity == key)
-                        }))?;
+                        self.check_instance(&key, &p.fences)?;
                     }
                 }
             }
         }
         Ok(())
     }
+    fn check_instance(&self, key: &InstanceRef, fences: &[SourceFence]) -> Result<()> {
+        self.tombstones.check(key)?;
+        ensure(!fences.iter().any(|f| {
+            f.entity.same_entity(key) && (f.entity.entity_instance.is_empty() || &f.entity == key)
+        }))
+    }
     pub(crate) fn prepare(&mut self, p: PublishIntent) -> Result<()> {
         self.validate(&p)?;
+        self.check_staged(&p)?;
         self.save(Record::Prepare(Box::new(p)))
     }
-    pub(crate) fn pending_current(&self) -> Result<()> {
+    fn pending_stale(&self) -> Result<bool> {
         let p = self.pending.as_ref().ok_or(Invalid)?;
-        ensure(
-            p.target.stamp.authorization_epoch == self.auth
-                && p.target.stamp.deletion_epoch.0
-                    == self.deletion.0 + u64::from(!p.fences.is_empty()),
-        )?;
+        let stamp = &p.target.stamp;
+        Ok(stamp.authorization_epoch != self.auth
+            || Some(stamp.deletion_epoch.0)
+                != self.deletion.0.checked_add(u64::from(!p.fences.is_empty()))
+            || self.check_staged(p).is_err())
+    }
+    // Only after read-back proves the predecessor is still current.
+    pub(crate) fn settle_unwritten(&mut self) -> Result<()> {
+        if self.pending_stale()? {
+            self.save(Record::AbortStale)?;
+        }
         Ok(())
+    }
+    pub(crate) fn pending_current(&self) -> Result<()> {
+        ensure(!self.pending_stale()?)
     }
     pub(crate) fn finish(&mut self, r: Receipt) -> Result<()> {
         self.pending_current()?;

@@ -538,3 +538,119 @@ fn isolation_and_failed_transport_release_reader() {
     assert!(lease.commit(&[], |_| true, || panic!()).is_err());
     assert_eq!(c.readers.load(SeqCst), 0);
 }
+
+#[test]
+fn confirmed_batch_cannot_revive_deleted_instance() {
+    use search_sidecar::wire::{hex, Doc, Version};
+    let d = Temp::new();
+    let c = d.open(true);
+    let mut p = initial(&c);
+    let f = deletion(&c, 1);
+    let rows = vec![Doc {
+        key: f.entity.key(),
+        library: "1".into(),
+        instance: "old".into(),
+        name: "song".into(),
+        aliases: vec![],
+        genres: vec![],
+        year: None,
+        duration_ms: None,
+        version: Version::Studio,
+        mbid: None,
+        isrc: None,
+        edges: vec![],
+        works: vec![],
+        credits: vec![],
+        embedding_ref: None,
+    }];
+    let part = part_sha256(&rows).unwrap();
+    let stage = |body| StageIntent {
+        generation: "g1".into(),
+        body,
+    };
+    c.prepare_stage(stage(StageBody::Begin {
+        gen: "g1".into(),
+        parent: None,
+        base_seq: 0,
+        schema: hash(b"schema"),
+        owner: c.binding().unwrap().owner_fingerprint,
+    }))
+    .unwrap();
+    c.confirm_stage(StageReply::Begin { tx: "tx".into() })
+        .unwrap();
+    c.prepare_stage(stage(StageBody::Batch {
+        tx: "tx".into(),
+        part: 0,
+        sha256: hex(&part),
+        rows,
+    }))
+    .unwrap();
+    c.confirm_stage(StageReply::Batch { next_part: 1 }).unwrap();
+    p.target.chain_digest = chain_digest(&[part]);
+    if let Body::Publish { digest, counts, .. } = &mut p.body {
+        *digest = p.target.chain_digest.clone();
+        *counts = vec![0, 0, 1];
+    }
+    c.delete(&[f]).unwrap();
+    drop(c);
+    let c = d.open(false);
+    p.target.stamp.deletion_epoch = DeletionEpoch(1);
+    assert!(c.prepare(p).is_err());
+    assert!(c.pending().unwrap().is_none());
+    assert!(c.snapshot().stamp.is_none());
+    assert!(c.publish(|_| panic!()).is_err());
+}
+
+#[test]
+fn stale_prepare_settles_only_after_unwritten_proof() {
+    let d = Temp::new();
+    let c = d.active();
+    let mut p = delta(&c);
+    let mut old = initial(&c).target;
+    c.prepare(p.clone()).unwrap();
+    c.revoke().unwrap();
+    assert!(c.publish(|_| panic!()).is_err());
+    drop(c);
+    let c = d.open(false);
+    c.recover(|_| Observation::Unknown).unwrap();
+    assert_eq!(c.pending().unwrap(), Some(p.clone()));
+    old.stamp.authorization_epoch = AuthEpoch(1);
+    c.recover(|_| Observation::Unwritten(Some(evidence(&old))))
+        .unwrap();
+    assert!(c.pending().unwrap().is_none());
+    drop(c);
+    let c = d.open(false);
+    assert!(c.pending().unwrap().is_none());
+    assert_eq!(c.snapshot().stamp.as_ref(), Some(&old.stamp));
+    c.inspect(|l| {
+        assert!(l.receipt(&p).unwrap().is_none());
+        assert!(l.event(LocalSeq(0)).is_none());
+        assert!(l.source_fence(&p.fences[0].entity).is_none());
+    })
+    .unwrap();
+    c.verify_active(&evidence(&old)).unwrap();
+    p.target.stamp.authorization_epoch = AuthEpoch(1);
+    assert!(c.prepare(p.clone()).unwrap().is_none());
+    assert_eq!(c.publish(applied).unwrap(), Some(p.receipt()));
+}
+
+#[test]
+fn late_success_cannot_override_newer_probe_failure() {
+    static NOW: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static MS: AtomicUsize = AtomicUsize::new(0);
+    let d = Temp::new();
+    let mut c = d.active();
+    c.clock = || *NOW + Duration::from_millis(MS.load(SeqCst) as u64);
+    for advance in [1, 0] {
+        c.refresh(|_| {
+            MS.fetch_add(advance, SeqCst);
+            c.refresh(|_| false).unwrap();
+            assert!(c.acquire(reader).is_err());
+            true
+        })
+        .unwrap();
+        assert!(c.acquire(reader).is_err());
+        c.refresh(|_| true).unwrap();
+        assert!(c.acquire(reader).is_ok());
+    }
+}

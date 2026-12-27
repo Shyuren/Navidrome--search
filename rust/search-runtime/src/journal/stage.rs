@@ -95,6 +95,30 @@ impl EventLog {
         ensure(found)?;
         Ok(parts)
     }
+    fn check_rows(&self, rows: &[Doc], fences: &[SourceFence]) -> Result<()> {
+        for d in rows {
+            let key = InstanceRef {
+                library: d.library.parse().map_err(|_| Invalid)?,
+                kind: d.key.kind,
+                entity_id: d.key.id.clone(),
+                entity_instance: d.instance.clone(),
+            };
+            self.check_instance(&key, fences)?;
+        }
+        Ok(())
+    }
+    pub(super) fn check_staged(&self, p: &PublishIntent) -> Result<()> {
+        if matches!(p.body, Body::Publish { .. }) {
+            for (stage, _) in &self.staged {
+                if stage.generation == p.target.stamp.generation {
+                    if let StageBody::Batch { rows, .. } = &stage.body {
+                        self.check_rows(rows, &p.fences)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn check_chain(&self, gen: &str, tx: &str, digest: &str) -> Result<()> {
         // A prebuilt bundle may be staged outside this process. Its actual
         // parts still have to be read back and checked by Evidence::verify.
@@ -146,14 +170,7 @@ impl EventLog {
                 rows,
             } => {
                 ensure(*part == self.parts(&p.generation, tx)?.len() as u64)?;
-                for d in rows {
-                    self.tombstones.check(&InstanceRef {
-                        library: d.library.parse().map_err(|_| Invalid)?,
-                        kind: d.key.kind,
-                        entity_id: d.key.id.clone(),
-                        entity_instance: d.instance.clone(),
-                    })?;
-                }
+                self.check_rows(rows, &[])?;
                 Message::Batch(wire::Batch {
                     v: 1,
                     rid,

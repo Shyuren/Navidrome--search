@@ -34,6 +34,8 @@ pub(crate) struct State {
     log: EventLog,
     recovery: RecoveryState,
     healthy: Option<Instant>,
+    failed: Option<Instant>,
+    last_probe: usize,
 }
 impl State {
     fn snapshot(&self) -> RouteSnapshot {
@@ -72,6 +74,7 @@ pub struct CoordinatorControl {
     writer: Mutex<()>,
     gate: RwLock<State>,
     route: ArcSwap<RouteSnapshot>,
+    probes: AtomicUsize,
     readers: AtomicUsize,
     stopped: AtomicBool,
     draining: AtomicBool,
@@ -98,11 +101,14 @@ impl CoordinatorControl {
             log,
             recovery,
             healthy: None,
+            failed: None,
+            last_probe: 0,
         };
         Ok(Self {
             writer: Mutex::new(()),
             route: ArcSwap::from_pointee(state.snapshot()),
             gate: RwLock::new(state),
+            probes: AtomicUsize::new(0),
             readers: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             draining: AtomicBool::new(false),
@@ -154,11 +160,17 @@ impl CoordinatorControl {
     /// Run a probe outside the gate. A late probe cannot refresh a newer route.
     pub fn refresh(&self, probe: impl FnOnce(&RouteSnapshot) -> bool) -> Result<()> {
         let route = self.snapshot();
+        let sequence = self.probes.fetch_add(1, SeqCst);
         let start = (self.clock)();
         let healthy = probe(&route);
         let mut s = self.gate.write().map_err(|_| Invalid)?;
         ensure(Arc::ptr_eq(&self.snapshot(), &route))?;
-        if s.healthy.is_none_or(|old| old <= start) {
+        if s.healthy
+            .or(s.failed)
+            .is_none_or(|old| (old, s.last_probe) < (start, sequence))
+        {
+            s.last_probe = sequence;
+            s.failed = (!healthy).then_some(start);
             s.healthy = healthy.then_some(start);
         }
         Ok(())
@@ -250,7 +262,17 @@ impl CoordinatorControl {
                     (None, None) => (),
                     _ => return Err(Invalid),
                 }
-                s.recovery = RecoveryState::Prepared;
+                s.log.settle_unwritten()?;
+                s.recovery = if s.log.pending.is_some() {
+                    RecoveryState::Prepared
+                } else {
+                    s.healthy = None;
+                    if s.log.active.is_some() {
+                        RecoveryState::Active
+                    } else {
+                        RecoveryState::Boot
+                    }
+                };
                 Ok(None)
             }
             Observation::Applied(e, r) => {
