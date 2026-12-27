@@ -111,11 +111,7 @@ impl Checkpoint {
     ) -> Result<Self> {
         let inv = pair.first;
         let old: BTreeMap<_, _> = self.rows.iter().map(|r| (r.identity.slot(), r)).collect();
-        let removed_keys: BTreeSet<_> = approved.iter().map(Identity::key).collect();
         for r in &inv.rows {
-            if removed_keys.contains(&r.identity.key()) {
-                return Err(Error::Limit("partial_library"));
-            }
             if let Some(prev) = old.get(&r.identity.slot()) {
                 if r.state != prev.state || r.manual != prev.manual || r.identity != prev.identity {
                     return Err(Error::Name);

@@ -245,11 +245,37 @@ fn poll_partial_library_removal_with_survivor_update() {
     src.0.remove(0);
     src.0[0].doc.name = "updated".into();
     src.0[0].updated_at += SECOND;
-    assert!(matches!(db.poll(&cp, &mut src, &p, 1),
-        Err(Error::CandidateRequired(c)) if c.disabled && c.reason == "partial_library"));
-    assert_eq!(db.fences().unwrap(), BTreeSet::from([Identity::of(&a.doc)]));
-    assert!(db.current().unwrap().disabled);
+    let stage = db.poll(&cp, &mut src, &p, 1).unwrap();
+    let pending = db.pending().unwrap().unwrap();
+    assert_eq!(pending, stage);
+    assert_eq!(pending.removed, BTreeSet::from([Identity::of(&a.doc)]));
+    assert_eq!(db.fences().unwrap(), pending.removed);
+    assert_eq!(pending.checkpoint.rows.len(), 1);
+    let survivor = &src.0[0].doc;
+    assert_eq!(pending.checkpoint.rows[0].public.as_ref(), Some(survivor));
+    assert_eq!(pending.events.len(), 1);
+    assert_eq!(pending.events[0].op, wire::Op::Put);
+    assert_eq!(
+        pending.events[0].doc.as_deref(),
+        Some(std::slice::from_ref(survivor))
+    );
+    let mut engine = Engine::new(&cp);
+    let committed = db.dispatch(&mut engine).unwrap();
+    assert_eq!(committed, pending.checkpoint);
+    assert_eq!(committed.deletion_epoch.0, cp.deletion_epoch.0 + 1);
+    assert!(!committed.frozen && !committed.disabled);
     assert!(db.pending().unwrap().is_none());
+
+    src.0[0].doc.name = "next".into();
+    src.0[0].updated_at += SECOND;
+    let next = db.poll(&committed, &mut src, &p, 2).unwrap();
+    assert!(next.removed.is_empty());
+    assert_eq!(next.checkpoint.position.seq, committed.position.seq + 1);
+    assert_eq!(
+        db.dispatch(&mut engine).unwrap().rows[0].public.as_ref(),
+        Some(&src.0[0].doc)
+    );
+    assert_eq!(db.fences().unwrap(), pending.removed);
 }
 
 #[test]

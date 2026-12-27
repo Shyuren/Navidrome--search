@@ -161,7 +161,8 @@ impl Outbox {
             }
             *scan = pair.first.proof.scan.clone();
             *removed = suspected;
-            Err(Error::Limit("partial_library"))
+            // Fence confirmed missing slots and put the complete surviving group.
+            old.full(pair, removed, now)
         })
     }
     /// This independent entry always performs two full enumerations. The full
@@ -182,6 +183,16 @@ impl Outbox {
             *removed = pair.removed(old)?;
             if *removed != approved {
                 return Err(Error::Inventory);
+            }
+            // Standalone inventory has no incremental evidence for a partial key.
+            let keys: BTreeSet<_> = removed.iter().map(Identity::key).collect();
+            if pair
+                .first
+                .rows
+                .iter()
+                .any(|r| keys.contains(&r.identity.key()))
+            {
+                return Err(Error::Limit("partial_library"));
             }
             old.full(pair, removed, now)
         })
