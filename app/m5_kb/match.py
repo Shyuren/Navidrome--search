@@ -10,7 +10,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .normalize import JAPANESE, japanese_form, norm, romaji_keys
+from .normalize import JAPANESE, japanese_form, norm, romaji_keys, simplified_form, title_form
 
 
 @dataclass(frozen=True)
@@ -82,7 +82,7 @@ def _artist_names(raw):
             return []
         names.add(primary)
         name = primary
-    names.add(japanese_form(name))
+    names.update((japanese_form(name), simplified_form(name)))
     if JAPANESE.search(name):
         name = romaji_keys(name)[0]
     # 只在双词全名内处理日式姓名次序和「島」的清浊读法，绝不按单个姓或名召回。
@@ -138,7 +138,7 @@ def _main_title(text):
 
 
 def _same_title(left, right):
-    if left == right or japanese_form(left).replace("之", "の") == japanese_form(right).replace("之", "の"):
+    if left == right or title_form(left) == title_form(right):
         return True
     # 只跨文字体系音译，避免将不同汉字的同音歌或两个英文歌名折成同一首。
     if bool(JAPANESE.search(left)) == bool(JAPANESE.search(right)):
@@ -164,29 +164,29 @@ def _aligned_title(left, right):
 
 _WAVES = str.maketrans("〜∼～", "~~~")
 _NOTE = re.compile(r"\s*\((?:[一-鿿]{2,}|from\s+[^()]+)\)$")
-# versions() 已检查整首标题。只在括注内额外拦截宽泛词，避免误伤主标题。
+# 版本词也可出现在片假名副标或合作括注内，剥离前先检查原文。
 _NOTE_VARIANT = re.compile(
     r"版|器[乐樂楽]|不插[电電]|重[录錄]|再録|再收[录錄]|再収録|管[弦絃]|交[响響]|"
     r"編曲|编曲|改[编編]|演奏|独奏|獨奏|合奏|重制|重製|再発|再发行|再發行|"
     r"アレンジ|テレビ|リマスター|ミックス|エディット|ヴァージョン|バージョン|"
-    r"mix|(?<![a-z])(?:ver(?:sion)?|edit(?:ion)?|arr(?:ange(?:ment)?)?|"
+    r"(?<![a-z])mix(?![a-z])|(?<![a-z])(?:ver(?:sion)?|edit(?:ion)?|arr(?:ange(?:ment)?)?|"
     r"orchestral?|symphonic|unplugged|remaster(?:ed)?|re[ -]?record(?:ed|ing)?|"
     r"off[\s_-]*vocals?)(?![a-z])"
 )
 _COLLAB = re.compile(r"\s*(?:\((?:with|feat\.?|ft\.?)\s+([^\[\]()]+)\)|"
                      r"\[(?:with|feat\.?|ft\.?)\s+([^\[\]()]+)\])$")
 _KATA = re.compile(r"(?=[ァ-ヺー・ ]*[ァ-ヺ])[ァ-ヺー・ ]+")
-_HYPHEN = re.compile(r"(.+?)\s+-([^-]+)-")
+_HYPHEN = re.compile(r"(.+?)\s*-([^-]+)-")
 
 
 @lru_cache(maxsize=8192)
 def _title_parts(raw):
     text = unicodedata.normalize("NFKC", raw.translate(_WAVES)).casefold().strip()
-    if versions(raw, "unknown"):
+    if versions(raw, "unknown") or _NOTE_VARIANT.search(text):
         return norm(text), None
     if text.endswith((")", "]")):
         while note := _NOTE.search(text) or _COLLAB.search(text):
-            if _NOTE_VARIANT.search(note[0]) or (note.re is _COLLAB and not norm(note[1] or note[2])):
+            if note.re is _COLLAB and not norm(note[1] or note[2]):
                 break
             text = text[:note.start()]
     if text.endswith("-") and (parts := _HYPHEN.fullmatch(text)):

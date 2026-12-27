@@ -199,6 +199,7 @@ _JAPANESE_FORMS = str.maketrans(
     "焰晓樱泽实惠龙剑乐梦声遥绘风飞归终爱泪苍蓝红莲华车证战机动响愿绝对无远边乡国学体传变气广岛读时见恋开",
     "焔暁桜沢実恵竜剣楽夢声遥絵風飛帰終愛涙蒼藍紅蓮華車証戦機動響願絶対無遠辺郷国学体伝変気広島読時見恋開",
 )
+_SIMPLIFIED_FORMS = {target: source for source, target in _JAPANESE_FORMS.items()}
 _JAPANESE_FORMS.update({
     ord(zhconv.convert(chr(source), "zh-tw")): target
     for source, target in _JAPANESE_FORMS.items()
@@ -211,10 +212,19 @@ def japanese_form(text):
     return text.translate(_JAPANESE_FORMS)
 
 
+def simplified_form(text):
+    return japanese_form(text).translate(_SIMPLIFIED_FORMS)
+
+
+@lru_cache(maxsize=8192)
+def title_form(text):
+    return re.sub(r"(?<=[一-鿿])之(?=[一-鿿])", "の", japanese_form(text))
+
+
 @lru_cache(maxsize=8192)
 def romaji_keys(text):
     """录音匹配专用的分词、紧凑键。紧凑键不写入公开人物和作品别名表。"""
-    base = re.sub(r"(?<=[一-鿿])之(?=[一-鿿])", "の", japanese_form(norm(text)))
+    base = title_form(norm(text))
     reading = _reading(base) if JAPANESE.search(base) else base
     reading = " ".join(reading.replace("~", " ").split())
     folded = _fold_vowels(reading)

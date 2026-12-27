@@ -21,7 +21,7 @@ from app.search_text import _normalize, _variants, strip_query_quotes
 KINDS = ("artists", "albums", "songs")
 
 
-def load_groups(paths):
+def load_groups(paths, *, query_only=False):
     """加载并合并多份别名 JSON，按实体类型隔离并过滤不安全词条。
 
     artists/albums/songs 组为双向等价别名（多文件追加合并）；
@@ -33,6 +33,13 @@ def load_groups(paths):
     for path in paths:
         with path.open(encoding="utf-8") as source:
             data = json.load(source)
+        if isinstance(data, dict) and path == Path(__file__).with_name("work_aliases.json"):
+            # Query-only fallbacks must never become aliases on every same-title
+            # recording at catalog reconciliation.
+            fallback = data.pop("query_only", {})
+            if query_only:
+                for trigger, names in fallback.items():
+                    data["song_queries"].setdefault(trigger, []).extend(names)
         if not isinstance(data, dict) or data.keys() - groups.keys():
             raise ValueError("Invalid alias groups")
         for kind, entries in data.items():
@@ -149,7 +156,7 @@ def bind_catalog_aliases(connection, catalog_version, custom_path=None, verified
 def _builtin_lookup(paths, stamp):
     # Share only immutable, file-versioned builtins between Edge instances.
     # Custom paths and their previous known-good snapshots stay caller-local.
-    return _lookup(load_groups(paths))
+    return _lookup(load_groups(paths, query_only=True))
 
 
 class QueryAliases:
@@ -180,7 +187,7 @@ class QueryAliases:
             if stamp != self._stamp:
                 try:
                     if self.custom_path:
-                        lookup = _lookup(load_groups(paths))
+                        lookup = _lookup(load_groups(paths, query_only=True))
                     else:
                         lookup = _builtin_lookup(tuple(paths), stamp)
                 except (OSError, ValueError, UnicodeError):
@@ -188,7 +195,7 @@ class QueryAliases:
                     if self._stamp is None:
                         # 自定义文件缺失不能把内置词典一起拖垮
                         try:
-                            self._lookup = _lookup(load_groups(builtin_paths))
+                            self._lookup = _lookup(load_groups(builtin_paths, query_only=True))
                         except (OSError, ValueError, UnicodeError):
                             pass
                 else:
