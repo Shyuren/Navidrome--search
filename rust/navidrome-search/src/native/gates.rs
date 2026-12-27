@@ -379,3 +379,122 @@ async fn t30() {
     assert_eq!(harness.fake.live.load(SeqCst), 0);
     assert_eq!(harness.hook.optional.available_permits(), 1)
 }
+
+#[tokio::test]
+async fn nested_credentials_never_reach_native_output() {
+    for meta in [
+        r#"{"password":"fixture"}"#,
+        r#"[{"nested":{"SeCrEt":"fixture"}}]"#,
+        r#"[{"access_token":"fixture"}]"#,
+        r#"{"cookie":"fixture"}"#,
+        r#"{"authorization":"fixture"}"#,
+        r#"{"salt":1}"#,
+        r#"{"bad\u0001key":"fixture"}"#,
+        r#"{"label":"token:fixture"}"#,
+    ] {
+        let row = format!(r#"[{{"id":"a","title":"x","libraryId":1,"meta":{meta}}}]"#);
+        let harness = fixture(1).await;
+        for _ in 0..2 {
+            harness.push(reply(200, row.clone()));
+        }
+        let result = harness.run(SONG, "q=test").await;
+        assert_eq!(result.status(), 503);
+        assert!(body(result).await.is_empty());
+        assert_eq!(harness.seen.lock().unwrap().len(), 1);
+    }
+}
+
+struct GenerationGuard(Arc<AtomicUsize>);
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+struct GenerationSource {
+    fixture: Fixture,
+    releases: Arc<AtomicUsize>,
+    rotate: bool,
+}
+impl Backend for GenerationSource {
+    type Session = Session;
+    type CommitGuard<'guard> = GenerationGuard;
+    fn ready(&self) -> bool {
+        true
+    }
+    fn acquire(&self, budget: &Budget) -> Result<Session, SearchError> {
+        self.fixture.acquire(budget)
+    }
+    fn aliases(&self) -> Arc<AliasSnapshot> {
+        self.fixture.aliases()
+    }
+    fn approvals(&self, stamp: &ReadStamp) -> Result<Arc<[Approval]>, SearchError> {
+        self.fixture.approvals(stamp)
+    }
+    fn commit_guard(
+        &self,
+        _: &ReadStamp,
+        _: &[EntityRef],
+        _: &[Approval],
+    ) -> Result<GenerationGuard, SearchError> {
+        if self.rotate && self.releases.load(SeqCst) != 0 {
+            return Err(SearchError::Stale);
+        }
+        Ok(GenerationGuard(self.releases.clone()))
+    }
+}
+#[tokio::test]
+async fn generation_change_after_worker_prevents_header_commit() {
+    for rotate in [true, false] {
+        let harness = fixture(1).await;
+        let releases = Arc::new(AtomicUsize::new(0));
+        let hook = NativeHook::new(
+            Arc::new(GenerationSource {
+                fixture: Fixture(harness.fake.clone()),
+                releases: releases.clone(),
+                rotate,
+            }),
+            &harness.config,
+            vec![1],
+            vec![Kind::Song],
+            false,
+        );
+        for _ in 0..2 {
+            harness.push(reply(200, rows("title", 1)));
+        }
+        let search = Search {
+            endpoint: Endpoint::Song,
+            mode: Mode::Ids,
+            term: "test".into(),
+            params: params("q=test"),
+            form: vec![],
+            libraries: vec![],
+            deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+        };
+        let request = Request::get("/api/song?q=test")
+            .body(Body::empty())
+            .unwrap();
+        let result = hook.handle(search, request, harness.pool.clone()).await;
+        assert_eq!(result.status(), if rotate { 503 } else { 200 });
+        assert_eq!(result.headers().contains_key("x-total-count"), !rotate);
+        assert_eq!(releases.load(SeqCst), 1);
+        assert_eq!(body(result).await.is_empty(), rotate);
+        assert_eq!(releases.load(SeqCst), if rotate { 1 } else { 2 });
+        assert_eq!(harness.seen.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn fallback_errors_discard_upstream_credentials() {
+    for (status, data) in [
+        (500, "token:fixture"),
+        (502, "caller=1"),
+        (400, r#"{"password":"fixture"}"#),
+    ] {
+        let harness = fixture(1).await;
+        harness.push(reply(status, data));
+        let result = harness.run(SONG, "q=test&_start=64&_end=65").await;
+        assert_eq!(result.status(), status);
+        assert!(body(result).await.is_empty());
+        assert_eq!(harness.seen.lock().unwrap().len(), 1);
+    }
+}

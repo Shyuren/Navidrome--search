@@ -30,7 +30,7 @@ use verify::{entities, Verified};
 
 pub trait Backend: Send + Sync + 'static {
     type Session: SearchSession + Send + Sync + 'static;
-    type CommitGuard<'guard>
+    type CommitGuard<'guard>: Send + 'static
     where
         Self: 'guard;
     fn ready(&self) -> bool;
@@ -182,8 +182,9 @@ impl<Source: Backend> NativeHook<Source> {
                     let final_rows = entities(&data, &batch.selected).ok_or(Stop::Unavailable)?;
                     if initial != final_rows {
                         if final_rows.iter().any(|row| {
-                            !row.iter()
-                                .all(|(key, value)| verify::clean(key) && verify::public(value))
+                            !row.iter().all(|(key, value)| {
+                                verify::public_key(key) && verify::public(value)
+                            })
                         }) {
                             return Err(Stop::Unavailable);
                         }
@@ -202,30 +203,31 @@ impl<Source: Backend> NativeHook<Source> {
         let (start, end) = (spec.start, spec.end);
         let check = budget.clone();
         let deadline = caller.end.into_std();
-        self.work(move || {
-            let _guard = source
+        let total = rows.len();
+        let fence = move || {
+            let guard = source
                 .commit_guard(&stamp, &refs, &records)
                 .map_err(|_| Stop::Unavailable)?;
-            let fence = || {
-                if check.is_cancelled() {
-                    return Err(Stop::Cancelled);
-                }
-                if Instant::now() >= deadline
-                    || source.aliases().alias_version != aliases.alias_version
-                    || source.approvals(&stamp).as_deref() != Ok(records.as_ref())
-                    || session.stamp() != stamp
-                    || session.check(&refs).is_err()
-                {
-                    return Err(Stop::Unavailable);
-                }
-                Ok(())
-            };
-            fence()?;
-            let result = render(headers, &rows, start, end);
-            fence()?;
-            Ok(result)
-        })
-        .await
+            if check.is_cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            if source.aliases().alias_version != aliases.alias_version
+                || source.approvals(&stamp).as_deref() != Ok(records.as_ref())
+                || session.stamp() != stamp
+                || session.check(&refs).is_err()
+                || Instant::now() >= deadline
+            {
+                return Err(Stop::Unavailable);
+            }
+            Ok(Box::new(guard) as Box<dyn Send>)
+        };
+        let (data, fence) = self
+            .work(move || {
+                let _guard = fence()?;
+                Ok((transport::encode(&rows, start, end), fence))
+            })
+            .await?;
+        Ok(render(headers, data, total, fence()?))
     }
 }
 impl<Source: Backend> SearchHook for NativeHook<Source> {

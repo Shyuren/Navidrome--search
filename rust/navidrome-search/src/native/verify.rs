@@ -33,8 +33,27 @@ fn approval<'a>(
     let record = matching.next()?;
     matching.next().is_none().then_some(record)
 }
-pub fn clean(raw: &str) -> bool {
+fn clean(raw: &str) -> bool {
     !raw.chars().any(char::is_control) && (raw.trim().is_empty() || safe(raw))
+}
+pub fn public_key(key: &str) -> bool {
+    if !clean(key) {
+        return false;
+    }
+    let normalized = key.trim().to_ascii_lowercase().replace(['_', '-', ' '], "");
+    let sensitive = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "cookie",
+        "authorization",
+        "salt",
+        "apikey",
+        "sessionid",
+    ];
+    !sensitive.iter().any(|suffix| normalized.ends_with(suffix))
+        && !matches!(normalized.as_str(), "auth" | "session" | "p" | "t" | "s")
 }
 pub fn public(value: &Value) -> bool {
     match value {
@@ -42,7 +61,7 @@ pub fn public(value: &Value) -> bool {
         Value::Array(items) => items.iter().all(public),
         Value::Object(fields) => fields
             .iter()
-            .all(|(key, value)| clean(key) && public(value)),
+            .all(|(key, value)| public_key(key) && public(value)),
         _ => true,
     }
 }
@@ -126,11 +145,11 @@ fn sanitize(
     let album = row.get("albumId").and_then(Value::text).map(str::to_owned);
     let mut remove = vec![];
     for (key, value) in row.iter_mut() {
-        if clean(key) && public(value) {
-            continue;
-        }
-        if !clean(key) && kind != Kind::Album {
+        if !public_key(key) {
             return None;
+        }
+        if public(value) {
+            continue;
         }
         if kind == Kind::Album
             && !matches!(

@@ -28,7 +28,16 @@ fn response(mut headers: HeaderMap, status: StatusCode, body: Bytes) -> Response
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     (status, headers, body).into_response()
 }
-pub fn render(mut headers: HeaderMap, rows: &[Object], start: usize, end: usize) -> Response {
+struct GuardedBytes<Guard> {
+    data: String,
+    _guard: Guard,
+}
+impl<Guard> AsRef<[u8]> for GuardedBytes<Guard> {
+    fn as_ref(&self) -> &[u8] {
+        self.data.as_bytes()
+    }
+}
+pub fn encode(rows: &[Object], start: usize, end: usize) -> String {
     let mut body = String::from("[");
     for (index, row) in rows.iter().take(end).skip(start).enumerate() {
         if index != 0 {
@@ -37,6 +46,18 @@ pub fn render(mut headers: HeaderMap, rows: &[Object], start: usize, end: usize)
         encode_object(row, &mut body)
     }
     body.push(']');
+    body
+}
+pub fn render(
+    mut headers: HeaderMap,
+    data: String,
+    total: usize,
+    guard: impl Send + 'static,
+) -> Response {
+    let body = Bytes::from_owner(GuardedBytes {
+        data,
+        _guard: guard,
+    });
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if !headers
         .get_all(ACCESS_CONTROL_EXPOSE_HEADERS)
@@ -49,8 +70,8 @@ pub fn render(mut headers: HeaderMap, rows: &[Object], start: usize, end: usize)
             HeaderValue::from_static("X-Total-Count"),
         );
     }
-    let mut result = response(headers, StatusCode::OK, body.into());
-    result.headers_mut().insert(TOTAL, rows.len().into());
+    let mut result = response(headers, StatusCode::OK, body);
+    result.headers_mut().insert(TOTAL, total.into());
     result
 }
 
@@ -94,7 +115,7 @@ impl Caller<'_> {
 pub async fn fallback(pool: &Pool, request: Request, end: Instant) -> Response {
     let result = pool.search(request, end).await;
     if result.status() != StatusCode::OK {
-        return result;
+        return result.status().into_response();
     }
     let (parts, body) = result.into_parts();
     if identity(&parts.headers) {
