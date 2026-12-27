@@ -25,7 +25,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tokio::net::TcpListener;
-use transport::{Incoming, Peer};
+use transport::Peer;
 
 pub trait SessionFactory: Send + Sync + 'static {
     fn control(&self) -> &CoordinatorControl;
@@ -345,6 +345,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let monitor = factory.as_ref().map(Arc::downgrade);
+    let shutdown_timeout = config.http.shutdown_timeout;
     let status = factory.clone();
     let app = application(config, factory)
         .map_err(|_| io::ErrorKind::InvalidInput)?
@@ -391,10 +392,7 @@ pub async fn serve(
             }
         });
     }
-    axum::serve(
-        Incoming(listener),
-        app.into_make_service_with_connect_info::<Peer>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
+    transport::serve(listener, app, shutdown, shutdown_timeout).await;
+    workers.shutdown().await;
+    Ok(())
 }

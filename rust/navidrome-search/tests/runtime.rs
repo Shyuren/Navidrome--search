@@ -162,3 +162,57 @@ fn cold_probes_and_signal_drain() {
         assert!(child.0.wait().unwrap().success());
     }
 }
+
+#[test]
+fn shutdown_cancels_stalled_passthrough_after_drain_timeout() {
+    use navidrome_search::{config::RuntimeConfig, runtime::serve};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = RuntimeConfig::default();
+    config.http.upstream = format!("http://{}", origin.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let grace = Duration::from_millis(400);
+    config.http.shutdown_timeout = grace;
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, signal) = tokio::sync::oneshot::channel();
+    let server = runtime.spawn(serve(listener, config, None, async move {
+        signal.await.unwrap();
+    }));
+    let mut client = request(addr, "/rest/stream.view?id=1");
+    let (mut upstream, _) = origin.accept().unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        upstream.read_exact(&mut byte).unwrap();
+        headers.push(byte[0]);
+    }
+    upstream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfirst")
+        .unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"first") {
+        let mut byte = [0];
+        client.read_exact(&mut byte).unwrap();
+        response.push(byte[0]);
+    }
+    assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    let start = Instant::now();
+    stop.send(()).unwrap();
+    let bound = Duration::from_millis(1500);
+    runtime
+        .block_on(async { tokio::time::timeout(bound, server).await })
+        .expect("stalled stream blocked shutdown")
+        .unwrap()
+        .unwrap();
+    assert!((grace..bound).contains(&start.elapsed()));
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_eq!(upstream.read(&mut [0]).unwrap(), 0);
+}

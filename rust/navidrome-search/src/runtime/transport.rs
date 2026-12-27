@@ -1,12 +1,15 @@
 use super::Submission;
-use axum::extract::connect_info::Connected;
-use axum::serve::{IncomingStream, Listener};
+use axum::{extract::ConnectInfo, serve::Listener, Router};
+use hyper::service::{service_fn, Service};
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -30,29 +33,66 @@ impl Peer {
         true
     }
 }
-pub(super) struct Incoming(pub TcpListener);
-pub(super) struct Stream {
+struct Stream {
     socket: TcpStream,
     peer: Peer,
 }
-impl Connected<IncomingStream<'_, Incoming>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, Incoming>) -> Self {
-        stream.io().peer.clone()
-    }
-}
-impl Listener for Incoming {
-    type Io = Stream;
-    type Addr = SocketAddr;
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
-    }
-    async fn accept(&mut self) -> (Stream, SocketAddr) {
-        let (socket, address) = Listener::accept(&mut self.0).await;
+pub(super) async fn serve(
+    mut listener: TcpListener,
+    app: Router,
+    shutdown: impl Future<Output = ()>,
+    shutdown_timeout: Duration,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    let (drain, _) = tokio::sync::watch::channel(());
+    let service = TowerToHyperService::new(app);
+    tokio::pin!(shutdown);
+    loop {
+        let (socket, address) = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = Listener::accept(&mut listener) => accepted,
+        };
         let peer = Peer {
             address,
             pending: Arc::default(),
         };
-        (Stream { socket, peer }, address)
+        let stream = Stream {
+            socket,
+            peer: peer.clone(),
+        };
+        let service = service.clone();
+        let mut draining = drain.subscribe();
+        connections.spawn(async move {
+            let handler = service_fn(move |mut request| {
+                request.extensions_mut().insert(ConnectInfo(peer.clone()));
+                service.call(request)
+            });
+            let connection = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), handler);
+            tokio::pin!(connection);
+            tokio::select! {
+                biased;
+                _ = draining.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+                _ = &mut connection => {}
+            }
+        });
+    }
+    drop(listener);
+    let deadline = tokio::time::Instant::now() + shutdown_timeout;
+    drop(drain);
+    while !connections.is_empty() {
+        if tokio::time::timeout_at(deadline, connections.join_next())
+            .await
+            .is_err()
+        {
+            connections.shutdown().await;
+            break;
+        }
     }
 }
 impl AsyncRead for Stream {

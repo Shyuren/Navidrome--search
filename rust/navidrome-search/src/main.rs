@@ -8,6 +8,7 @@ use tokio::net::TcpListener;
 
 const USAGE: &str = "Usage: navidrome-search [--version | --health | --help]
 LISTEN_ADDR, NAVIDROME_URL (HTTP only), REQUEST_TIMEOUT_SECONDS, SEARCH_ENHANCEMENT_TIMEOUT_SECONDS
+SHUTDOWN_TIMEOUT_MS (default 30000)
 SUBSONIC_SEARCH_MODE, NATIVE_SEARCH_MODE (ids, legacy, passthrough)
 SEARCH_LIBRARY_IDS (comma-separated), NAVIDROME_SERVER_VERSION, SEARCH_PROFILE (lan, wan), SEARCH_REQUIRE_ATOMIC_ACL
 SEARCH_INDEX_DIR and SEARCH_STATE_DIR require a linked publication authority. Without it ids searches and /readyz return 503.

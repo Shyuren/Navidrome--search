@@ -76,6 +76,7 @@ pub struct Config {
     pub subsonic: Mode,
     pub native: Mode,
     pub request_timeout: Duration,
+    pub shutdown_timeout: Duration,
     pub enhancement_timeout: Duration,
     pub strip_auth_headers: Vec<HeaderName>,
 }
@@ -89,6 +90,7 @@ impl Default for Config {
             subsonic: Mode::Ids,
             native: Mode::Ids,
             request_timeout: Duration::from_secs(60),
+            shutdown_timeout: Duration::from_secs(30),
             enhancement_timeout: Duration::from_secs(5),
             strip_auth_headers: ["remote-user", "x-forwarded-user", "x-auth-request-user"]
                 .map(HeaderName::from_static)
@@ -146,6 +148,10 @@ impl Config {
             }
         }
         config.request_timeout = duration("REQUEST_TIMEOUT_SECONDS", config.request_timeout)?;
+        if let Some(raw) = value("SHUTDOWN_TIMEOUT_MS")? {
+            config.shutdown_timeout =
+                Duration::from_millis(raw.parse().map_err(|_| InvalidConfig)?);
+        }
         config.enhancement_timeout = duration(
             "SEARCH_ENHANCEMENT_TIMEOUT_SECONDS",
             config.enhancement_timeout,
@@ -161,11 +167,15 @@ impl Config {
                 .authority()
                 .is_some_and(|host| host.as_str().contains('@'))
             || self.upstream.query().is_some()
-            || [self.request_timeout, self.enhancement_timeout]
-                .iter()
-                .any(|duration| {
-                    duration.is_zero() || std::time::Instant::now().checked_add(*duration).is_none()
-                })
+            || [
+                self.request_timeout,
+                self.enhancement_timeout,
+                self.shutdown_timeout,
+            ]
+            .iter()
+            .any(|duration| {
+                duration.is_zero() || std::time::Instant::now().checked_add(*duration).is_none()
+            })
         {
             return Err(InvalidConfig);
         }
