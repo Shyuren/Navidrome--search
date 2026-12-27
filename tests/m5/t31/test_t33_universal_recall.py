@@ -13,6 +13,7 @@ from app.m5_kb.normalize import japanese_form, romaji_keys
 from app.m5_kb.runtime import Runtime, Ticket
 from app.m5_kb.sources import anisongdb
 from tests.m5.t21 import conftest as facts
+from tests.m5.t31 import test_anisong_ingest as ingest
 from tests.m5.t31.test_romaji_match import RID, single
 
 snapshot = facts.snapshot
@@ -159,11 +160,23 @@ def test_exact_series_cap(tmp_path, count):
         assert validate_kb_series(db).max_closure == (20 if count == 20 else 1)
 
 
-def test_foreign_rebuild_cli(tmp_path):
-    from scripts.m5 import rebuild_m7_kb as cli
-    from tests.m5.t31.test_anisong_ingest import inputs
+adapt_fixture_api = ingest.adapt_fixture_api
 
-    args = inputs(tmp_path)
+
+def test_foreign_rebuild_cli(tmp_path, monkeypatch):
+    from scripts.m5 import rebuild_m7_kb as cli
+
+    original = ingest.artist
+
+    def artist(number):
+        if number == 5:
+            return dict(id=5, names=["FictionJunction YUUKA"], type="group", member_count=1,
+                        members=[{"names": ["Yuuka Nanri"]}])
+        return original(number)
+
+    monkeypatch.setattr(ingest, "artist", artist)
+    monkeypatch.setitem(ingest.NAMES, 5, ("Yuuka Nanri", "南里侑香"))
+    args = ingest.inputs(tmp_path)
     path = tmp_path / "foreign_aliases.json"
     path.write_text(json.dumps({"artists": {"超级细胞": ["supercell"]}}))
     flags = ["cache", "base-cache", "old-db", "parts", "output", "overrides"]
@@ -172,3 +185,6 @@ def test_foreign_rebuild_cli(tmp_path):
     assert verify_immutable_snapshot(args[4])["kb_version"]
     with closing(open_kb(args[4])) as db:
         assert match(db, Song("My Dearest", "超级细胞")).rid == RID
+        rids = {match(db, Song("晓之车", name)).rid
+                for name in ("南里侑香", "Yuuka Nanri", "FictionJunction YUUKA")}
+        assert len(rids) == 1 and None not in rids
