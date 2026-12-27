@@ -202,15 +202,22 @@ def _title_parts(raw):
             kana = subtitle.replace("・", "").replace(" ", "")
             if (_NOTE_VARIANT.search(kana) or versions(kana, "unknown")
                     or not kana_reading_matches(main, kana)):
-                return norm(text), None
+                return norm(raw), None
             return main, subtitle
-        return main, norm(subtitle)
+        # 仅供双方都有副标时完整对照，不能用 norm 消掉标点后再判片假名。
+        return main, subtitle
     return norm(text), None
 
 
 def title_stem(raw):
     main, subtitle = _title_parts(raw)
-    return main if not subtitle or _KATA.fullmatch(subtitle) or subtitle == main else norm(raw)
+    return main if subtitle is None or _KATA.fullmatch(subtitle) else norm(raw)
+
+
+def _punctuation_subtitle(raw):
+    # 纯标点副标会在别名索引中与裸标题共用一个 norm 键。
+    subtitle = _title_parts(raw)[1]
+    return subtitle if subtitle is not None and not norm(subtitle) else None
 
 
 def _titles_match(local, stored):
@@ -220,7 +227,7 @@ def _titles_match(local, stored):
         return _aligned_title(left, right)
     if not (left and right and _same_title(left, right)):
         return False
-    if not (subtitle and other):
+    if subtitle is None or other is None:
         return bool(_KATA.fullmatch(subtitle or other or "") and left not in _GENERIC)
     if _same_title(subtitle, other):
         return True
@@ -360,6 +367,8 @@ def score(db, s, rid, pid, artists, tracks):
             title = max(title, 120)
         elif priority <= 1:
             title = max(title, 300 if priority == 0 else 270)
+    if title and _punctuation_subtitle(s.title) != _punctuation_subtitle(rec["title"]):
+        return "title"
     performers = {r[0] for r in db.execute("SELECT pid FROM performer WHERE rid=?", (rid,))}
     if pid and pid not in performers:
         return "artist_id"

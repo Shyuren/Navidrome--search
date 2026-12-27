@@ -238,3 +238,31 @@ def test_unrelated_or_version_kana_preserved(snapshot, title, kana):
     db = snapshot(single(title))
     assert not match(db, Song(annotated, "EGOIST")).rid
     assert anisongdb.title_key(annotated) != anisongdb.title_key(title)
+
+
+def test_meteor_rejects_short_or_malformed_readings(snapshot):
+    db = snapshot(single("Meteor", "See-Saw"))
+    for subtitle in ("ミート", "メイト", "モーター", "ランダム!", "デ・モ!", "ミーティア?",
+                     "ミーティアA", "ミーティア2", "ミーティア字"):
+        title = f"Meteor -{subtitle}-"
+        assert match(db, Song(title, "See-Saw")).rid is None, title
+        assert anisongdb.title_key(title) != anisongdb.title_key("Meteor")
+
+
+@pytest.mark.parametrize("title,annotated", [
+    ("Meteor", "Meteor -ミーティア- (流星)"),
+    ("ignited", "ignited -イグナイテッド-（燃烧）"),
+    ("INVOKE", "INVOKE -インヴォーク-"),
+    ("vestige", "vestige -ヴェスティージ-"),
+    ("Believe", "Believe -ビリーヴ-"),
+    ("Realize", "Realize -リアライズ-"),
+    ("Reason", "Reason -リーズン-"),
+])
+def test_complete_kana_readings(snapshot, title, annotated):
+    db = snapshot(single(title, "See-Saw"))
+    assert match(db, Song(annotated, "See-Saw")).rid == RID
+
+
+def test_punctuation_only_subtitle_does_not_collapse(snapshot):
+    db = snapshot(single("Meteor", "See-Saw"))
+    assert match(db, Song("Meteor -!?-", "See-Saw")).rid is None

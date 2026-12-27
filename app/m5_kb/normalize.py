@@ -253,6 +253,13 @@ def kana_reading_matches(main, kana):
         source = _loanword_sounds(base.replace("th", th))
         if source == reading:
             return True
+        # 片假名可在辅音间插入元音，但不能丢失元音群或截短末尾复合元音。
+        if len(re.findall("[aeiou]+", reading)) < len(re.findall("[aeiou]+", source)):
+            continue
+        if tail := re.search(r"[aeiou]{2,}$", source):
+            ending = re.search(r"[aeiou]+$", reading)
+            if not ending or len(ending[0]) != len(tail[0]) or ending[0][0] != tail[0][0]:
+                continue
         skeleton = re.sub("[aeiou]", "", source)
         if (source[0] == reading[0] and len(skeleton) >= 2
                 and skeleton == re.sub("[aeiou]", "", reading)
