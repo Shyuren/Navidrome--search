@@ -206,20 +206,64 @@ def _validated_facts(seed, raw):
 def read_facts(cache, db):
     for seed, raw in pages(cache):
         for proof in validated_facts(seed, raw):
-            db.execute(
-                "INSERT OR IGNORE INTO proof VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    digest(proof),
-                    proof["source"],
-                    proof["public_id"],
-                    proof["revision"],
-                    proof["field"],
-                    proof["digest"],
-                    proof["license"],
-                    proof["origin"],
-                    canonical(proof).decode(),
-                ),
-            )
+            _save_proof(db, proof)
+
+
+def _save_proof(db, proof):
+    db.execute(
+        "INSERT OR IGNORE INTO proof VALUES(?,?,?,?,?,?,?,?,?)",
+        (digest(proof), proof["source"], proof["public_id"], proof["revision"],
+         proof["field"], proof["digest"], proof["license"], proof["origin"],
+         canonical(proof).decode()),
+    )
+
+
+def foreign_groups(path):
+    artists = decode(Path(path).read_bytes())["artists"]
+    check(isinstance(artists, dict))
+    for trigger, names in artists.items():
+        check(isinstance(names, list))
+        for name in [trigger, *names]:
+            validate(name, DEFS["Query"])
+            check(norm(name))
+        yield [trigger, *names]
+
+
+def _foreign_people(db, path):
+    # Resolve both dictionary orientations against the original snapshot only.
+    owners, occupied = defaultdict(set), defaultdict(set)
+    for pid, key, form, priority in db.execute(
+        "SELECT entity_id,norm,form,priority FROM alias WHERE kind='person'"
+    ):
+        occupied[norm(key).replace(" ", "")].add(pid)
+        if form in ("norm", "hans", "hant") and priority <= 1:
+            owners[key].add(pid)
+    pending = []
+    for group in foreign_groups(path):
+        for raw in group:
+            if not re.search("[一-鿿]", raw) or re.search("[ぁ-ヿ]", raw):
+                continue
+            ids = {pid for name in group if name != raw for pid in owners.get(norm(name), ())}
+            if not ids:
+                continue
+            forms = keys(raw, "zh")
+            for key in forms.values():
+                occupied[norm(key).replace(" ", "")].update(ids)
+            if len(ids) == 1:
+                pending.append((next(iter(ids)), raw, forms, digest(group)))
+    for pid, raw, forms, revision in pending:
+        if any(occupied[norm(key).replace(" ", "")] != {pid} for key in forms.values()):
+            continue
+        row = dict(kind="alias", id=public(pid), name=raw, locale="zh", verified=True)
+        _save_proof(db, dict(source="foreign_aliases", public_id="foreign_aliases:artists:"+revision,
+                             revision=revision, field="artists", digest=digest(row),
+                             license="unspecified", origin="foreign_aliases", locale="zh", row=row))
+        db.executemany(
+            "INSERT INTO alias VALUES('person',?,'zh',?,?,?,0,1) "
+            "ON CONFLICT DO UPDATE SET priority=min(priority,1)",
+            ((pid, raw, key, form) for form, key in forms.items()),
+        )
+
 
 
 def facts(db):
@@ -440,7 +484,80 @@ def rules_digest():
     )
 
 
-def build(cache, root, curated=None, *, strict=False):
+_SEQUEL = re.compile(
+    r"^(?:(?:the )?(?:movie|film|special|ova|oad|ona|season|part|chapter|episode|final|"
+    r"second|third|fourth|destiny|freedom|alternative|extra|sequel|recap|theatrical|"
+    r"unlimited|progressive|alicization|[ivx]+|\d+(?:nd|rd|th)?|s\d+|r\d+)\b|"
+    r"劇場版|剧场版|特別編|特别篇|第[一二三四五六七八九十0-9]+[季期])"
+)
+
+
+def aggregate_subseries(db):
+    """Attach whole unparented subtrees, preserving the cap at every ancestor."""
+    from .m6_album import validate_kb_series
+
+    graph = validate_kb_series(db)
+    check(graph.ok)
+    sizes = {uid: len(group) for uid, group in graph.closures.items()}
+    info = {uid: (media, year or 9999, parent) for uid, media, year, parent in db.execute(
+        "SELECT wid,media_type,year,parent_wid FROM work"
+    )}
+    parents = {uid: row[2] for uid, row in info.items()}
+    roots = defaultdict(set)
+    names = []
+    for uid, raw in db.execute(
+        "SELECT entity_id,raw FROM alias WHERE kind='work' AND form='norm' "
+        "AND priority<=1 AND ambiguous=0"
+    ):
+        media, _, _ = info[uid]
+        if media not in ("anime", "tv", "movie"):
+            continue
+        name = " ".join(raw.casefold().split())
+        names.append((uid, name))
+        if media != "movie" and len(name) >= 5 and " " in name:
+            roots[name].add(uid)
+    candidates = defaultdict(set)
+    for child, title in names:
+        if parents[child]:
+            continue
+        for boundary in re.finditer(r"\s*[:：–—]|\s+", title):
+            prefix = title[:boundary.start()]
+            ids = roots.get(prefix)
+            if not ids or len(ids) != 1:
+                continue
+            root = next(iter(ids))
+            if root == child or info[root][1] > info[child][1]:
+                continue
+            tail = title[boundary.end():].strip()
+            if tail and (_SEQUEL.match(tail) or boundary[0].strip() or tail.startswith("- ")):
+                candidates[root, prefix].add(child)
+    # Prefer the earliest main series. Count every proposed descendant before
+    # attaching any child, so an oversized franchise cannot absorb a first batch.
+    groups = defaultdict(set)
+    for (root, _), children in candidates.items():
+        groups[root].update(children)
+    for root in sorted(groups, key=lambda uid: (info[uid][1], uid)):
+        chain = []
+        node = root
+        while node:
+            chain.append(node)
+            node = parents[node]
+        children = {c for c in groups[root] if not parents[c] and c not in chain}
+        weight = sum(sizes[c] for c in children)
+        if not children or sizes[chain[-1]] + weight > 20:
+            continue
+        for child in sorted(children):
+            db.execute("UPDATE work SET parent_wid=? WHERE wid=? AND parent_wid IS NULL",
+                       (root, child))
+            parents[child] = root
+        for node in chain:
+            sizes[node] += weight
+    result = validate_kb_series(db)
+    check(result.ok and result.max_closure <= 24)
+    return result
+
+
+def build(cache, root, curated=None, *, strict=False, foreign_aliases=None, aggregate_series=False):
     """离线构建并原子发布不可变 work_kb.db；strict=True 时在封存 meta 前强制校验发布门禁。"""
     with offline():
         root = Path(root)
@@ -453,6 +570,8 @@ def build(cache, root, curated=None, *, strict=False):
                 db.execute("PRAGMA defer_foreign_keys=ON")
                 read_facts(cache, db)
                 resolve = entities(db)
+                if foreign_aliases:
+                    _foreign_people(db, foreign_aliases)
                 relations(db, resolve)
                 inputs = sha256()
                 for (proof,) in db.execute("SELECT proof_id FROM proof ORDER BY proof_id"):
@@ -468,6 +587,8 @@ def build(cache, root, curated=None, *, strict=False):
                     from .m6_album import validate_publish
 
                     validate_publish(db)
+                if aggregate_series:
+                    aggregate_subseries(db)
                 db.executemany("INSERT INTO meta VALUES(?,?)", meta.items())
                 version = logical_digest(db)
                 db.execute("INSERT INTO meta VALUES(?,?)", ("kb_version", version))
