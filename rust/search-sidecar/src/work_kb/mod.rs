@@ -1108,3 +1108,4 @@ fn intent(q: &str) -> (String, Option<u8>) {
     }
     (q.into(), None)
 }
+pub mod compatibility;

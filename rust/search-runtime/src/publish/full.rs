@@ -1,0 +1,237 @@
+use super::*;
+impl PublishAuthority {
+    pub fn stage(
+        &self,
+        generation: String,
+        pair: &sync::InventoryPair,
+        policy: &Policy,
+        now: i64,
+    ) -> Result<Candidate> {
+        hit(Cut::Stage);
+        let base = self.active()?;
+        let position = Position {
+            generation,
+            logical_rev: LogicalRevision(0),
+            physical_rev: PhysicalRevision(0),
+            seq: -1,
+        };
+        let binding = sync::Binding {
+            kb_version: "none".into(),
+            bindings_digest: hash(&[]),
+            alias_version: "none".into(),
+        };
+        let cp = checked(Checkpoint::baseline(
+            pair,
+            policy,
+            position,
+            binding,
+            DeletionEpoch(0),
+            now,
+        ))?;
+        self.validate(&cp)?;
+        if let Some(m) = &base {
+            ensure(cp.proof.scope == self.shadow(m)?.proof.scope)?;
+        }
+        let c = self.seal(cp, base)?;
+        hit(Cut::Staged);
+        Ok(c)
+    }
+    fn seal(&self, cp: Checkpoint, base: Option<Manifest>) -> Result<Candidate> {
+        let raw = bytes(&(&cp, &base))?;
+        let sealed = hash(&raw);
+        self.save(&sealed, &raw, false)?;
+        Ok(Candidate { cp, base, sealed })
+    }
+    pub fn publish_full(
+        &mut self,
+        candidate: Candidate,
+        bundle: Option<(&CandidateVerifier<'_>, &Shard)>,
+    ) -> Result<Receipt> {
+        hit(Cut::Bundle);
+        let verified = if let Some((v, live)) = bundle {
+            let id = &live.envelope.identity;
+            let base = candidate.base.as_ref().ok_or(Invalid)?;
+            let s = &base.stamp;
+            ensure(
+                self.active()?.as_ref() == Some(base)
+                    && id.source_key == s.source_key
+                    && id.base_generation == s.generation
+                    && id.base_logical_revision == s.logical_revision
+                    && id.base_physical_revision == s.physical_revision
+                    && id.base_visible_seq == s.visible_seq
+                    && id.authorization_epoch == s.authorization_epoch
+                    && id.deletion_epoch == s.deletion_epoch
+                    && (s.kb_version == "none" || id.base_bindings_sha256 == s.bindings_digest)
+                    && id.policy_version == candidate.cp.policy_version
+                    && id.source_instance == s.source_instance
+                    && id.owner_fingerprint == s.owner_fingerprint,
+            )?;
+            let public = docs(&candidate.cp);
+            for member in live.tasks.iter().flat_map(|task| task.members()) {
+                ensure(public.contains(&member.doc))?;
+            }
+            let task = &live.envelope.task_digest;
+            let verified = checked(v.verify(task, live))?;
+            let bundle = Bundle {
+                manifest: verified.manifest.clone(),
+                path: v.root.join(task).canonicalize()?,
+            };
+            Some((bundle, verified, v.queue, live))
+        } else {
+            None
+        };
+        hit(Cut::Checked);
+        self.full(candidate, verified.as_ref().map(|v| v.0.clone()), || {
+            if let Some((_, proof, queue, live)) = verified {
+                checked(proof.recheck(queue, live))?;
+            }
+            Ok(())
+        })
+    }
+    /// Rebuild from a journal-confirmed historical shadow. Never reactivate
+    /// retired index files. Newer events and fences take precedence.
+    pub fn rollback(&mut self, historical: &Manifest, generation: String) -> Result<Receipt> {
+        hit(Cut::Rollback);
+        let p = self.intent(historical)?;
+        ensure(self.control.inspect(|l| l.receipt(&p))?? == Some(p.receipt()))?;
+        let mut cp = self.shadow(historical)?;
+        let current = self.checkpoint()?;
+        ensure(
+            cp.proof.scope == current.proof.scope
+                && cp.policy_digest == current.policy_digest
+                && cp.position.seq <= current.position.seq,
+        )?;
+        let kb = private(&self.root, historical)?.bundle;
+        if cp.position.seq != current.position.seq || cp.deletion_epoch != current.deletion_epoch {
+            cp = current;
+        }
+        cp.position.generation = generation;
+        hit(Cut::Replayed);
+        let c = self.seal(cp, self.active()?)?;
+        hit(Cut::Switch);
+        let r = self.full(c, kb, || Ok(()))?;
+        hit(Cut::Switched);
+        Ok(r)
+    }
+    pub(super) fn full(
+        &self,
+        c: Candidate,
+        bundle: Option<Bundle>,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<Receipt> {
+        ensure(load(&self.root, &c.sealed)? == bytes(&(&c.cp, &c.base))?)?;
+        hit(Cut::Catch);
+        let active = self.active()?;
+        let mut cp = c.cp;
+        let gen = cp.position.generation.clone();
+        let mut removed = BTreeSet::new();
+        let parent = active.as_ref().map(|m| m.stamp.generation.clone());
+        ensure(parent == c.base.as_ref().map(|m| m.stamp.generation.clone()))?;
+        if let Some(m) = &active {
+            let old = self.checkpoint()?;
+            ensure(old.proof.scope == cp.proof.scope && gen != m.stamp.generation)?;
+            if c.base != active {
+                // The live shadow already contains the full-key replay, including
+                // private deletions. Do not merge stale edges across policies.
+                ensure(cp.policy_digest == old.policy_digest)?;
+                cp = old.clone();
+            }
+            let ids: BTreeSet<_> = cp.rows.iter().map(|r| &r.identity).collect();
+            removed.extend(
+                old.rows
+                    .iter()
+                    .filter(|r| !ids.contains(&r.identity))
+                    .map(|r| r.identity.clone()),
+            );
+            cp.position.seq = old.position.seq;
+            cp.deletion_epoch = DeletionEpoch(
+                old.deletion_epoch
+                    .0
+                    .checked_add(u64::from(!removed.is_empty()))
+                    .ok_or(Invalid)?,
+            );
+        }
+        cp.position.generation = gen.clone();
+        cp.position.logical_rev = LogicalRevision(0);
+        cp.position.physical_rev = PhysicalRevision(next(
+            active.as_ref().map_or(0, |m| m.stamp.physical_revision.0),
+        )?);
+        cp.binding = match &bundle {
+            Some(b) => sync::Binding {
+                kb_version: b.manifest.kb_version.clone(),
+                bindings_digest: b.manifest.bindings_sha256.clone(),
+                alias_version: b.manifest.alias_version.clone(),
+            },
+            None => sync::Binding {
+                kb_version: "none".into(),
+                bindings_digest: hash(&[]),
+                alias_version: "none".into(),
+            },
+        };
+        self.validate(&cp)?;
+        hit(Cut::Caught);
+        let kb = bundle.as_ref().map(|b| b.mount(&self.root)).transpose()?;
+        checked(self.catalog.select_snapshot(kb.clone()))?;
+        let through = checked(cp.position.wire())?.0;
+        let rid = "0".repeat(32);
+        let begin = wire::Begin {
+            v: 1,
+            rid: rid.clone(),
+            budget_ms: 5000,
+            gen: gen.clone(),
+            parent: parent.clone(),
+            base_seq: through,
+            schema: self.schema.clone(),
+            owner: self.binding()?.owner_fingerprint,
+        };
+        ensure(checked(self.catalog.begin(begin))?.tx == gen)?;
+        let mut parts = vec![];
+        let mut counts = vec![0; 3];
+        let mut rows = docs(&cp);
+        for d in &mut rows {
+            counts[d.key.kind as usize] += 1;
+            project(&kb, d)?;
+        }
+        for (part, chunk) in rows.chunks(sync::MAX_DOCS).enumerate() {
+            let sha = checked(part_sha256(chunk))?;
+            let batch = wire::Batch {
+                v: 1,
+                rid: rid.clone(),
+                budget_ms: 5000,
+                tx: gen.clone(),
+                part: part as u64,
+                sha256: wire::hex(&sha),
+                rows: chunk.to_vec(),
+            };
+            ensure(checked(self.catalog.batch(batch))?.next_part == part as u64 + 1)?;
+            parts.push(sha);
+        }
+        let chain = chain_digest(&parts);
+        checked(self.catalog.verify_candidate(
+            &gen,
+            &chain,
+            &counts,
+            kb.as_ref().map(|h| h.identity()),
+        ))?;
+        recheck()?;
+        let body = Body::Publish {
+            tx: gen,
+            parent,
+            through,
+            counts,
+            digest: chain.clone(),
+        };
+        self.outbox(&cp, true)?;
+        self.publish(
+            &cp,
+            Private {
+                scope: cp.proof.clone(),
+                bundle,
+                batch: None,
+            },
+            body,
+            chain,
+            removed,
+        )
+    }
+}

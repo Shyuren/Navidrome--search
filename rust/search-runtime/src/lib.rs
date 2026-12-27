@@ -190,3 +190,7 @@ pub mod fence;
 pub mod isolation;
 pub mod journal;
 pub mod sync;
+
+pub mod publish;
+pub mod recovery;
+pub use search_sidecar;

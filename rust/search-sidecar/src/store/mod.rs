@@ -353,11 +353,15 @@ impl KbIdentity {
 
 impl WorkKbSnapshot {
     pub fn open(root: &Path, config: &WorkKbConfig) -> R<Self> {
-        use rusqlite::{Connection, OpenFlags};
-        let identity = config.identity.clone();
-        identity.validate()?;
         let snapshot =
             PathBuf::from(std::env::var_os("WORK_KB_SNAPSHOT_DIR").ok_or(Error::Invalid)?);
+        Self::open_at(root, &snapshot, config)
+    }
+    /// In-process bundle mount. Never mutate process-wide environment variables.
+    pub fn open_at(root: &Path, snapshot: &Path, config: &WorkKbConfig) -> R<Self> {
+        let identity = config.identity.clone();
+        identity.validate()?;
+        use rusqlite::{Connection, OpenFlags};
         let pointer: serde_json::Value =
             serde_json::from_slice(&fs::read(snapshot.join("CURRENT")).map_err(bad)?)
                 .map_err(bad)?;
@@ -431,7 +435,16 @@ impl WorkKbSnapshot {
         let series = db.prepare("SELECT parent_wid,wid FROM work WHERE parent_wid IS NOT NULL ORDER BY parent_wid,wid").map_err(bad)?
             .query_map([], |row| Ok(SeriesEdge { parent: row.get(0)?, child: row.get(1)? })).map_err(bad)?
             .collect::<Result<Vec<_>,_>>().map_err(bad)?;
-        let lookup = BindingLookup::open(&config.bindings, identity.clone())?;
+
+        let wal = PathBuf::from(format!("{}-wal", config.bindings.display()));
+        require(!wal.try_exists().map_err(bad)? || fs::metadata(wal).map_err(bad)?.len() == 0)?;
+        let private =
+            Connection::open_with_flags(&config.bindings, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(bad)?;
+        private
+            .execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")
+            .map_err(bad)?;
+        let lookup = BindingLookup::from_connections(private, db, identity.clone())?;
         let probe:Doc = serde_json::from_value(serde_json::json!({"key":{"kind":"song","id":"probe"},"library":"probe","instance":"probe","name":"probe","aliases":[],"genres":[],"version":"unknown","edges":[]})).map_err(bad)?;
         lookup.lookup(&probe)?;
         require(file_hash(&config.bindings)? == identity.bindings_digest)?;
@@ -712,6 +725,8 @@ struct Fence {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<String>,
     owner: String,
     schema: String,
     root: Node,
@@ -809,6 +824,7 @@ impl Lease {
     }
 }
 struct Inner {
+    next_publication: Option<String>,
     m: Manifest,
     dead: bool,
     stamp: String,
@@ -921,6 +937,7 @@ impl Catalog {
             f.sync_all().map_err(bad)?;
             (
                 Manifest {
+                    publication: None,
                     owner: owner.into(),
                     schema: schema.into(),
                     root: id,
@@ -957,6 +974,7 @@ impl Catalog {
             hook: Mutex::new(hook),
             warm: Default::default(),
             inner: Arc::new(Mutex::new(Inner {
+                next_publication: None,
                 m,
                 stamp,
                 dead: false,
@@ -1074,15 +1092,28 @@ impl Catalog {
         Ok(inode)
     }
     fn commit(&self, s: &mut Inner, m: Manifest) -> R<()> {
+        let switching = m.rev != s.m.rev;
         let path = self.root.join(format!(".tmp-{}", nonce()?));
         let file = File::create_new(&path).map_err(bad)?;
+        if switching {
+            boundary(Boundary::Temp);
+        }
         let result = (|| {
             let mut writer = std::io::BufWriter::new(file);
             serde_json::to_writer(&mut writer, &(json_hash(&m)?, &m)).map_err(bad)?;
             writer.flush().map_err(bad)?;
+            if switching {
+                boundary(Boundary::Flush);
+            }
             self.sync(writer.get_ref())?;
+            if switching {
+                boundary(Boundary::Sync);
+            }
             let stamp = file_hash(&path)?;
             fs::rename(&path, self.root.join("active.json")).map_err(bad)?;
+            if switching {
+                boundary(Boundary::Rename);
+            }
             s.dead = true;
             self.sync(&File::open(&self.root).map_err(bad)?)?;
             s.stamp = stamp;
@@ -1826,11 +1857,16 @@ impl Catalog {
         let pending = prepare(s.index.as_ref().ok_or(Error::Unready)?, d)?;
         m.seq = s.m.seq;
         if deleted.len() != s.deleted.len() {
+            boundary(Boundary::FenceStart);
             self.write_fences(&mut m, &deleted)?;
+            boundary(Boundary::FenceEnd);
         }
+        m.publication = s.next_publication.take();
         m.pending = Some(pending);
+        boundary(Boundary::Pending);
         self.commit(s, m)?;
         s.deleted = deleted;
+        boundary(Boundary::Durable);
         self.finish_delta(s)
     }
     // The durable intent includes the complete join closure. Recovery needs
@@ -1850,7 +1886,9 @@ impl Catalog {
             } else {
                 std::mem::take(&mut p.add)
             };
+            boundary(Boundary::Update);
             index::update(idx, rows, &p.context, &p.remove, Some(&tag))?;
+            boundary(Boundary::Updated);
         }
         index::sync_index(&path)?;
         if idx.reader().map_err(bad)?.searcher().num_docs() != p.count {
@@ -2243,7 +2281,9 @@ impl Store for Catalog {
             self.disk(t)?
         } else {
             let stage = Stage::new(&dir)?;
+            boundary(Boundary::Build);
             spool.build(&stage.path)?;
+            boundary(Boundary::Built);
             let path = stage.path.clone();
             staged = Some(stage);
             path
@@ -2313,11 +2353,13 @@ impl Store for Catalog {
         }
         t.state = State::Verified;
         t.intent = Some(r.clone());
+        boundary(Boundary::Verify);
         let checkpoint = self.commit(&mut s, m.clone());
         for stage in staged.iter_mut().chain(side.iter_mut()) {
             stage.registered = checkpoint.is_ok() || s.dead;
         }
         checkpoint?;
+        boundary(Boundary::Verified);
         let stamp = s.stamp.clone();
         let t = &m.gens[&r.tx];
         let path = self.disk(t)?;
@@ -2345,6 +2387,7 @@ impl Store for Catalog {
         if let Some(g) = &m.active {
             m.gens.get_mut(g).ok_or(Error::Corrupt)?.retired = true
         }
+        m.publication = s.next_publication.take();
         m.previous = m.active.replace(r.tx.clone());
         m.gens.get_mut(&r.tx).ok_or(Error::Corrupt)?.state = State::Published;
         if deleted.len() != s.deleted.len() {
@@ -2498,3 +2541,6 @@ mod tests {
         assert_eq!(result.hits[0].key.id, "song1");
     }
 }
+
+mod publication;
+pub use publication::*;
