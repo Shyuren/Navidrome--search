@@ -147,3 +147,28 @@ def test_series_runtime_and_closure(tmp_path):
             works = Runtime.work_ids_for_query(runtime, query, ticket=ticket)
             assert wid in works and set(works) == set(ids[:6])
         assert Runtime.work_ids_for_query(runtime, names[1], ticket=ticket) == (ids[1],)
+
+
+@pytest.mark.parametrize("count", [20, 21])
+def test_exact_series_cap(tmp_path, count):
+    rows = [dict(kind="work", id=f"anisongdb:anime:{n+1}", media="anime",
+                 name="Cloud Journey" + (f" OVA {n}" if n else "")) for n in range(count)]
+    facts.cache(tmp_path, rows)
+    build(tmp_path, tmp_path, strict=True, aggregate_series=True)
+    with closing(open_kb(tmp_path)) as db:
+        assert validate_kb_series(db).max_closure == (20 if count == 20 else 1)
+
+
+def test_foreign_rebuild_cli(tmp_path):
+    from scripts.m5 import rebuild_m7_kb as cli
+    from tests.m5.t31.test_anisong_ingest import inputs
+
+    args = inputs(tmp_path)
+    path = tmp_path / "foreign_aliases.json"
+    path.write_text(json.dumps({"artists": {"超级细胞": ["supercell"]}}))
+    flags = ["cache", "base-cache", "old-db", "parts", "output", "overrides"]
+    options = [part for key, value in zip(flags, args) for part in ("--" + key, str(value))]
+    cli.main(["build-kb", *options, "--foreign-aliases", str(path)])
+    assert verify_immutable_snapshot(args[4])["kb_version"]
+    with closing(open_kb(args[4])) as db:
+        assert match(db, Song("My Dearest", "超级细胞")).rid == RID

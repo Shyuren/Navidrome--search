@@ -505,3 +505,13 @@ def test_t33_authoritative_work_before_fallback(tmp_path, snapshot):
     for term in ("大话西游", "泰坦尼克号", "黑神话悟空", "拔剑神曲", "四海一家"):
         assert expander.plan(term, ("song",))
     assert ("Linkin Park", "artist") in expander.plan("林肯公园", ("artist",))
+
+
+def test_t33_ambiguous_theme_not_bound_to_catalog(tmp_path):
+    with closing(TantivySidecarBackend(make_settings(tmp_path, FakeSidecar(tmp_path)))) as backend:
+        session = Session(backend, "stage", "tx")
+        session.upsert_songs([SongProjection("s1", "Realize", album_id="a", library_id=1)])
+        session.reconcile()
+        with backend.db() as db:
+            doc = json.loads(db.execute("SELECT data FROM docs").fetchone()[0])
+            assert "高达SEED" not in doc["aliases"]

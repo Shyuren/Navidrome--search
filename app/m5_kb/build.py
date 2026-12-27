@@ -265,7 +265,6 @@ def _foreign_people(db, path):
         )
 
 
-
 def facts(db):
     for proof_id, raw in db.execute("SELECT proof_id,fact FROM proof ORDER BY proof_id"):
         proof = decode(raw.encode())
@@ -514,29 +513,48 @@ def aggregate_subseries(db):
             continue
         name = " ".join(raw.casefold().split())
         names.append((uid, name))
-        if media != "movie" and len(name) >= 5 and " " in name:
+        if media != "movie" and len(name) >= 4 and (
+            " " in name or re.search("[ぁ-ヿ一-鿿]", name) or len(name) >= 7
+        ):
             roots[name].add(uid)
-    candidates = defaultdict(set)
+    groups = defaultdict(set)
+    breadth = defaultdict(set)
+    root_lengths = {}
     for child, title in names:
-        if parents[child]:
-            continue
         for boundary in re.finditer(r"\s*[:：–—]|\s+", title):
             prefix = title[:boundary.start()]
             ids = roots.get(prefix)
             if not ids or len(ids) != 1:
                 continue
             root = next(iter(ids))
-            if root == child or info[root][1] > info[child][1]:
+            if root == child:
+                continue
+            breadth[root].add(child)
+            if parents[child] or (info[root][1] != 9999 and info[root][1] > info[child][1]):
                 continue
             tail = title[boundary.end():].strip()
             if tail and (_SEQUEL.match(tail) or boundary[0].strip() or tail.startswith("- ")):
-                candidates[root, prefix].add(child)
+                groups[root].add(child)
+                root_lengths[root] = min(root_lengths.get(root, len(prefix)), len(prefix))
     # Prefer the earliest main series. Count every proposed descendant before
     # attaching any child, so an oversized franchise cannot absorb a first batch.
-    groups = defaultdict(set)
-    for (root, _), children in candidates.items():
-        groups[root].update(children)
-    for root in sorted(groups, key=lambda uid: (info[uid][1], uid)):
+    def oversized(root):
+        seen = set()
+        todo = [root]
+        while todo:
+            uid = todo.pop()
+            if uid in seen:
+                continue
+            seen.add(uid)
+            if len(seen) > 20 or len(breadth.get(uid, ())) >= 20:
+                return True
+            todo.extend(graph.closures[uid][1:])
+            todo.extend(groups.get(uid, ()))
+        return False
+
+    for root in sorted(groups, key=lambda uid: (info[uid][1], root_lengths[uid], uid)):
+        if oversized(root):
+            continue
         chain = []
         node = root
         while node:
