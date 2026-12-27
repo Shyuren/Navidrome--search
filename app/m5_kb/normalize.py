@@ -193,10 +193,28 @@ def _fold_vowels(text):
     return re.sub(r"o[ou]|uu|ee", lambda m: m[0][0], text)
 
 
+# Recording-only equivalents (OpenCC JPVariants and common simplified forms).
+# Keep public norm keys byte-compatible with the sidecar.
+_JAPANESE_FORMS = str.maketrans(
+    "焰晓樱泽实惠龙剑乐梦声遥绘风飞归终爱泪苍蓝红莲华车证战机动响愿绝对无远边乡国学体传变气广岛读时见恋开",
+    "焔暁桜沢実恵竜剣楽夢声遥絵風飛帰終愛涙蒼藍紅蓮華車証戦機動響願絶対無遠辺郷国学体伝変気広島読時見恋開",
+)
+_JAPANESE_FORMS.update({
+    ord(zhconv.convert(chr(source), "zh-tw")): target
+    for source, target in _JAPANESE_FORMS.items()
+    if len(zhconv.convert(chr(source), "zh-tw")) == 1
+})
+
+
+@lru_cache(maxsize=8192)
+def japanese_form(text):
+    return text.translate(_JAPANESE_FORMS)
+
+
 @lru_cache(maxsize=8192)
 def romaji_keys(text):
     """录音匹配专用的分词、紧凑键。紧凑键不写入公开人物和作品别名表。"""
-    base = norm(text)
+    base = re.sub(r"(?<=[一-鿿])之(?=[一-鿿])", "の", japanese_form(norm(text)))
     reading = _reading(base) if JAPANESE.search(base) else base
     reading = " ".join(reading.replace("~", " ").split())
     folded = _fold_vowels(reading)

@@ -10,7 +10,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .normalize import JAPANESE, norm, romaji_keys
+from .normalize import JAPANESE, japanese_form, norm, romaji_keys
 
 
 @dataclass(frozen=True)
@@ -75,13 +75,14 @@ def _artist_names(raw):
     if not name or name in _UNKNOWN_ARTISTS:
         return []
     names = {norm(raw), name}
-    reading = re.search(r"\s*\([ぁ-ゖァ-ヺー][ぁ-ゖァ-ヺー・\s]*\)\s*$", lead)
+    reading = re.search(r"\s*\([一-鿿ぁ-ゖァ-ヺa-z][一-鿿ぁ-ゖァ-ヺー・a-z. '-]*\)\s*$", lead)
     if reading:
         primary = norm(lead[:reading.start()])
         if not primary or primary in _UNKNOWN_ARTISTS:
             return []
         names.add(primary)
         name = primary
+    names.add(japanese_form(name))
     if JAPANESE.search(name):
         name = romaji_keys(name)[0]
     # 只在双词全名内处理日式姓名次序和「島」的清浊读法，绝不按单个姓或名召回。
@@ -137,7 +138,7 @@ def _main_title(text):
 
 
 def _same_title(left, right):
-    if left == right:
+    if left == right or japanese_form(left).replace("之", "の") == japanese_form(right).replace("之", "の"):
         return True
     # 只跨文字体系音译，避免将不同汉字的同音歌或两个英文歌名折成同一首。
     if bool(JAPANESE.search(left)) == bool(JAPANESE.search(right)):
@@ -172,19 +173,25 @@ _NOTE_VARIANT = re.compile(
     r"orchestral?|symphonic|unplugged|remaster(?:ed)?|re[ -]?record(?:ed|ing)?|"
     r"off[\s_-]*vocals?)(?![a-z])"
 )
+_COLLAB = re.compile(r"\s*(?:\((?:with|feat\.?|ft\.?)\s+([^\[\]()]+)\)|"
+                     r"\[(?:with|feat\.?|ft\.?)\s+([^\[\]()]+)\])$")
+_KATA = re.compile(r"(?=[ァ-ヺー・ ]*[ァ-ヺ])[ァ-ヺー・ ]+")
 _HYPHEN = re.compile(r"(.+?)\s+-([^-]+)-")
 
 
 @lru_cache(maxsize=8192)
 def _title_parts(raw):
     text = unicodedata.normalize("NFKC", raw.translate(_WAVES)).casefold().strip()
-    if text.endswith(")") and not versions(raw, "unknown"):
-        while note := _NOTE.search(text):
-            if _NOTE_VARIANT.search(note[0]):
+    if versions(raw, "unknown"):
+        return norm(text), None
+    if text.endswith((")", "]")):
+        while note := _NOTE.search(text) or _COLLAB.search(text):
+            if _NOTE_VARIANT.search(note[0]) or (note.re is _COLLAB and not norm(note[1] or note[2])):
                 break
             text = text[:note.start()]
     if text.endswith("-") and (parts := _HYPHEN.fullmatch(text)):
-        return norm(parts[1]), norm(parts[2])
+        subtitle = parts[2].strip()
+        return norm(parts[1]), subtitle if _KATA.fullmatch(subtitle) else norm(subtitle)
     return norm(text), None
 
 
@@ -198,11 +205,22 @@ def _titles_match(local, stored):
     right, other = _title_parts(stored)
     if subtitle is None and other is None:
         return _aligned_title(left, right)
-    if not (left and right and subtitle and other and _same_title(left, right)):
+    if not (left and right and _same_title(left, right)):
         return False
+    if not (subtitle and other):
+        return bool(_KATA.fullmatch(subtitle or other or "") and left not in _GENERIC)
     if _same_title(subtitle, other):
         return True
-    return left == right == "ignited" and {subtitle, other} == {"イグナイテッド", "ignited"}
+    # A repeated Latin subtitle must echo the consonants of its kana reading.
+    kana = other if subtitle == left else subtitle if other == right else ""
+    if left != right or not _KATA.fullmatch(kana) or not re.fullmatch("[a-z]+", left):
+        return False
+
+    def consonants(word):
+        return re.sub(r"(.)\1+", r"\1", re.sub("[aeiou]", "", word))
+
+    key = consonants(left)
+    return len(key) >= 3 and key == consonants(romaji_keys(kana)[1])
 
 
 def candidates(db, s, rid, pid, artists):
@@ -276,6 +294,7 @@ def candidates(db, s, rid, pid, artists):
 
 
 VERSION_MARKERS = {
+    "arrangement": r"\bre[ -]?arrange(?:d|ment)?\b|\balbum mix\b|不插[电電]|重[录錄]|再録",
     "acoustic": r"\bacoustic\b|アコースティック|原声版|原聲版",
     "piano": r"\bpiano\b|ピアノ|钢琴|鋼琴",
     "live": r"\blive\b|现场|現場|ライブ|ライヴ",
@@ -283,7 +302,7 @@ VERSION_MARKERS = {
     "tv_size": r"\btv(?:\s*(?:size|ver(?:sion)?|edit)\b|\s*(?:サイズ|版)|\b)|テレビサイズ",
     "short": r"\bshort(?:\s*(?:ver(?:sion)?|edit|size))?\b|ショート|短版|短縮版|缩短版",
     "remix": r"\bremix\b|混音|リミックス",
-    "instrumental": r"\b(?:inst(?:rumental)?|off\s*vocals?|karaoke)\b|インスト|カラオケ|オフボーカル|伴奏|纯音乐|純音樂",
+    "instrumental": r"\b(?:inst(?:rumental)?|off\s*vocals?|karaoke)\b|インスト|カラオケ|オフボーカル|器[乐樂楽]版|伴奏|纯音乐|純音樂",
 }
 
 
