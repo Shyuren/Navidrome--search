@@ -1,0 +1,294 @@
+use super::{pool::StreamBody, Endpoint, Search};
+use crate::config::Mode;
+use axum::{
+    body::{Body, Bytes},
+    extract::Request,
+    http::{header::*, Method},
+};
+use http_body_util::BodyExt;
+use std::collections::HashMap;
+use tokio::time::{timeout_at, Instant};
+
+const LIMIT: usize = 65536;
+fn decode(raw: &str, form: bool) -> Result<String, u16> {
+    let mut bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = rest;
+        if byte == b'%' && bytes.len() >= 2 {
+            if let (Some(high), Some(low)) = (
+                (bytes[0] as char).to_digit(16),
+                (bytes[1] as char).to_digit(16),
+            ) {
+                decoded.push((high * 16 + low) as u8);
+                bytes = &bytes[2..];
+                continue;
+            }
+        }
+        decoded.push(if form && byte == b'+' { b' ' } else { byte });
+    }
+    String::from_utf8(decoded).map_err(|_| 400u16)
+}
+pub(super) fn path(raw: &str) -> String {
+    decode(raw, false).unwrap_or_default()
+}
+type Pairs = Vec<(String, String)>;
+
+pub(super) fn native_params(request: &Request) -> Option<Pairs> {
+    let params = pairs(request.uri().query().unwrap_or_default(), None).ok()?;
+    if params.iter().any(|(key, value)| {
+        matches!(key.as_str(), "callback" | "jsonp")
+            || key == "f" && value.eq_ignore_ascii_case("jsonp")
+    }) {
+        return None;
+    }
+    Some(params)
+}
+fn pairs(raw: &str, limit: Option<usize>) -> Result<Pairs, u16> {
+    let mut result = vec![];
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        if limit == Some(result.len()) {
+            return Err(400);
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        result.push((decode(key, true)?, decode(value, true)?));
+    }
+    Ok(result)
+}
+async fn read(request: &mut Request, strict: bool) -> Result<Option<Bytes>, u16> {
+    let mut data = Vec::new();
+    while let Some(frame) = request.body_mut().frame().await {
+        let Ok(chunk) = frame.map_err(|_| 400u16)?.into_data() else {
+            continue;
+        };
+        if chunk.len() > LIMIT - data.len() {
+            if strict {
+                return Err(400);
+            }
+            let remainder = std::mem::take(request.body_mut());
+            let tail = Body::new(StreamBody {
+                prefix: Some(chunk),
+                inner: remainder,
+                deadline: None,
+            });
+            *request.body_mut() = Body::new(StreamBody {
+                prefix: (!data.is_empty()).then(|| data.into()),
+                inner: tail,
+                deadline: None,
+            });
+            return Ok(None);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let data = Bytes::from(data);
+    *request.body_mut() = Body::from(data.clone());
+    Ok(Some(data))
+}
+
+fn merge<'a>(
+    params: &'a Pairs,
+    fields: &'a Pairs,
+    strict: bool,
+) -> Result<HashMap<&'a str, &'a str>, u16> {
+    let mut values = HashMap::new();
+    for location in [params, fields] {
+        let mut local = HashMap::new();
+        for (key, value) in location {
+            let key = key.as_str();
+            if key == "musicFolderId" {
+                continue;
+            }
+            let value = value.as_str();
+            let duplicate = local.insert(key, value);
+            if strict
+                && (duplicate.is_some_and(|old| old != value)
+                    || (matches!(
+                        key,
+                        "u" | "t" | "s" | "p" | "c" | "v" | "f" | "format" | "player"
+                    ) && values.get(key).is_some_and(|old| *old != value)))
+            {
+                return Err(400);
+            }
+        }
+        values.extend(local);
+    }
+    Ok(values)
+}
+
+fn library_ids(params: &Pairs, fields: &Pairs) -> Result<Vec<i32>, u16> {
+    let mut libraries = Vec::new();
+    let mut blank = false;
+    for (_, value) in params
+        .iter()
+        .chain(fields)
+        .filter(|(key, _)| key == "musicFolderId")
+    {
+        if value.is_empty() {
+            blank = true;
+            continue;
+        }
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(400);
+        }
+        let id = value.parse::<i32>().map_err(|_| 400u16)?;
+        if id == 0 {
+            return Err(400);
+        }
+        if !libraries.contains(&id) {
+            libraries.push(id);
+        }
+    }
+    if blank && !libraries.is_empty() {
+        return Err(400);
+    }
+    Ok(libraries)
+}
+
+pub(super) async fn classify(
+    request: &mut Request,
+    mode: Mode,
+    endpoint: Endpoint,
+    path: &str,
+    deadline: Instant,
+) -> Result<Option<Search>, u16> {
+    let strict = mode == Mode::Ids;
+    let headers = request.headers();
+    let post = request.method() == Method::POST;
+    let form =
+        post && headers.get(CONTENT_TYPE).is_some_and(|header| {
+            header
+                .as_bytes()
+                .split(|byte| *byte == b';')
+                .next()
+                .unwrap_or_default()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+        }) && (!strict
+            || (!headers.contains_key(CONTENT_ENCODING)
+                && headers.get_all(CONTENT_TYPE).iter().count() == 1));
+    let empty_allowed = endpoint != Endpoint::Search
+        && !headers.contains_key(CONTENT_TYPE)
+        && !headers.contains_key(CONTENT_ENCODING)
+        && !headers.contains_key(TRANSFER_ENCODING)
+        && headers
+            .get(CONTENT_LENGTH)
+            .is_none_or(|length| length == "0");
+    if !strict && request.method() != Method::GET && !form {
+        return Ok(None);
+    }
+    let body = if request.method() == Method::GET || request.method() == Method::HEAD {
+        Bytes::new()
+    } else {
+        let result = if strict {
+            timeout_at(deadline, read(request, true))
+                .await
+                .map_err(|_| 504u16)??
+        } else {
+            read(request, false).await?
+        };
+        let Some(data) = result else { return Ok(None) };
+        data
+    };
+    let raw = request.uri().query().unwrap_or_default();
+    if strict && path.len() + raw.len() > 8192 {
+        return Err(400);
+    }
+    let parsed: Result<_, u16> = (|| {
+        let params = pairs(raw, strict.then_some(128))?;
+        let fields = if form {
+            pairs(
+                std::str::from_utf8(&body).map_err(|_| 400u16)?,
+                strict.then(|| 128 - params.len()),
+            )?
+        } else {
+            vec![]
+        };
+        Ok((params, fields))
+    })();
+    let (params, fields) = match parsed {
+        Err(_) if !strict => return Ok(None),
+        other => other?,
+    };
+    let values = merge(&params, &fields, strict)?;
+    if !matches!(*request.method(), Method::GET | Method::POST)
+        || post && !(form || empty_allowed && body.is_empty())
+        || values.contains_key("callback")
+        || values.contains_key("jsonp")
+    {
+        return Ok(None);
+    }
+    let format = values.get("f").copied().unwrap_or("xml");
+    if format.eq_ignore_ascii_case("jsonp")
+        || strict && !format.eq_ignore_ascii_case("xml") && !format.eq_ignore_ascii_case("json")
+    {
+        return Ok(None);
+    }
+    let raw_term = values.get("query").copied().unwrap_or_default();
+    let mut term = raw_term.trim();
+    let mut libraries = vec![];
+    if strict {
+        term = term.trim_matches(['\'', '"']).trim();
+        let legacy = endpoint == Endpoint::Search;
+        let mut filtered = false;
+        for key in ["artist", "album", "title", "any"] {
+            if let Some(value) = values.get(key).filter(|value| !value.is_empty()) {
+                if value.chars().count() > 256 || legacy && key == "any" && !term.is_empty() {
+                    return Err(400);
+                }
+                filtered = true;
+            }
+        }
+        if term.chars().count() > 256 {
+            return Err(400);
+        }
+        let valid_number = |key: &str| {
+            values
+                .get(key)
+                .is_none_or(|value| value.trim().parse::<i64>().is_ok_and(|num| num >= 0))
+        };
+        if !valid_number("newerThan") {
+            return Err(400);
+        }
+        if term.is_empty() && !(legacy && (filtered || values.contains_key("newerThan"))) {
+            return Ok(None);
+        }
+        libraries = library_ids(&params, &fields)?;
+        let keys: &[&str] = if legacy {
+            &["offset", "count"]
+        } else {
+            &[
+                "songOffset",
+                "songCount",
+                "artistOffset",
+                "artistCount",
+                "albumOffset",
+                "albumCount",
+            ]
+        };
+        if !keys.iter().copied().all(valid_number) {
+            return Err(400);
+        }
+    } else {
+        if raw_term.chars().count() > 256 {
+            return Ok(None);
+        }
+        if let Some(inner) = term
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+        {
+            term = inner.trim();
+        }
+        if term.is_empty() || term.len() == 1 && term.as_bytes()[0].is_ascii_alphabetic() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Search {
+        endpoint,
+        mode,
+        term: term.to_owned(),
+        params,
+        form: fields,
+        libraries,
+        deadline,
+    }))
+}
