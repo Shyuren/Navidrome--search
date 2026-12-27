@@ -39,7 +39,12 @@ impl Checkpoint {
         }
         Ok(())
     }
-    pub(super) fn incremental(&self, s: Scan, policy: &Policy) -> Result<Self> {
+    pub(super) fn incremental(
+        &self,
+        s: Scan,
+        policy: &Policy,
+        suspected: &mut BTreeSet<Identity>,
+    ) -> Result<Self> {
         s.verify()?;
         if s.before != self.proof.scope {
             return Err(Error::Scope);
@@ -75,6 +80,17 @@ impl Checkpoint {
                 return Err(Error::Name);
             }
             merged.insert(slot, r);
+        }
+        // Each touched physical key supplies all its library memberships.
+        // A missing slot requires independent proof before it can be fenced.
+        let touched: BTreeSet<_> = seen.iter().map(|(_, key)| key).collect();
+        for (slot, old) in &merged {
+            if touched.contains(&slot.1) && !seen.contains(slot) {
+                suspected.insert(old.identity.clone());
+            }
+        }
+        if !suspected.is_empty() {
+            return Err(Error::Inventory);
         }
         new.rows = merged.into_values().collect();
         new.rows.sort_by(|a, b| a.identity.cmp(&b.identity));

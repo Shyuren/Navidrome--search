@@ -373,3 +373,41 @@ fn s02_six_stages() {
         }
     }
 }
+
+#[test]
+fn wal_lookback_compares_utc_nanoseconds() {
+    let dir = Temp::new("wal-offsets");
+    let mut src = Fixture::create(&dir);
+    for (id, time) in [
+        ("before", "2026-01-01T06:59:57-05:00"),
+        ("edge", "2026-01-01T06:59:58-05:00"),
+        ("nano", "2026-01-01 19:59:58.000000001+08:00"),
+        ("early", "2026-01-01 19:59:57.999999999+08:00"),
+        ("high", "2026-01-01T12:05:00Z"),
+    ] {
+        src.projection.write(&row(Kind::Song, id));
+        src.projection
+            .db
+            .query("UPDATE media_file SET updated_at=? WHERE id=?", &[time, id])
+            .unwrap();
+    }
+    let (cp, _) = setup(&mut src, &policy());
+    assert_eq!(cp.updated_at, timestamp("2026-01-01T12:05:00Z").unwrap());
+    let lower = cp.lower().unwrap();
+    let mut read = |lo| {
+        src.scan(Some(lo))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| (r.doc.key.id, r.updated_at))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut expected = BTreeMap::from([
+        ("edge".into(), lower),
+        ("nano".into(), lower + 1),
+        ("high".into(), cp.updated_at),
+    ]);
+    assert_eq!(read(lower), expected);
+    expected.remove("edge");
+    assert_eq!(read(lower + 1), expected);
+}

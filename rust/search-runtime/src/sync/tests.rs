@@ -236,7 +236,9 @@ fn ten_thousand_polls() {
     for n in 0..10_000 {
         if n % 100 == 0 {
             let mut drift = source_tests::pages("drift");
+            drift.api.at_watermark(cp.updated_at);
             assert_eq!(db.poll(&cp, &mut drift, &p, n as i64), Err(Error::Drift));
+            assert_eq!(drift.api.request_count(), 4);
             assert_eq!(db.current().unwrap(), cp);
         }
         let mode = n % 10;

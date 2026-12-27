@@ -239,9 +239,11 @@ pub fn timestamp(s: &str) -> Result<i64> {
         .and_then(|n| n.checked_add(ns))
         .ok_or(Error::Invalid)
 }
-fn lower_text(ns: i64, sep: char) -> String {
-    let t = ns.div_euclid(SECOND);
-    let date = t.div_euclid(86400);
+// A local timestamp may trail UTC by up to 23:59. Seek by the
+// previous date alone so both separators and all offsets are covered.
+// The index order is only a paging cursor, never a visibility test.
+fn earliest_date(ns: i64) -> String {
+    let date = ns.div_euclid(SECOND).div_euclid(86400) - 1;
     let mut y = 1970 + date.div_euclid(365);
     while days(y, 1, 1) > date {
         y -= 1
@@ -250,13 +252,7 @@ fn lower_text(ns: i64, sep: char) -> String {
         y += 1
     }
     let m = (1..=12).rev().find(|m| days(y, *m, 1) <= date).unwrap_or(1);
-    format!(
-        "{y:04}-{m:02}-{:02}{sep}{:02}:{:02}:{:02}",
-        date - days(y, m, 1) + 1,
-        t.div_euclid(3600).rem_euclid(24),
-        t.div_euclid(60).rem_euclid(60),
-        t.rem_euclid(60)
-    )
+    format!("{y:04}-{m:02}-{:02}", date - days(y, m, 1) + 1)
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -369,15 +365,8 @@ impl<P: WalProjection> Source for WalSource<P> {
             )?;
             let upper = &bounds[0][1];
             timestamp(upper)?;
-            let sep = upper.as_bytes()[10];
-            let first = &bounds[0][0];
-            timestamp(first)?;
-            if first.as_bytes()[10] != sep {
-                return Err(Error::Invalid);
-            }
-            let mut cursor = lower
-                .map(|lo| lower_text(lo, sep as char))
-                .unwrap_or_default();
+            timestamp(&bounds[0][0])?;
+            let mut cursor = lower.map(earliest_date).unwrap_or_default();
             let mut id = String::new();
             let mut seen = BTreeSet::new();
             let sql = format!(
@@ -392,7 +381,7 @@ impl<P: WalProjection> Source for WalSource<P> {
                     cursor.clone_from(&r[0]);
                     id.clone_from(&r[1]);
                     let stamp = timestamp(&cursor)?;
-                    if cursor.as_bytes()[10] != sep || !seen.insert(id.clone()) {
+                    if !seen.insert(id.clone()) {
                         return Err(Error::Drift);
                     }
                     if lower.is_some_and(|lo| stamp < lo) {

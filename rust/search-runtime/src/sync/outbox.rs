@@ -147,10 +147,21 @@ impl Outbox {
         {
             return Err(Error::InventoryDue);
         }
-        self.stage(old, policy, |scan, _| {
+        self.stage(old, policy, |scan, removed| {
             let s = source.scan(Some(old.lower()?))?;
             *scan = s.scan.clone();
-            old.incremental(s, policy)
+            let mut suspected = BTreeSet::new();
+            let result = old.incremental(s, policy, &mut suspected);
+            if suspected.is_empty() {
+                return result;
+            }
+            let pair = InventoryPair::read(source, policy)?;
+            if pair.removed(old)? != suspected {
+                return Err(Error::Inventory);
+            }
+            *scan = pair.first.proof.scan.clone();
+            *removed = suspected;
+            Err(Error::Limit("partial_library"))
         })
     }
     /// This independent entry always performs two full enumerations. The full
@@ -228,8 +239,12 @@ impl Outbox {
                     Error::Limit(reason) => reason,
                     _ => return Err(e),
                 };
-                let disabled = matches!(reason, "isolation" | "scope" | "partial_library")
-                    || !removed.is_empty();
+                // WAL can hit the closure cap before classification. Until a
+                // rebuild, unexamined rows may include an isolation change.
+                let disabled = matches!(
+                    reason,
+                    "isolation" | "scope" | "partial_library" | "closure"
+                ) || !removed.is_empty();
                 self.freeze(old, reason, disabled, &removed)?;
                 return Err(Error::CandidateRequired(Box::new(CandidateRequired {
                     reason,

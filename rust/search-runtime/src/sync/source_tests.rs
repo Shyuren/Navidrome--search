@@ -221,3 +221,63 @@ fn m6_requires_exact_manual_and_native_sets() {
     src.0[1].doc.name = "Example secret:mnopqr".into();
     assert!(matches!(db.poll(&cp,&mut src,&p,1),Err(Error::CandidateRequired(c)) if c.disabled));
 }
+
+impl Pages {
+    pub(super) fn at_watermark(&mut self, watermark: i64) {
+        for r in &mut self.rows {
+            r.updated_at = watermark;
+        }
+    }
+
+    pub(super) fn request_count(&self) -> usize {
+        self.calls
+    }
+}
+
+#[test]
+fn poll_partial_library_removal_with_survivor_update() {
+    let p = policy();
+    let a = row(Kind::Song, "shared");
+    let mut b = a.clone();
+    b.doc.library = "2".into();
+    let mut src = Fake(vec![a.clone(), b]);
+    let (cp, db) = setup(&mut src, &p);
+    src.0.remove(0);
+    src.0[0].doc.name = "updated".into();
+    src.0[0].updated_at += SECOND;
+    assert!(matches!(db.poll(&cp, &mut src, &p, 1),
+        Err(Error::CandidateRequired(c)) if c.disabled && c.reason == "partial_library"));
+    assert_eq!(db.fences().unwrap(), BTreeSet::from([Identity::of(&a.doc)]));
+    assert!(db.current().unwrap().disabled);
+    assert!(db.pending().unwrap().is_none());
+}
+
+#[test]
+fn quarantine_with_closure_overflow_disables_generation() {
+    let p = policy();
+    let mut src = Fake(vec![row(Kind::Song, "existing")]);
+    let (cp, db) = setup(&mut src, &p);
+    src.0[0].doc.name = "X\u{92}Y".into();
+    src.0
+        .extend((0..10_000).map(|i| row(Kind::Song, &i.to_string())));
+    src.0.swap(0, 10_000);
+    assert!(matches!(db.poll(&cp, &mut src, &p, 1),
+        Err(Error::CandidateRequired(c)) if c.disabled && c.reason == "closure"));
+    assert!(db.current().unwrap().disabled);
+    assert!(db.fence_count().unwrap() > 0);
+    assert!(db.fenced(&cp.rows[0].identity).unwrap());
+    assert!(db.pending().unwrap().is_none());
+}
+
+#[test]
+fn inventory_gate_uses_elapsed_utc_seconds() {
+    let seconds = |s| timestamp(s).unwrap().div_euclid(SECOND);
+    let p = policy();
+    let mut src = Fake(vec![row(Kind::Song, "s")]);
+    let mut cp = base(&InventoryPair::read(&mut src, &p).unwrap(), &p);
+    cp.last_full_inventory_at = seconds("2026-01-01T07:05:00-05:00");
+    let db = Outbox::open(":memory:".as_ref(), &cp).unwrap();
+    let due = seconds("2026-01-04 20:05:00+08:00");
+    assert_eq!(db.poll(&cp, &mut src, &p, due), Err(Error::InventoryDue));
+    assert!(db.poll(&cp, &mut src, &p, due - 1).is_ok());
+}
