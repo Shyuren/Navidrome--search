@@ -32,6 +32,16 @@ impl WorkKbDiversityPolicy {
             <= Self::MAX_LIMIT
     }
 
+    // Accept opaque local IDs and namespaced IDs with nonempty components.
+    // The final component must not be a zero placeholder (including nil UUIDs).
+    fn valid_rid(rid: &str) -> bool {
+        let mut parts = rid.rsplit(':');
+        let id = parts.next().unwrap_or_default();
+        id.bytes().any(|b| !matches!(b, b'0' | b'-'))
+            && parts.all(|part| !part.is_empty())
+            && !rid.chars().any(|c| c.is_whitespace() || c.is_control())
+    }
+
     /// Input is the full ranked stream of (canonical rid, is_insert).
     /// Return indices into that stream. Paginate only after interleaving.
     pub fn page(&self, ranked: &[(&str, bool)], offset: usize, limit: usize) -> Option<Vec<usize>> {
@@ -41,7 +51,7 @@ impl WorkKbDiversityPolicy {
         let mut counts = HashMap::new();
         let mut passes = Vec::new();
         for (index, &(rid, insert)) in ranked.iter().enumerate() {
-            if rid.is_empty() {
+            if !Self::valid_rid(rid) {
                 return None;
             }
             let pass = counts.entry(rid).or_insert(0);
@@ -103,5 +113,53 @@ mod tests {
         assert_eq!(p.page(&rows, 0, 80).unwrap().len(), 80);
         assert_eq!(p.page(&rows, 0, 201).unwrap().len(), 200);
         assert_eq!(p.page(&rows, 200, 201).unwrap(), [200]);
+    }
+
+    #[test]
+    fn rejects_whitespace_and_controls_even_outside_page() {
+        let p = WorkKbDiversityPolicy::default();
+        for rid in [
+            "",
+            "   ",
+            "\0",
+            " a",
+            "a ",
+            "a b",
+            "a\nb",
+            "a\r",
+            "\ta",
+            "a\u{2003}b",
+            "a\u{7f}",
+        ] {
+            assert_eq!(p.page(&[("a", false), (rid, true)], 0, 1), None, "{rid:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_components_and_zero_placeholders() {
+        let p = WorkKbDiversityPolicy::default();
+        for rid in [
+            "prefix:",
+            ":id",
+            "a::id",
+            "0",
+            "prefix:000",
+            "anisongdb:recording:0",
+            "mb:recording:00000000-0000-0000-0000-000000000000",
+        ] {
+            assert_eq!(p.page(&[(rid, false)], 0, 1), None, "{rid:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_work_kb_recordings() {
+        let rows = [
+            ("anisongdb:recording:5414", false),
+            ("mb:recording:f3f2c5ae-10de-4c6f-b56d-0e4c716ec014", true),
+        ];
+        assert_eq!(
+            WorkKbDiversityPolicy::default().page(&rows, 0, 2),
+            Some(vec![0, 1])
+        );
     }
 }

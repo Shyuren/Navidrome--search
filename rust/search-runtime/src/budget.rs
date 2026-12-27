@@ -23,6 +23,10 @@ impl Default for QueryBudget {
     }
 }
 
+fn capped_deadline(now: Instant, duration: Duration, cap: Instant) -> Instant {
+    now.checked_add(duration).unwrap_or(cap).min(cap)
+}
+
 impl QueryBudget {
     pub const SOFT: Duration = Duration::from_millis(60);
     pub const HARD: Duration = Duration::from_millis(100);
@@ -45,10 +49,10 @@ impl QueryBudget {
         self.start + Self::HARD
     }
     pub fn rank_deadline(&self, now: Instant) -> Instant {
-        (now + Self::RANK).min(self.hard_deadline())
+        capped_deadline(now, Self::RANK, self.hard_deadline())
     }
     pub fn expand_deadline(&self, now: Instant) -> Instant {
-        (now + Self::EXPAND).min(self.hard_deadline() - Self::RESERVE_MAIN)
+        capped_deadline(now, Self::EXPAND, self.hard_deadline() - Self::RESERVE_MAIN)
     }
     pub fn check(&self, now: Instant) -> Result<(), SearchError> {
         if self.is_cancelled() {
@@ -78,5 +82,33 @@ mod tests {
         assert_eq!(b.check(ms(100)), Err(SearchError::Deadline));
         b.clone().cancel();
         assert_eq!(b.check(ms(1)), Err(SearchError::Cancelled));
+    }
+
+    #[test]
+    fn maximum_duration_respects_cap() {
+        let b = QueryBudget::default();
+        let cap = b.hard_deadline();
+        assert_eq!(capped_deadline(b.start, Duration::MAX, cap), cap);
+        assert_eq!(b.rank_deadline(cap), cap);
+        assert_eq!(b.expand_deadline(cap), cap - QueryBudget::RESERVE_MAIN);
+    }
+
+    #[test]
+    fn extreme_instant_preserves_main_reserve() {
+        let b = QueryBudget::default();
+        // Find the platform's last reachable instant to within one millisecond.
+        let mut now = b.start;
+        let mut step = Duration::MAX;
+        while step >= Duration::from_micros(500) {
+            if let Some(next) = now.checked_add(step) {
+                now = next;
+            }
+            step /= 2;
+        }
+        assert_eq!(b.rank_deadline(now), b.hard_deadline());
+        assert_eq!(
+            b.expand_deadline(now),
+            b.hard_deadline() - QueryBudget::RESERVE_MAIN
+        );
     }
 }
