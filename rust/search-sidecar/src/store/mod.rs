@@ -106,7 +106,9 @@ impl Stage {
 }
 impl Drop for Stage {
     fn drop(&mut self) {
-        if !self.registered && node(&self.path, true) == Ok(self.inode) {
+        // An injected process death must leave even unregistered stages on disk.
+        if !std::thread::panicking() && !self.registered && node(&self.path, true) == Ok(self.inode)
+        {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
@@ -1076,6 +1078,7 @@ impl Catalog {
         let result = (|| {
             file.write_all(data).map_err(bad)?;
             self.sync(&file)?;
+            boundary(Boundary::FileSynced);
             move_new(&tmp, path)
         })();
         if result.is_err() && node(&tmp, false) == Ok(inode) {
@@ -2155,6 +2158,7 @@ impl Store for Catalog {
             },
         );
         self.commit(&mut s, m)?;
+        boundary(Boundary::BeginSaved);
         self.dir(&s.m.gens[&reply.tx])?;
         Ok(reply)
     }
@@ -2196,6 +2200,7 @@ impl Store for Catalog {
             require(dir.join(&name).symlink_metadata().is_err())?;
             let bytes = canonical(&r.rows)?;
             let inode = self.write(&dir.join(&stage), &bytes)?;
+            boundary(Boundary::PartSaved);
             let companion = if t.kb.is_some() {
                 let name = nonce()?;
                 let path = dir.join(&name);
@@ -2221,7 +2226,9 @@ impl Store for Catalog {
                 refs: vec![],
             });
             self.commit(&mut s, m)?;
+            boundary(Boundary::PartRegistered);
             self.finish_move(&dir, &stage, &name, inode, false)?;
+            boundary(Boundary::PartMoved);
         }
         Ok(BatchReply {
             v: 1,

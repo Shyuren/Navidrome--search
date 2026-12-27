@@ -37,6 +37,9 @@ pub(crate) enum Cut {
     Checked,
     Catch,
     Caught,
+    SourceSaved,
+    IntentSynced,
+    IntentSaved,
     Private,
     Written,
     Intent,
@@ -61,6 +64,7 @@ pub(crate) fn hit(_point: Cut) {
     #[cfg(test)]
     if CUT.get() == Some(_point) {
         CUT.set(None);
+        tests::capture();
         std::panic::resume_unwind(Box::new(_point));
     }
 }
@@ -337,6 +341,9 @@ impl PublishAuthority {
         }
         file.write_all(last)?;
         file.sync_all()?;
+        if intent {
+            hit(Cut::IntentSynced);
+        }
         fs::rename(tmp, self.root.join(name))?;
         File::open(&self.root)?.sync_all()?;
         Ok(())
@@ -376,6 +383,7 @@ impl PublishAuthority {
             chain_digest,
         };
         self.save(&target.source_digest, &bytes(&src)?, false)?;
+        hit(Cut::SourceSaved);
         self.save(&target.shadow_digest, &bytes(cp)?, false)?;
         hit(Cut::Written);
         let p = PublishIntent {
@@ -386,6 +394,7 @@ impl PublishAuthority {
         };
         hit(Cut::Intent);
         self.save(&format!("intent-{}", digest(&p.target)?), &bytes(&p)?, true)?;
+        hit(Cut::IntentSaved);
         if let Some(batch) = src.batch {
             self.save(&format!("batch-{batch}"), &bytes(&p.target)?, false)?;
         }

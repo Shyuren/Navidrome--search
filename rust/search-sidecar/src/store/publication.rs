@@ -76,6 +76,11 @@ impl Catalog {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boundary {
+    BeginSaved,
+    FileSynced,
+    PartSaved,
+    PartRegistered,
+    PartMoved,
     Temp,
     Flush,
     Sync,
@@ -94,11 +99,19 @@ pub enum Boundary {
 thread_local! {static CUT:std::cell::Cell<Option<Boundary>>=const{std::cell::Cell::new(None)};}
 #[doc(hidden)]
 pub fn cut_at(point: Option<Boundary>) {
+    cut_with_observer(point, || {});
+}
+thread_local! {static OBSERVE: std::cell::Cell<fn()> = const { std::cell::Cell::new(|| {}) };}
+/// Snapshot disk before unwinding any writer or transaction guard.
+#[doc(hidden)]
+pub fn cut_with_observer(point: Option<Boundary>, observe: fn()) {
+    OBSERVE.set(observe);
     CUT.set(point)
 }
 pub(super) fn boundary(point: Boundary) {
     if CUT.get() == Some(point) {
         CUT.set(None);
+        OBSERVE.replace(|| {})();
         std::panic::resume_unwind(Box::new(point));
     }
 }

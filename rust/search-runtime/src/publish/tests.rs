@@ -1,10 +1,12 @@
 use super::*;
 use crate::isolation::Record;
-use search_sidecar::store::{cut_at, Boundary};
+use search_sidecar::store::{cut_with_observer, Boundary};
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     time::Instant,
 };
+mod fingerprint;
+pub(super) use fingerprint::capture;
 struct Temp(PathBuf);
 impl Temp {
     fn new(seed: usize) -> Self {
@@ -111,8 +113,19 @@ impl sync::Source for Source {
     }
 }
 fn verify(w: &PublishAuthority, g: &str, r: u64, l: u64, q: u64, d: u64) {
+    verify_snapshot(w, g, r, l, q, d, None);
+}
+fn verify_snapshot(
+    w: &PublishAuthority,
+    g: &str,
+    r: u64,
+    l: u64,
+    q: u64,
+    d: u64,
+    kb: Option<&SnapshotBundle>,
+) {
     let budget = Budget::default();
-    let lease = w.acquire(false, &budget).unwrap();
+    let lease = w.acquire(kb.is_some(), &budget).unwrap();
     let s = lease.session().stamp();
     assert_eq!(
         (
@@ -124,9 +137,15 @@ fn verify(w: &PublishAuthority, g: &str, r: u64, l: u64, q: u64, d: u64) {
         ),
         (g, r, l, q, d)
     );
-    assert_eq!(s.kb_version, "none");
-    assert_eq!(s.bindings_digest, hash(&[]));
-    assert_eq!(s.alias_version, "none");
+    if let Some(kb) = kb {
+        assert_eq!(s.kb_version, kb.kb_version);
+        assert_eq!(s.bindings_digest, kb.bindings_sha256);
+        assert_eq!(s.alias_version, kb.alias_version);
+    } else {
+        assert_eq!(s.kb_version, "none");
+        assert_eq!(s.bindings_digest, hash(&[]));
+        assert_eq!(s.alias_version, "none");
+    }
     assert_eq!(s, w.active().unwrap().unwrap().stamp);
     let result = lease
         .session()
@@ -202,71 +221,254 @@ fn runtime(point: Cut, f: impl FnOnce()) {
     crash(point, f);
 }
 fn disk(point: Boundary, f: impl FnOnce()) {
-    cut_at(Some(point));
+    cut_with_observer(Some(point), capture);
     crash(point, f);
 }
-fn trial(seed: usize, point: usize) {
-    let dir = self::Temp::new(seed);
-    let mut w = dir.open(true);
-    let mut src = Source::new(&w, seed);
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    Runtime(Cut),
+    Store(Boundary),
+}
+impl Fault {
+    fn inject(self, f: impl FnOnce()) {
+        match self {
+            Self::Runtime(p) => runtime(p, f),
+            Self::Store(p) => disk(p, f),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+enum Case {
+    Initial(Fault),
+    BundleAt(Cut),
+    Delete(Fault),
+    Back(Fault),
+    CatchUp(Cut),
+    Restart(Fault, Fault),
+    Abort,
+    Retry,
+}
+fn cases() -> Vec<Case> {
     use super::Cut::*;
     use Boundary::*;
-    let early = [
-        Stage, Staged, Bundle, Checked, Catch, Caught, Private, Written, Intent, Writing, Synced,
-        Prepared, Receipt, Received,
-    ];
-    let build = [Build, Built, Verify, Verified, Temp, Flush, Sync, Rename];
-    let delta = [FenceStart, FenceEnd, Pending, Durable, Update, Updated];
-    let mut rollback = false;
-    if matches!(point, 2 | 3) {
-        return bundle_trial(&dir, w, src, early[point]);
-    }
-    if point < 14 {
-        runtime(early[point], || src.full(&mut w, "g"));
-    } else if point < 22 {
-        disk(build[point - 14], || src.full(&mut w, "g"));
-    } else {
-        src.full(&mut w, "g");
-        let old = w.active().unwrap().unwrap();
-        match point {
-            22..=27 => disk(delta[point - 22], || src.delete(&mut w)),
-            28..=29 => runtime([Ack, Acked][point - 28], || src.delete(&mut w)),
-            30..=33 => {
-                src.delete(&mut w);
-                runtime([Rollback, Replayed, Switch, Switched][point - 30], || {
-                    w.rollback(&old, "back".into()).unwrap();
-                });
-                rollback = point == 33;
-            }
-            34..=36 => {
-                runtime(Receipt, || src.delete(&mut w));
-                drop(w);
-                runtime([Recover, Reconcile, Recovered][point - 34], || {
-                    dir.open(false);
-                });
-                w = dir.open(false);
-            }
-            _ => unreachable!(),
+    use Case::*;
+    use Fault::*;
+    let mut cases = vec![Abort, Retry];
+    cases.extend(
+        [
+            Stage,
+            Staged,
+            Catch,
+            Caught,
+            Private,
+            SourceSaved,
+            Written,
+            Intent,
+            Writing,
+            IntentSynced,
+            Synced,
+            Prepared,
+            Receipt,
+            Received,
+        ]
+        .map(|p| Initial(Runtime(p))),
+    );
+    cases.extend(
+        [
+            BeginSaved,
+            FileSynced,
+            PartSaved,
+            PartRegistered,
+            PartMoved,
+            Build,
+            Built,
+            Verify,
+            Verified,
+            Temp,
+            Flush,
+            Sync,
+            Rename,
+        ]
+        .map(|p| Initial(Store(p))),
+    );
+    cases.extend([Bundle, Checked, SourceSaved, Receipt].map(BundleAt));
+    cases.extend(
+        [
+            FenceStart, FenceEnd, Pending, Durable, Update, Updated, Temp, Flush, Rename,
+        ]
+        .map(|p| Delete(Store(p))),
+    );
+    cases.extend(
+        [
+            Private,
+            SourceSaved,
+            Written,
+            Writing,
+            IntentSynced,
+            IntentSaved,
+            Synced,
+            Prepared,
+            Ack,
+            Acked,
+        ]
+        .map(|p| Delete(Runtime(p))),
+    );
+    cases.extend(
+        [
+            Rollback, Replayed, Switch, Private, Written, Writing, Synced, Prepared, Switched,
+        ]
+        .map(|p| Back(Runtime(p))),
+    );
+    cases.extend([PartMoved, Built, Verified, Temp, Flush, Rename].map(|p| Back(Store(p))));
+    cases.extend([Written, Prepared, Received].map(CatchUp));
+    cases.extend(
+        [Recover, Reconcile, Recovered, Acked].map(|p| Restart(Runtime(Receipt), Runtime(p))),
+    );
+    cases.extend([Updated, Flush, Rename].map(|p| Restart(Store(Durable), Store(p))));
+    cases
+}
+fn trial(seed: usize, case: Case) {
+    use Case::*;
+    use Fault::*;
+    let dir = Temp::new(seed);
+    fingerprint::watch(&dir.0);
+    let mut w = dir.open(true);
+    let mut src = Source::new(&w, seed);
+    match case {
+        BundleAt(p) => return bundle_trial(&dir, w, src, p),
+        Abort => {
+            runtime(Cut::Prepared, || src.full(&mut w, "never"));
+            w.control.revoke().unwrap();
+            drop(w);
+            runtime(Cut::Recovered, || {
+                dir.open(false);
+            });
+            w = dir.open(false);
+            assert!(w.control.pending().unwrap().is_none());
+            assert!(w.active().unwrap().is_none());
+            src.0.authorization_epoch = AuthEpoch(1);
+            src.full(&mut w, "fresh");
+            verify(&w, "fresh", 1, 0, 0, 0);
+            return;
         }
+        Initial(f) => {
+            f.inject(|| src.full(&mut w, "g"));
+            drop(w);
+            if matches!(
+                f,
+                Store(Boundary::Build | Boundary::Built | Boundary::Verify)
+            ) {
+                let stage = dir
+                    .0
+                    .join("index/generations/g")
+                    .read_dir()
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.is_dir())
+                    .expect("stage lost during unwind");
+                if !matches!(f, Store(Boundary::Build)) {
+                    assert!(stage.join("meta.json").is_file());
+                }
+            }
+            w = dir.open(false);
+            if !matches!(
+                f,
+                Runtime(Cut::Prepared | Cut::Receipt | Cut::Received)
+                    | Store(
+                        Boundary::Build
+                            | Boundary::Built
+                            | Boundary::Verify
+                            | Boundary::Verified
+                            | Boundary::Temp
+                            | Boundary::Flush
+                            | Boundary::Sync
+                            | Boundary::Rename
+                    )
+            ) {
+                assert!(w.active().unwrap().is_none());
+                src.full(&mut w, "g");
+            }
+            verify(&w, "g", 1, 0, 0, 0);
+            src.delete(&mut w);
+            verify(&w, "g", 2, 1, 1, 1);
+            return;
+        }
+        _ => src.full(&mut w, "g"),
+    }
+    let old = w.active().unwrap().unwrap();
+    let mut expected = ("g", 2, 1);
+    let mut retry = None;
+    match case {
+        Delete(f) => f.inject(|| src.delete(&mut w)),
+        Back(f) => {
+            src.delete(&mut w);
+            f.inject(|| {
+                w.rollback(&old, "back".into()).unwrap();
+            });
+            if !matches!(
+                f,
+                Runtime(
+                    Cut::Rollback
+                        | Cut::Replayed
+                        | Cut::Switch
+                        | Cut::Private
+                        | Cut::Written
+                        | Cut::Writing
+                        | Cut::Synced
+                ) | Store(Boundary::PartMoved)
+            ) {
+                expected = ("back", 3, 0);
+            }
+        }
+        CatchUp(p) => {
+            let candidate = src.stage(&w, "child");
+            src.delete(&mut w);
+            runtime(p, || {
+                w.publish_full(candidate, None).unwrap();
+            });
+            if p != Cut::Written {
+                expected = ("child", 3, 0);
+            }
+        }
+        Restart(first, second) => {
+            first.inject(|| src.delete(&mut w));
+            drop(w);
+            second.inject(|| {
+                dir.open(false);
+            });
+            w = dir.open(false);
+        }
+        Retry => {
+            let cp = w.checkpoint().unwrap();
+            let gone = src.1.pop().unwrap();
+            let out = w.outbox(&cp, false).unwrap();
+            retry = Some(
+                out.inventory(
+                    &cp,
+                    &mut src,
+                    &policy(),
+                    1,
+                    BTreeSet::from([Identity::of(&gone.doc)]),
+                )
+                .unwrap(),
+            );
+            runtime(Cut::Ack, || {
+                w.dispatch(&out).unwrap();
+            });
+        }
+        _ => unreachable!(),
     }
     drop(w);
     let mut w = dir.open(false);
-    if point < 11 {
-        assert!(w.active().unwrap().is_none());
-        src.full(&mut w, "g");
-    }
-    if point < 22 {
-        verify(&w, "g", 1, 0, 0, 0);
-        src.delete(&mut w);
-    }
-    let (g, r, l) = if rollback {
-        ("back", 3, 0)
-    } else {
-        ("g", 2, 1)
-    };
+    let (g, r, l) = expected;
     verify(&w, g, r, l, 1, 1);
-    if point < 22 {
-        return;
+    if let Some(mut stage) = retry {
+        assert_eq!(w.retry(&stage).unwrap(), w.retry(&stage).unwrap());
+        stage.frame.push(' ');
+        assert!(w.retry(&stage).is_err());
+        drop(w);
+        w = dir.open(false);
+        verify(&w, g, r, l, 1, 1);
     }
     src.1[0].doc.year = Some(2001);
     src.1[0].updated_at += 1;
@@ -276,20 +478,42 @@ fn trial(seed: usize, point: usize) {
 #[test]
 fn crash_matrix() {
     let start = Instant::now();
+    let cases = cases();
+    let run = |round: usize| {
+        let mut raw = BTreeSet::new();
+        let mut stable = BTreeSet::new();
+        let mut representatives = Vec::new();
+        for &case in &cases {
+            let (full, witness) = fingerprint::measure(|| trial(round, case));
+            if stable.insert(witness.clone()) {
+                assert!(raw.insert(full), "duplicate file fingerprint at {case:?}");
+                representatives.push((format!("{case:?}"), witness));
+            }
+        }
+        assert!(raw.len() >= 30, "only {} independent cuts", raw.len());
+        representatives
+    };
+    let first = run(0);
     std::thread::scope(|scope| {
-        for worker in 0..6 {
+        for worker in 1..=6 {
+            let first = &first;
+            let run = &run;
             scope.spawn(move || {
                 for round in (worker..100).step_by(6) {
-                    for point in 0..37 {
-                        trial(round * 37 + point, point);
-                    }
+                    assert_eq!(&run(round), first);
                 }
             });
         }
     });
-    eprintln!("V310_MATRIX 37 x 100: {:?}", start.elapsed());
+    writeln!(
+        std::io::stderr().lock(),
+        "V310_MATRIX {} distinct / {} cuts x 100: {:?}",
+        first.len(),
+        cases.len(),
+        start.elapsed()
+    )
+    .unwrap();
 }
-
 fn bundle_trial(dir: &Temp, mut w: PublishAuthority, mut src: Source, point: Cut) {
     use crate::knowledge::bundle as kb;
     use serde_json::json;
@@ -407,6 +631,7 @@ with sqlite3.connect("private") as db:
         let c = src.stage(&w, "kb");
         w.publish_full(c, Some((&verifier, &live))).unwrap();
     }
+    verify_snapshot(&w, "kb", 2, 0, 0, 0, Some(&manifest));
     let stamp = w
         .acquire(true, &Budget::default())
         .unwrap()
@@ -433,6 +658,7 @@ with sqlite3.connect("private") as db:
     assert_eq!(end.deletion_epoch.0, 1);
     assert_eq!(end.visible_seq.0, 1);
     assert_eq!(w.catalog.documents().unwrap().len(), 1);
+    verify_snapshot(&w, "kb", 3, 1, 1, 1, Some(&manifest));
 }
 #[test]
 fn binding_lost_receipt() {
