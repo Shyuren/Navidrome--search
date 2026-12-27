@@ -78,6 +78,7 @@ impl Upstream {
             .query_map([], |row| row.get::<_, i32>(0))
             .map_err(storage)?
             .map(|id| {
+                self.cancel.check()?;
                 id.ok()
                     .filter(|id| *id > 0)
                     .map(|id| id.to_string())
@@ -141,9 +142,7 @@ impl Upstream {
             let mut seen = 0;
             let mut query=db.prepare(&format!("SELECT id,{name},{library},updated_at FROM {table} WHERE id>? ORDER BY id LIMIT 1000")).map_err(storage)?;
             while seen < *count {
-                if *self.stop.borrow() {
-                    return Err(Error::Deadline);
-                }
+                self.cancel.check()?;
                 let page = query
                     .query_map([&cursor], |row| {
                         Ok((
@@ -161,6 +160,7 @@ impl Upstream {
                 }
                 seen += page.len();
                 for (id, title, library, stamp) in page {
+                    self.cancel.check()?;
                     cursor = id;
                     let updated = sync::timestamp(&stamp)?;
                     if lower.is_some_and(|min| updated < min) {
@@ -175,6 +175,7 @@ impl Upstream {
                         return Err(Error::Scope);
                     }
                     for library in libraries {
+                        self.cancel.check()?;
                         rows.push(record(
                             kind,
                             &cursor,

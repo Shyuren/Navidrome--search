@@ -157,11 +157,12 @@ impl Outbox {
         {
             return Err(Error::InventoryDue);
         }
-        self.stage(old, policy, |scan, removed| {
+        let cancel = source.cancellation();
+        self.stage(old, policy, &cancel, |scan, removed| {
             let s = source.scan(Some(old.lower()?))?;
             *scan = s.scan.clone();
             let mut suspected = BTreeSet::new();
-            let result = old.incremental(s, policy, &mut suspected);
+            let result = old.incremental(s, policy, &mut suspected, &cancel);
             if suspected.is_empty() {
                 return result;
             }
@@ -186,7 +187,7 @@ impl Outbox {
         approved: BTreeSet<Identity>,
     ) -> Result<StagedDelta> {
         self.guard(old)?;
-        self.stage(old, policy, |scan, removed| {
+        self.stage(old, policy, &source.cancellation(), |scan, removed| {
             let pair = InventoryPair::read(source, policy)?;
             *scan = pair.first.proof.scan.clone();
             // Never fence caller-supplied IDs on a failed or oversized scan.
@@ -211,8 +212,10 @@ impl Outbox {
         &self,
         old: &Checkpoint,
         policy: &Policy,
+        cancel: &Cancellation,
         read: impl FnOnce(&mut String, &mut BTreeSet<Identity>) -> Result<Checkpoint>,
     ) -> Result<StagedDelta> {
+        cancel.check()?;
         let mut removed = BTreeSet::new();
         let mut scan = old.proof.scan.clone();
         let mut albums = old
@@ -228,11 +231,12 @@ impl Outbox {
             let mut new = read(&mut scan, &mut removed)?;
             let existing: BTreeSet<_> = old.rows.iter().map(|r| &r.identity).collect();
             for r in &new.rows {
+                cancel.check()?;
                 if !existing.contains(&r.identity) && self.fenced(&r.identity)? {
                     return Err(Error::Conflict);
                 }
             }
-            new.index()?;
+            new.index(cancel)?;
             let changed = old
                 .signatures
                 .keys()
@@ -241,7 +245,7 @@ impl Outbox {
                 .cloned()
                 .collect();
             albums = delta::affected(old, &new, &changed);
-            StagedDelta::build(old, new, removed.clone())
+            StagedDelta::build(old, new, removed.clone(), cancel)
         })();
         let stage = match result {
             Ok(s) => s,
@@ -275,6 +279,7 @@ impl Outbox {
                 })));
             }
         };
+        cancel.check()?;
         self.db.transaction(|| {
             self.guard(old)?;
             for id in &stage.removed {
@@ -311,8 +316,9 @@ impl Outbox {
         }
         let mut cp: Checkpoint = parse(&r[2])?;
         cp.position = old.position.clone();
-        cp.index()?;
-        let mut s = StagedDelta::build(&old, cp, parse(&r[6])?)?;
+        let cancel = Cancellation::default();
+        cp.index(&cancel)?;
+        let mut s = StagedDelta::build(&old, cp, parse(&r[6])?, &cancel)?;
         let ids: BTreeSet<_> = s.checkpoint.rows.iter().map(|r| &r.identity).collect();
         let removed: BTreeSet<_> = old
             .rows

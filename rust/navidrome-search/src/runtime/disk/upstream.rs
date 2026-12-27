@@ -24,7 +24,8 @@ pub(super) struct Upstream {
     binding: Binding,
     pool: Pool,
     url: String,
-    stop: watch::Receiver<bool>,
+    stop: watch::Receiver<sync::Cancellation>,
+    cancel: sync::Cancellation,
     token: Option<HeaderValue>,
     libraries: BTreeSet<String>,
 }
@@ -34,9 +35,11 @@ impl Upstream {
         binding: Binding,
         pool: Pool,
         url: String,
-        stop: watch::Receiver<bool>,
+        stop: watch::Receiver<sync::Cancellation>,
     ) -> Self {
+        let cancel = stop.borrow().clone();
         Self {
+            cancel,
             config,
             binding,
             pool,
@@ -72,9 +75,7 @@ impl Upstream {
         }
     }
     fn fetch(&mut self, request: Request, deadline: Instant) -> Result<(HeaderMap, Value)> {
-        if *self.stop.borrow() {
-            return Err(Error::Deadline);
-        }
+        self.cancel.check()?;
         let exchange = async {
             let limit = deadline.min(Instant::now() + Duration::from_secs(60));
             let response = self.pool.search(request, limit.into()).await;
@@ -111,7 +112,11 @@ impl Upstream {
     }
 }
 impl Source for Upstream {
+    fn cancellation(&self) -> sync::Cancellation {
+        self.cancel.clone()
+    }
     fn scan(&mut self, lower: Option<i64>) -> Result<Scan> {
+        self.cancel.check()?;
         let result = if self.config.mode == "db" {
             self.database(lower)
         } else {
@@ -221,6 +226,7 @@ impl Api for &mut Upstream {
             .ok_or(Error::Scope)?
             .iter()
             .map(|folder| {
+                self.cancel.check()?;
                 folder["id"]
                     .as_i64()
                     .filter(|id| *id > 0 && *id <= i32::MAX as i64)
@@ -271,6 +277,7 @@ impl Api for &mut Upstream {
             .ok_or(Error::Invalid)?
             .iter()
             .map(|row| {
+                self.cancel.check()?;
                 let field = |key: &str| row[key].as_str().ok_or(Error::Invalid);
                 let library = row
                     .get("libraryId")

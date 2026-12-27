@@ -42,7 +42,7 @@ pub(super) async fn serve(
     app: Router,
     shutdown: impl Future<Output = ()>,
     shutdown_timeout: Duration,
-) {
+) -> tokio::time::Instant {
     let mut connections = tokio::task::JoinSet::new();
     let (drain, _) = tokio::sync::watch::channel(());
     let service = TowerToHyperService::new(app);
@@ -90,10 +90,11 @@ pub(super) async fn serve(
             .await
             .is_err()
         {
-            connections.shutdown().await;
+            connections.abort_all();
             break;
         }
     }
+    deadline
 }
 impl AsyncRead for Stream {
     fn poll_read(

@@ -34,8 +34,14 @@ async fn shutdown() {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let executor = tokio::runtime::Runtime::new().expect("start Tokio runtime");
+    let status = executor.block_on(run());
+    executor.shutdown_background();
+    status
+}
+
+async fn run() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     match (first.as_ref().and_then(|arg| arg.to_str()), args.next()) {

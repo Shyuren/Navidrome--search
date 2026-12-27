@@ -14,6 +14,10 @@ use search_sidecar::wire::{self, Doc, Kind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 pub const POLL_SECONDS: i64 = 300;
 pub const LOOKBACK_SECONDS: i64 = 302;
@@ -154,9 +158,26 @@ pub struct Scan {
     pub scan: String,
     pub rows: Vec<Record>,
 }
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub fn check(&self) -> Result<()> {
+        if self.0.load(Ordering::Acquire) {
+            return Err(Error::Deadline);
+        }
+        Ok(())
+    }
+}
+
 /// Each None starts a fresh physical inventory from zero. Incremental calls
 /// return the complete changed records with verified library memberships.
 pub trait Source {
+    fn cancellation(&self) -> Cancellation {
+        Cancellation::default()
+    }
     fn scan(&mut self, lower_ns: Option<i64>) -> Result<Scan>;
 }
 impl Scan {
@@ -208,16 +229,21 @@ pub struct Inventory {
     policy_digest: String,
 }
 impl Inventory {
-    fn from_scan(s: Scan, policy: &Policy) -> Result<Self> {
+    fn from_scan(s: Scan, policy: &Policy, cancel: &Cancellation) -> Result<Self> {
         s.verify()?;
         policy.validate(&s.before.source_key, &s.before.libraries)?;
         let mut rows = s
             .rows
             .into_iter()
-            .map(|r| policy.member(&s.before.source_key, r))
+            .map(|record| {
+                cancel.check()?;
+                policy.member(&s.before.source_key, record)
+            })
             .collect::<Result<Vec<_>>>()?;
         rows.sort_by(|a, b| a.identity.cmp(&b.identity));
+        cancel.check()?;
         isolation::project(&mut rows, policy, false)?;
+        cancel.check()?;
         Ok(Self {
             proof: proof(s.before, s.authoritative_counts, s.scan, &rows)?,
             rows,
@@ -238,28 +264,38 @@ impl Inventory {
 }
 #[derive(Debug)]
 pub struct InventoryPair {
+    cancel: Cancellation,
     first: Inventory,
     second: Inventory,
 }
 impl InventoryPair {
     pub fn read(source: &mut impl Source, policy: &Policy) -> Result<Self> {
+        let cancel = source.cancellation();
+        cancel.check()?;
         let mut a = source.scan(None)?;
         a.verify()?;
+        cancel.check()?;
         let mut b = source.scan(None)?;
         b.verify()?;
+        cancel.check()?;
         // Compare private evidence in memory only. Never serialize or hash a
         // sensitive original title, even to compare two scans.
         a.rows.sort_by_cached_key(|r| Identity::of(&r.doc));
+        cancel.check()?;
         b.rows.sort_by_cached_key(|r| Identity::of(&r.doc));
         if a.rows != b.rows {
             return Err(Error::Inventory);
         }
-        let first = Inventory::from_scan(a, policy)?;
-        let second = Inventory::from_scan(b, policy)?;
+        let first = Inventory::from_scan(a, policy, &cancel)?;
+        let second = Inventory::from_scan(b, policy, &cancel)?;
         if first != second {
             return Err(Error::Inventory);
         }
-        Ok(Self { first, second })
+        Ok(Self {
+            first,
+            second,
+            cancel,
+        })
     }
     pub fn passes(&self) -> (&Inventory, &Inventory) {
         (&self.first, &self.second)
@@ -324,6 +360,7 @@ impl Checkpoint {
         now: i64,
     ) -> Result<Self> {
         position.wire()?;
+        pair.cancel.check()?;
         let inv = &pair.first;
         if position.generation.is_empty()
             || inv.policy_digest != digest(policy)?
@@ -353,7 +390,7 @@ impl Checkpoint {
             disabled: false,
             reason: String::new(),
         };
-        cp.index()?;
+        cp.index(&pair.cancel)?;
         Ok(cp)
     }
 }

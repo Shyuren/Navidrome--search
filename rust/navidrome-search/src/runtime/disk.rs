@@ -27,12 +27,16 @@ struct Activity {
     errors: u64,
 }
 struct Disk {
+    cancel: sync::Cancellation,
     reader: OnlineReader,
     mode: &'static str,
     view: RwLock<Option<View>>,
     activity: RwLock<Activity>,
 }
 impl Disk {
+    fn check_running(&self) -> journal::Result<()> {
+        self.cancel.check().map_err(|_| journal::Failure::Invalid)
+    }
     fn install(&self, writer: &PublishAuthority) -> journal::Result<()> {
         self.install_checkpoint(writer, writer.checkpoint()?)
     }
@@ -46,6 +50,7 @@ impl Disk {
         };
         let mut rows = HashMap::new();
         for doc in checkpoint.rows.into_iter().filter_map(|row| row.public) {
+            self.check_running()?;
             let entity = InstanceRef {
                 kind: doc.key.kind,
                 entity_id: doc.key.id.clone(),
@@ -133,13 +138,16 @@ impl Worker {
         self.upstream.failed = false;
         let prior = self.writer.active()?;
         if prior.is_some() && self.writer.checkpoint().is_ok() {
+            self.disk.check_running()?;
             if let Ok(checkpoint) = self.writer.poll(&mut self.upstream, &policy, now) {
+                self.disk.check_running()?;
                 let changed = self.writer.active()? != prior;
                 if changed || self.disk.view.read().unwrap().is_none() {
                     self.disk.install_checkpoint(&self.writer, checkpoint)?;
                 }
                 return Ok(changed);
             }
+            self.disk.check_running()?;
             self.disk.invalidate();
             if self.upstream.failed {
                 return Err(journal::Failure::Invalid);
@@ -147,23 +155,26 @@ impl Worker {
         }
         let pair = InventoryPair::read(&mut self.upstream, &policy)
             .map_err(|_| journal::Failure::Invalid)?;
+        self.disk.check_running()?;
         let candidate = self
             .writer
             .stage(format!("g{}", time.as_nanos()), &pair, &policy, now)?;
+        self.disk.check_running()?;
         self.writer.publish_full(candidate, None)?;
+        self.disk.check_running()?;
         self.disk.install(&self.writer)?;
         Ok(true)
     }
-    fn run(mut self, mut stop: watch::Receiver<bool>) {
+    fn run(mut self, mut stop: watch::Receiver<sync::Cancellation>) {
         let interval = self
             .upstream
             .config
             .interval
             .unwrap_or(Duration::from_secs(sync::POLL_SECONDS as u64));
-        while !*stop.borrow() {
+        while self.disk.cancel.check().is_ok() {
             self.disk.activity.write().unwrap().poll = "running";
             let result = self.cycle();
-            if *stop.borrow() {
+            if self.disk.cancel.check().is_err() {
                 break;
             }
             {
@@ -195,7 +206,7 @@ impl Worker {
 pub(super) fn start(
     config: &mut RuntimeConfig,
     pool: Pool,
-    stop: watch::Receiver<bool>,
+    stop: watch::Receiver<sync::Cancellation>,
 ) -> io::Result<(Arc<dyn SessionFactory>, tokio::task::JoinHandle<()>)> {
     let root = config.state.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(root)?;
@@ -268,6 +279,7 @@ pub(super) fn start(
     )
     .map_err(|_| io::ErrorKind::InvalidData)?;
     let disk = Arc::new(Disk {
+        cancel: stop.borrow().clone(),
         reader: writer.online_reader(),
         mode,
         view: Default::default(),

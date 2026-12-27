@@ -12,9 +12,10 @@ pub struct StagedDelta {
     pub frame: String,
     pub removed: BTreeSet<Identity>,
 }
-fn grouped(rows: &[Member]) -> BTreeMap<String, Vec<Doc>> {
+fn grouped(rows: &[Member], cancel: &Cancellation) -> Result<BTreeMap<String, Vec<Doc>>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for row in rows {
+        cancel.check()?;
         if let Some(d) = &row.public {
             groups
                 .entry(row.identity.key())
@@ -22,13 +23,14 @@ fn grouped(rows: &[Member]) -> BTreeMap<String, Vec<Doc>> {
                 .push(d.clone())
         }
     }
-    groups
+    Ok(groups)
 }
 impl Checkpoint {
-    pub(super) fn index(&mut self) -> Result<()> {
+    pub(super) fn index(&mut self, cancel: &Cancellation) -> Result<()> {
         self.signatures.clear();
         self.dependencies.clear();
-        for (k, docs) in grouped(&self.rows) {
+        for (k, docs) in grouped(&self.rows, cancel)? {
+            cancel.check()?;
             let links = docs
                 .iter()
                 .flat_map(|d| &d.edges)
@@ -44,6 +46,7 @@ impl Checkpoint {
         s: Scan,
         policy: &Policy,
         suspected: &mut BTreeSet<Identity>,
+        cancel: &Cancellation,
     ) -> Result<Self> {
         s.verify()?;
         if s.before != self.proof.scope {
@@ -60,6 +63,7 @@ impl Checkpoint {
         let mut seen = BTreeSet::new();
         let mut new = self.clone();
         for row in s.rows {
+            cancel.check()?;
             if row.updated_at < self.lower()? {
                 continue;
             }
@@ -85,6 +89,7 @@ impl Checkpoint {
         // A missing slot requires independent proof before it can be fenced.
         let touched: BTreeSet<_> = seen.iter().map(|(_, key)| key).collect();
         for (slot, old) in &merged {
+            cancel.check()?;
             if touched.contains(&slot.1) && !seen.contains(slot) {
                 suspected.insert(old.identity.clone());
             }
@@ -213,6 +218,7 @@ impl StagedDelta {
         old: &Checkpoint,
         mut new: Checkpoint,
         removed: BTreeSet<Identity>,
+        cancel: &Cancellation,
     ) -> Result<Self> {
         let changed: BTreeSet<_> = old
             .signatures
@@ -222,11 +228,12 @@ impl StagedDelta {
             .cloned()
             .collect();
         let affected_albums = affected(old, &new, &changed);
-        let mut groups = grouped(&new.rows);
-        let mut previous = grouped(&old.rows);
+        let mut groups = grouped(&new.rows, cancel)?;
+        let mut previous = grouped(&old.rows, cancel)?;
         let mut events = vec![];
         let pos = &mut new.position;
         for k in changed {
+            cancel.check()?;
             let (key, op, doc) = if let Some(docs) = groups.remove(&k) {
                 limit(docs.len(), MAX_DOCS, "key_docs")?;
                 (docs[0].key.clone(), Op::Put, Some(docs))

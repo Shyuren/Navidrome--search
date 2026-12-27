@@ -398,7 +398,7 @@ pub async fn serve(
 ) -> io::Result<()> {
     let mut config = config;
     let pool = Pool::new(config.http.clone()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let (stop, signal) = tokio::sync::watch::channel(false);
+    let (stop, signal) = tokio::sync::watch::channel(search_runtime::sync::Cancellation::default());
     let (factory, background) = if factory.is_none() && config.state.is_some() {
         let (disk, worker) = disk::start(&mut config, pool.clone(), signal)?;
         (Some(disk), Some(worker))
@@ -460,19 +460,22 @@ pub async fn serve(
             }
         });
     }
-    transport::serve(
+    let deadline = transport::serve(
         listener,
         app,
         async move {
             shutdown.await;
-            let _ = stop.send(true);
+            stop.send_modify(|signal| signal.cancel());
         },
         shutdown_timeout,
     )
     .await;
-    if let Some(task) = background {
-        task.await.map_err(|_| io::ErrorKind::Other)?;
+    workers.abort_all();
+    if let Some(mut task) = background {
+        match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(result) => result.map_err(|_| io::ErrorKind::Other)?,
+            Err(_) => task.abort(),
+        }
     }
-    workers.shutdown().await;
     Ok(())
 }

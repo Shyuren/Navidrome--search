@@ -348,3 +348,51 @@ async fn wal_precedes_api_and_publishes_delta() {
     edge.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn wal_shutdown_during_large_bootstrap_recovers_on_restart() {
+    let root = Temp::new("wal-shutdown");
+    let db = Connection::open(root.0.join("music.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE property(key,value);
+         INSERT INTO property VALUES('InstanceUUID','fixture'),('IDGeneration','1');
+         CREATE TABLE library(id INTEGER PRIMARY KEY);
+         INSERT INTO library VALUES(1);
+         CREATE TABLE media_file(id TEXT PRIMARY KEY,title,library_id,updated_at);
+         CREATE TABLE artist(id TEXT PRIMARY KEY,name,library_id,updated_at);
+         CREATE TABLE album(id TEXT PRIMARY KEY,name,library_id,updated_at);
+         WITH RECURSIVE songs(number) AS (
+             VALUES(1) UNION ALL SELECT number+1 FROM songs WHERE number<10001
+         ) INSERT INTO media_file
+           SELECT 'song'||number,'Aurora '||number,1,'2026-12-27T10:00:00Z' FROM songs;",
+    )
+    .unwrap();
+    let url = "http://127.0.0.1:4533";
+    let mut edge = Edge::launch(&root, url, true, false).await;
+    let writing = root.0.join("state/.writing");
+    let start = std::time::Instant::now();
+    while !writing.metadata().is_ok_and(|file| file.len() > 1 << 20) {
+        assert!(edge.0.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(90));
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let stop = std::time::Instant::now();
+    timeout(Duration::from_secs(2), edge.shutdown())
+        .await
+        .unwrap();
+    let elapsed = stop.elapsed();
+    eprintln!("WAL 10001 shutdown elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2));
+
+    let edge = Edge::launch(&root, url, true, false).await;
+    timeout(Duration::from_secs(120), async {
+        while !edge.get("/readyz").await.starts_with("HTTP/1.1 200 ") {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    edge.wait("last_publish", json!("ok")).await;
+    edge.shutdown().await;
+}
