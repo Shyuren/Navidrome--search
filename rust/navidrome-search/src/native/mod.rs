@@ -204,6 +204,7 @@ impl<Source: Backend> NativeHook<Source> {
         let check = budget.clone();
         let deadline = caller.end.into_std();
         let total = rows.len();
+        let proof = VerifiedRefs(stamp.clone(), refs.clone());
         let fence = move || {
             let guard = source
                 .commit_guard(&stamp, &refs, &records)
@@ -227,9 +228,14 @@ impl<Source: Backend> NativeHook<Source> {
                 Ok((transport::encode(&rows, start, end), fence))
             })
             .await?;
-        Ok(render(headers, data, total, fence()?))
+        let mut response = render(headers, data, total, fence()?);
+        response.extensions_mut().insert(proof);
+        Ok(response)
     }
 }
+#[derive(Clone)]
+pub(crate) struct VerifiedRefs(pub ReadStamp, pub Vec<EntityRef>);
+
 impl<Source: Backend> SearchHook for NativeHook<Source> {
     fn ready(&self) -> bool {
         self.source.ready()

@@ -286,6 +286,7 @@ fn proofs(row: &Object, hit: &Hit, refs: &mut HashSet<(Kind, String)>) -> Option
         let valid = match (&evidence.related, &evidence.relation) {
             (None, None) => {
                 matches!(role.as_str(), "Title" | "Version")
+                    || role == "Album" && hit.key.kind == Kind::Album
                     || role == "Artist" && hit.key.kind == Kind::Artist
                     || role == "Writer"
                         && hit.key.kind == Kind::Song

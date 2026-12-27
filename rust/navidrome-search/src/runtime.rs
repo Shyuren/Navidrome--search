@@ -1,0 +1,400 @@
+mod transport;
+use crate::{
+    config::{InvalidConfig, Mode, RuntimeConfig},
+    http::{self, Endpoint, Pool, Search, SearchHook},
+    native, subsonic,
+};
+use axum::{
+    extract::{ConnectInfo, Request},
+    http::{Method, StatusCode},
+    middleware,
+    response::{IntoResponse, Response},
+    Router,
+};
+use search_runtime::{
+    control::{CoordinatorControl, ReadLease, RouteSnapshot, REFRESH},
+    fence::InstanceRef,
+    knowledge::aliases::{AliasSnapshot, QueryExpander},
+    session::{InProcessSession, SessionFence},
+    AuthEpoch, Budget, DeletionEpoch, EntityRef, Kind, LogicalRevision, PhysicalRevision,
+    ReadStamp, RoutingEpoch, SearchError, SearchSession, VisibleSeq,
+};
+use std::{
+    future::Future,
+    io,
+    sync::{Arc, OnceLock},
+};
+use tokio::net::TcpListener;
+use transport::{Incoming, Peer};
+
+pub trait SessionFactory: Send + Sync + 'static {
+    fn control(&self) -> &CoordinatorControl;
+    fn probe(&self, route: &RouteSnapshot) -> bool;
+    fn open(&self, fence: SessionFence, budget: &Budget) -> Result<InProcessSession, SearchError>;
+    fn resolve(&self, stamp: &ReadStamp, key: &EntityRef) -> Option<InstanceRef>;
+    fn approvals(&self, _stamp: &ReadStamp) -> Result<Arc<[native::Approval]>, SearchError> {
+        Ok(Arc::default())
+    }
+}
+
+#[derive(Clone)]
+struct Source {
+    factory: Arc<dyn SessionFactory>,
+    aliases: Arc<QueryExpander>,
+}
+impl Source {
+    fn route(&self) -> Arc<RouteSnapshot> {
+        self.factory.control().snapshot()
+    }
+    fn current(&self, live_aliases: bool) -> (ReadStamp, RoutingEpoch) {
+        let route = self.route();
+        let mut stamp = route.stamp.clone().unwrap_or_else(|| ReadStamp {
+            source_key: String::new(),
+            source_instance: String::new(),
+            owner_fingerprint: String::new(),
+            generation: String::new(),
+            logical_revision: LogicalRevision(0),
+            physical_revision: PhysicalRevision(0),
+            visible_seq: VisibleSeq(0),
+            authorization_epoch: AuthEpoch(0),
+            deletion_epoch: DeletionEpoch(0),
+            policy_version: String::new(),
+            kb_version: String::new(),
+            bindings_digest: String::new(),
+            alias_version: String::new(),
+        });
+        if live_aliases {
+            stamp.alias_version = self.aliases.snapshot().alias_version.clone();
+        }
+        (stamp, route.routing_epoch)
+    }
+    fn session(
+        &self,
+        budget: &Budget,
+        live_aliases: bool,
+    ) -> Result<InProcessSession, SearchError> {
+        let source = self.clone();
+        self.factory.open(
+            SessionFence {
+                current: Arc::new(move || source.current(live_aliases)),
+                disabled: Arc::default(),
+            },
+            budget,
+        )
+    }
+    fn lease(&self) -> search_runtime::journal::Result<ReadLease<'_, InProcessSession>> {
+        self.factory.control().acquire(|_| {
+            self.session(&Budget::default(), false)
+                .map_err(|_| search_runtime::journal::Failure::Invalid)
+        })
+    }
+    fn checked(
+        &self,
+        stamp: &ReadStamp,
+        refs: &[EntityRef],
+    ) -> Result<InProcessSession, SearchError> {
+        let session = self.session(&Budget::default(), true)?;
+        if session.stamp() != *stamp {
+            return Err(SearchError::Stale);
+        }
+        session.check(refs)?;
+        Ok(session)
+    }
+    fn resolve(&self, stamp: &ReadStamp, key: &EntityRef) -> Option<InstanceRef> {
+        self.factory.resolve(stamp, key).filter(|entity| {
+            entity.key() == *key && entity.library > 0 && !entity.entity_instance.is_empty()
+        })
+    }
+}
+impl native::Backend for Source {
+    type Session = InProcessSession;
+    type CommitGuard<'guard> = InProcessSession;
+    fn ready(&self) -> bool {
+        self.lease().is_ok()
+    }
+    fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError> {
+        self.session(budget, true)
+    }
+    fn aliases(&self) -> Arc<AliasSnapshot> {
+        self.aliases.snapshot()
+    }
+    fn approvals(&self, stamp: &ReadStamp) -> Result<Arc<[native::Approval]>, SearchError> {
+        self.factory.approvals(stamp)
+    }
+    fn commit_guard(
+        &self,
+        stamp: &ReadStamp,
+        refs: &[EntityRef],
+        records: &[native::Approval],
+    ) -> Result<Self::CommitGuard<'_>, SearchError> {
+        if self.factory.approvals(stamp)?.as_ref() != records {
+            return Err(SearchError::Stale);
+        }
+        self.checked(stamp, refs)
+    }
+}
+impl subsonic::Runtime for Source {
+    type Session = InProcessSession;
+    type Guard = InProcessSession;
+    fn current(&self) -> (ReadStamp, RoutingEpoch) {
+        self.current(true)
+    }
+    fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError> {
+        self.session(budget, true)
+    }
+    fn instance(&self, stamp: &ReadStamp, library: &str, key: &EntityRef, id: &str) -> bool {
+        self.resolve(stamp, key).is_some_and(|entity| {
+            entity.library.to_string() == library && entity.entity_instance == id
+        })
+    }
+    fn guard(
+        &self,
+        stamp: &ReadStamp,
+        route: RoutingEpoch,
+        refs: &[EntityRef],
+    ) -> Option<Self::Guard> {
+        if route != self.route().routing_epoch {
+            return None;
+        }
+        self.checked(stamp, refs).ok()
+    }
+    fn approval(
+        &self,
+        stamp: &ReadStamp,
+        library: &str,
+        key: &EntityRef,
+    ) -> Option<subsonic::Approval> {
+        let records = self.factory.approvals(stamp).ok()?;
+        let mut matches = records.iter().filter(|record| {
+            &record.stamp == stamp
+                && record.key == *key
+                && record.library == library
+                && self.instance(stamp, library, key, &record.instance)
+        });
+        let record = matches.next()?;
+        matches.next().is_none().then(|| subsonic::Approval {
+            shape: record.shape.clone(),
+            display: record.display.clone(),
+            aliases: record.aliases.clone(),
+        })
+    }
+}
+struct Ticket {
+    route: Arc<RouteSnapshot>,
+    stamp: ReadStamp,
+    proof: subsonic::CommitProof,
+    peer: OnceLock<Peer>,
+}
+struct Submission {
+    source: Source,
+    route: Arc<RouteSnapshot>,
+    stamp: ReadStamp,
+    refs: Vec<InstanceRef>,
+}
+impl Submission {
+    fn commit(&self, send: impl FnOnce() -> io::Result<()>) -> bool {
+        let Ok(lease) = self.source.lease() else {
+            return false;
+        };
+        lease
+            .commit(
+                &self.refs,
+                |_| {
+                    Arc::ptr_eq(&self.route, &self.source.route())
+                        && self.source.aliases.snapshot().alias_version == self.stamp.alias_version
+                },
+                send,
+            )
+            .is_ok()
+    }
+}
+impl http::Control for Source {
+    type Lease = Ticket;
+    fn acquire(&self) -> Option<Ticket> {
+        let lease = self.lease().ok()?;
+        let route = self.route();
+        let (stamp, _) = self.current(true);
+        if lease.cancelled() {
+            return None;
+        }
+        Some(Ticket {
+            route,
+            stamp,
+            proof: Default::default(),
+            peer: OnceLock::new(),
+        })
+    }
+    fn bind(&self, ticket: &Ticket, request: &mut Request) {
+        if let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<Peer>>() {
+            let _ = ticket.peer.set(peer.clone());
+        }
+        request.extensions_mut().insert(ticket.proof.clone());
+        request.extensions_mut().insert(ticket.route.routing_epoch);
+    }
+    async fn commit(&self, ticket: Ticket) -> bool {
+        let mut refs = Vec::new();
+        if let Some(proof) = ticket.proof.0.get() {
+            if proof.stamp != ticket.stamp || proof.route != ticket.route.routing_epoch {
+                return false;
+            }
+            for key in &proof.refs {
+                let Some(entity) = self.resolve(&ticket.stamp, key) else {
+                    return false;
+                };
+                refs.push(entity);
+            }
+        }
+        let submission = Submission {
+            source: self.clone(),
+            route: ticket.route,
+            stamp: ticket.stamp,
+            refs,
+        };
+        submission.commit(|| Ok(()))
+            && ticket
+                .peer
+                .into_inner()
+                .is_some_and(|peer| peer.arm(submission))
+    }
+}
+struct Hooks {
+    native: native::NativeHook<Source>,
+    subsonic: subsonic::Hook<Source>,
+}
+impl SearchHook for Hooks {
+    async fn handle(&self, search: Search, request: Request, pool: Pool) -> Response {
+        if !matches!(
+            search.endpoint,
+            Endpoint::Song | Endpoint::Album | Endpoint::Artist
+        ) {
+            return self.subsonic.handle(search, request, pool).await;
+        }
+        let proof = request.extensions().get::<subsonic::CommitProof>().cloned();
+        let route = request.extensions().get::<RoutingEpoch>().copied();
+        let mut response = self.native.handle(search, request, pool).await;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return (
+                response.status(),
+                [("cache-control", "private, no-store")],
+                "denied",
+            )
+                .into_response();
+        }
+        if let Some(native::VerifiedRefs(stamp, refs)) = response.extensions_mut().remove() {
+            let (Some(proof), Some(route)) = (proof, route) else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            if proof
+                .0
+                .set(subsonic::CommitGuard { stamp, route, refs })
+                .is_err()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+        response
+    }
+}
+struct Cold;
+impl SearchHook for Cold {
+    async fn handle(&self, search: Search, request: Request, pool: Pool) -> Response {
+        if search.mode == Mode::Ids {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        } else {
+            pool.search(request, search.deadline).await
+        }
+    }
+}
+fn application(
+    config: RuntimeConfig,
+    factory: Option<Arc<dyn SessionFactory>>,
+) -> Result<Router, InvalidConfig> {
+    let Some(factory) = factory else {
+        return http::router(config.http, Cold);
+    };
+    let aliases = Arc::new(QueryExpander::new(config.aliases));
+    aliases.start_polling();
+    let source = Source {
+        factory,
+        aliases: aliases.clone(),
+    };
+    let native = native::NativeHook::new(
+        Arc::new(source.clone()),
+        &config.http,
+        config.libraries.iter().copied().collect(),
+        vec![Kind::Song, Kind::Album, Kind::Artist],
+        config.atomic_acl,
+    );
+    let subsonic = subsonic::Hook::new(
+        source.clone(),
+        aliases,
+        subsonic::Config {
+            libraries: Some(config.libraries),
+            stock_version: config.stock_version,
+            require_atomic_acl: config.atomic_acl,
+            wan: config.wan,
+            batch: None,
+        },
+    );
+    http::managed_router(config.http, Hooks { native, subsonic }, source)
+}
+pub async fn serve(
+    listener: TcpListener,
+    config: RuntimeConfig,
+    factory: Option<Arc<dyn SessionFactory>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    let monitor = factory.as_ref().map(Arc::downgrade);
+    let status = factory.clone();
+    let app = application(config, factory)
+        .map_err(|_| io::ErrorKind::InvalidInput)?
+        .layer(middleware::from_fn(subsonic::legacy_query))
+        .layer(middleware::from_fn(
+            move |request: Request, next: middleware::Next| {
+                let status = status.clone();
+                async move {
+                    if request.uri().path().trim_end_matches('/') != "/metrics" {
+                        return next.run(request).await;
+                    }
+                    if request.method() != Method::GET
+                        || request.headers().keys().any(|key| {
+                            matches!(key.as_str(), "forwarded" | "x-real-ip")
+                                || key.as_str().starts_with("x-forwarded-")
+                        })
+                        || !request
+                            .extensions()
+                            .get::<ConnectInfo<Peer>>()
+                            .is_some_and(|peer| peer.0.address.ip().is_loopback())
+                    {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    let epoch = status.map_or(0, |authority| {
+                        authority.control().snapshot().routing_epoch.0
+                    });
+                    format!("navidrome_search_routing_epoch {epoch}\n").into_response()
+                }
+            },
+        ));
+    let mut workers = tokio::task::JoinSet::new();
+    if let Some(monitor) = monitor {
+        workers.spawn(async move {
+            while let Some(authority) = monitor.upgrade() {
+                if tokio::task::spawn_blocking(move || {
+                    authority.control().refresh(|route| authority.probe(route))
+                })
+                .await
+                .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(REFRESH).await;
+            }
+        });
+    }
+    axum::serve(
+        Incoming(listener),
+        app.into_make_service_with_connect_info::<Peer>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}

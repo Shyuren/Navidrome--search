@@ -93,17 +93,17 @@ pub struct CommitGuard {
 }
 pub struct Hook<R> {
     runtime: R,
-    expander: QueryExpander,
+    expander: Arc<QueryExpander>,
     config: Config,
     searches: Semaphore,
     reads: Arc<Semaphore>,
     batch_slot: Semaphore,
 }
 impl<R: Runtime> Hook<R> {
-    pub fn new(runtime: R, expander: QueryExpander, config: Config) -> Self {
+    pub fn new(runtime: R, expander: impl Into<Arc<QueryExpander>>, config: Config) -> Self {
         Self {
             runtime,
-            expander,
+            expander: expander.into(),
             config,
             searches: Semaphore::new(4),
             reads: Arc::new(Semaphore::new(12)),

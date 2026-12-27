@@ -1,11 +1,35 @@
-use navidrome_search::{
-    config::Config,
-    http::{healthy, router, Forward},
+use navidrome_search::{config::RuntimeConfig, http::healthy, runtime};
+use std::{
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
-use std::process::ExitCode;
 use tokio::net::TcpListener;
 
-const USAGE: &str = "Usage: navidrome-search [--version | --health | --help]\nConfigure LISTEN_ADDR and NAVIDROME_URL (HTTP).";
+const USAGE: &str = "Usage: navidrome-search [--version | --health | --help]
+LISTEN_ADDR, NAVIDROME_URL (HTTP only), REQUEST_TIMEOUT_SECONDS, SEARCH_ENHANCEMENT_TIMEOUT_SECONDS
+SUBSONIC_SEARCH_MODE, NATIVE_SEARCH_MODE (ids, legacy, passthrough)
+SEARCH_LIBRARY_IDS (comma-separated), NAVIDROME_SERVER_VERSION, SEARCH_PROFILE (lan, wan), SEARCH_REQUIRE_ATOMIC_ACL
+SEARCH_INDEX_DIR and SEARCH_STATE_DIR require a linked publication authority. Without it ids searches and /readyz return 503.
+SEARCH_ALIASES_DIR, CUSTOM_ALIASES_PATH, WORK_KB_SNAPSHOT_DIR, WORK_KB_VERSION, WORK_KB_BINDINGS_PATH";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn stop(_: i32) {
+    STOP.store(true, Ordering::Release);
+}
+fn signals() -> bool {
+    unsafe extern "C" {
+        fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    [2, 15]
+        .into_iter()
+        .all(|number| unsafe { signal(number, stop) } != usize::MAX)
+}
+async fn shutdown() {
+    while !STOP.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -17,27 +41,33 @@ async fn main() -> ExitCode {
         }
         (Some("--help" | "-h"), None) => println!("{USAGE}"),
         (None, None) if first.is_none() => {
-            let Ok(config) = Config::from_env() else {
-                eprintln!("Invalid configuration");
+            let Ok(config) = RuntimeConfig::from_env() else {
+                eprintln!("Invalid configuration. NAVIDROME_URL requires HTTP without userinfo or query. See --help.");
                 return ExitCode::from(2);
             };
-            let Ok(listener) = TcpListener::bind(config.listen).await else {
+            if !signals() {
+                return ExitCode::FAILURE;
+            }
+            if config.index.is_some() {
+                eprintln!("Publication authority unavailable. Indexed search is closed.");
+            }
+            let Ok(listener) = TcpListener::bind(config.http.listen).await else {
                 eprintln!("Cannot bind listener");
                 return ExitCode::FAILURE;
             };
-            let Ok(app) = router(config, Forward) else {
-                return ExitCode::from(2);
-            };
-            if axum::serve(listener, app).await.is_err() {
+            if runtime::serve(listener, config, None, shutdown())
+                .await
+                .is_err()
+            {
                 eprintln!("HTTP service failed");
                 return ExitCode::FAILURE;
             }
         }
         (Some("--health"), None) => {
-            let Ok(config) = Config::from_env() else {
+            let Ok(config) = RuntimeConfig::from_env() else {
                 return ExitCode::from(2);
             };
-            if !healthy(config.listen).await {
+            if !healthy(config.http.listen).await {
                 return ExitCode::FAILURE;
             }
         }

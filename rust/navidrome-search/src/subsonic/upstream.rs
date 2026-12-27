@@ -64,7 +64,23 @@ fn denied(r: &Response) -> bool {
 fn denial(r: Response) -> Response {
     let mut out = r.status().into_response();
     for v in r.headers().get_all(WWW_AUTHENTICATE) {
-        out.headers_mut().append(WWW_AUTHENTICATE, v.clone());
+        if let Some(scheme) = v
+            .to_str()
+            .ok()
+            .and_then(|value| value.split_ascii_whitespace().next())
+        {
+            if scheme.eq_ignore_ascii_case("basic") {
+                out.headers_mut().append(
+                    WWW_AUTHENTICATE,
+                    axum::http::HeaderValue::from_static("Basic"),
+                );
+            } else if scheme.eq_ignore_ascii_case("bearer") {
+                out.headers_mut().append(
+                    WWW_AUTHENTICATE,
+                    axum::http::HeaderValue::from_static("Bearer"),
+                );
+            }
+        }
     }
     out.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));

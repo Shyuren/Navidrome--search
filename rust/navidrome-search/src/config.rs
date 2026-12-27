@@ -1,5 +1,68 @@
 use axum::http::{HeaderName, Uri};
-use std::{env, net::SocketAddr, time::Duration};
+use search_runtime::knowledge::aliases::AliasConfig;
+use std::{collections::BTreeSet, env, net::SocketAddr, path::PathBuf, time::Duration};
+
+#[derive(Default)]
+pub struct RuntimeConfig {
+    pub http: Config,
+    pub index: Option<PathBuf>,
+    pub state: Option<PathBuf>,
+    pub bindings: Option<PathBuf>,
+    pub aliases: AliasConfig,
+    pub libraries: BTreeSet<i32>,
+    pub stock_version: Option<String>,
+    pub atomic_acl: bool,
+    pub wan: bool,
+}
+
+impl RuntimeConfig {
+    pub fn from_env() -> Result<Self, InvalidConfig> {
+        let libraries = value("SEARCH_LIBRARY_IDS")?.unwrap_or_default();
+        let libraries = libraries
+            .split_terminator(',')
+            .map(|raw| {
+                raw.trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or(InvalidConfig)
+            })
+            .collect::<Result<_, _>>()?;
+        let bindings = match (value("WORK_KB_BINDINGS_PATH")?, value("WORK_KB_BINDINGS")?) {
+            (Some(path), Some(other)) if path != other => return Err(InvalidConfig),
+            (path, other) => path.or(other).map(Into::into),
+        };
+        let config = Self {
+            http: Config::from_env()?,
+            index: value("SEARCH_INDEX_DIR")?.map(Into::into),
+            state: value("SEARCH_STATE_DIR")?.map(Into::into),
+            bindings,
+            aliases: AliasConfig {
+                directory: value("SEARCH_ALIASES_DIR")?.map(Into::into),
+                ..Default::default()
+            }
+            .with_env(),
+            libraries,
+            stock_version: value("NAVIDROME_SERVER_VERSION")?,
+            atomic_acl: match value("SEARCH_REQUIRE_ATOMIC_ACL")?.as_deref() {
+                Some("1" | "true") => true,
+                None | Some("0" | "false") => false,
+                _ => return Err(InvalidConfig),
+            },
+            wan: match value("SEARCH_PROFILE")?.as_deref() {
+                Some("wan") => true,
+                None | Some("lan") => false,
+                _ => return Err(InvalidConfig),
+            },
+        };
+        if config.index.is_some() != config.state.is_some()
+            || config.index.is_some() && config.index == config.state
+        {
+            return Err(InvalidConfig);
+        }
+        Ok(config)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Ids,

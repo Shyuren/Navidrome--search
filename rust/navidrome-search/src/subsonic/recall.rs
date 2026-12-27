@@ -94,13 +94,13 @@ impl<R: Runtime> Hook<R> {
         let pages: Vec<_> = s.pages.iter().filter(|p| p.count > 0).collect();
         let kinds: Vec<_> = pages.iter().map(|p| p.kind).collect();
         let limit = if wide {
-            300
+            WorkKbDiversityPolicy::MAX_LIMIT
         } else {
             pages
                 .iter()
-                .map(|p| p.end() + 2)
+                .map(|page| page.end() + 2)
                 .sum::<usize>()
-                .min(if self.config.batch.is_some() { 64 } else { 24 })
+                .clamp(1, WorkKbDiversityPolicy::MAX_LIMIT)
         };
         let fetch = |q: String, kinds: Vec<Kind>, budget: &Budget| {
             if Instant::now() >= end {
