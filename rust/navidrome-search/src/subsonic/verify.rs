@@ -1,0 +1,354 @@
+use super::*;
+pub struct Approval {
+    pub shape: String,
+    pub display: String,
+    pub aliases: Vec<String>,
+}
+pub(super) struct Verified {
+    pub kind: Kind,
+    pub accepted: Option<(usize, Accepted)>,
+    pub weak: bool,
+    row: Obj,
+}
+pub(super) fn valid(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= 255 && !s.chars().any(char::is_control)
+}
+fn fold(s: &str) -> String {
+    s.to_lowercase().replace('ß', "ss").replace('ς', "σ")
+}
+pub(super) fn project(
+    raw: &str,
+    kind: Kind,
+    term: &str,
+    approval: Option<&Approval>,
+) -> Flow<String> {
+    require(!raw.trim().is_empty() && raw.len() <= 4096)?;
+    if clean(raw) {
+        return Ok(raw.into());
+    }
+    let a = approval.ok_or(Unsafe)?;
+    let value = match (kind, a.shape.as_str()) {
+        (Song, "private") => {
+            let (prefix, tail) = raw.rsplit_once(' ').ok_or(Unsafe)?;
+            let (key, secret) = tail.split_once(':').ok_or(Unsafe)?;
+            require(
+                !prefix.is_empty()
+                    && !prefix.contains([':', '='])
+                    && !raw.chars().any(char::is_control)
+                    && matches!(key.to_ascii_lowercase().as_str(), "token" | "password")
+                    && !secret.is_empty()
+                    && !secret.contains([':', '=', ';', '&'])
+                    && !secret.contains(char::is_whitespace),
+            )?;
+            let names: Vec<_> = std::iter::once(&a.display).chain(&a.aliases).collect();
+            require(names.iter().all(|n| safe(n)) && names.iter().any(|n| fold(n) == fold(term)))?;
+            a.display.clone()
+        }
+        (Song, "lead92") => raw
+            .strip_prefix('\u{92}')
+            .filter(|x| !x.starts_with(char::is_whitespace))
+            .ok_or(Unsafe)?
+            .into(),
+        _ => {
+            let marker = match (kind, a.shape.as_str()) {
+                (Song, "inner10x3") => "\x10\x10\x10",
+                (Song, "inner8d-space") => "\u{8d} ",
+                (Song, "inner92") => "\u{92}",
+                (Album, "space-90") => " \u{90}",
+                _ => return Err(Unsafe),
+            };
+            let (l, r) = raw.split_once(marker).ok_or(Unsafe)?;
+            require(
+                safe(l)
+                    && safe(r)
+                    && !l.ends_with(char::is_whitespace)
+                    && !r.starts_with(char::is_whitespace),
+            )?;
+            format!("{l} {r}")
+        }
+    };
+    require(safe(&value))?;
+    Ok(value)
+}
+fn field(kind: Kind, key: &str) -> bool {
+    matches!(key, "id" | "starred" | "userRating")
+        || kind != Song && key == "name"
+        || kind != Artist
+            && matches!(
+                key,
+                "artist" | "artistId" | "created" | "year" | "genre" | "duration" | "playCount"
+            )
+        || kind == Song
+            && matches!(
+                key,
+                "title"
+                    | "album"
+                    | "albumId"
+                    | "isDir"
+                    | "size"
+                    | "track"
+                    | "contentType"
+                    | "suffix"
+                    | "bitRate"
+                    | "discNumber"
+                    | "type"
+            )
+}
+impl Verified {
+    pub fn check_caller(&self, c: &Caller) -> Flow<()> {
+        require(self.row.values().all(|v| c.safe_fallback(v)))
+    }
+}
+pub(super) fn verify(
+    runtime: &impl Runtime,
+    stamp: &ReadStamp,
+    s: &Spec,
+    c: &Candidate,
+    mut row: Obj,
+    infer: bool,
+    refs: &mut Vec<EntityRef>,
+) -> Flow<Verified> {
+    let hit = &c.hit;
+    let key = &hit.key;
+    let kind = key.kind;
+    require(row.get("id").and_then(V::string) == Some(&key.id))?;
+    let instance = match row.get("instance").or_else(|| row.get("instanceId")) {
+        Some(v) => v.string().filter(|x| valid(x)).ok_or(Unsafe)?,
+        None => &key.id,
+    };
+    require(
+        ["instance", "instanceId"]
+            .iter()
+            .all(|k| row.get(*k).is_none_or(|v| v.string() == Some(instance)))
+            && runtime.instance(stamp, &hit.library, key, instance),
+    )?;
+    for k in [
+        "libraryIds",
+        "libraries",
+        "musicFolderIds",
+        "library_ids",
+        "library",
+    ] {
+        require(!row.contains_key(k))?
+    }
+    for k in ["musicFolderId", "libraryId", "library_id"] {
+        if let Some(v) = row.get(k) {
+            require(v.text() == Some(&hit.library))?
+        }
+    }
+    if let Some(v) = row.get("isDir") {
+        require(v.text() == Some(if kind == Song { "false" } else { "true" }))?
+    }
+    let field_name = if kind == Song { "title" } else { "name" };
+    let raw = row.get(field_name).and_then(V::string).ok_or(Unsafe)?;
+    require(row.contains_key("musicFolderId") || infer && !raw.contains('\x10'))?;
+    let a = runtime.approval(stamp, &hit.library, key);
+    let display = project(raw, kind, &s.query, a.as_ref())?;
+    let repaired = raw != display;
+    row.insert(field_name.into(), V::Str(display));
+    refs.push(key.clone());
+    for (k, target) in [
+        ("albumId", Album),
+        ("artistId", Artist),
+        ("albumArtistId", Artist),
+    ] {
+        if let Some(v) = row.get(k) {
+            let id = v.string().filter(|v| valid(v)).ok_or(Unsafe)?;
+            refs.push(EntityRef {
+                kind: target,
+                id: id.into(),
+            })
+        }
+    }
+    let mut roles = HashSet::new();
+    for edge in array(&row, "artists").ok_or(Unsafe)? {
+        let e = edge.object().ok_or(Unsafe)?;
+        if let (Some(id), Some(role)) = (
+            e.get("id").and_then(V::string).filter(|id| valid(id)),
+            e.get("role").and_then(V::string),
+        ) {
+            if matches!(role, "main" | "featured" | "album-artist" | "writer") {
+                roles.insert((id, role));
+                refs.push(EntityRef {
+                    kind: Artist,
+                    id: id.into(),
+                })
+            }
+        }
+    }
+    // Role and Lane aren't re-exported by search-runtime. Match only closed
+    // enum names, never format evidence, keys or upstream values.
+    let mut proof = vec![];
+    let mut weak = true;
+    for (i, e) in hit.evidence.iter().enumerate() {
+        let role = format!("{:?}", e.role);
+        let lane = format!("{:?}", e.lane);
+        let authorized = match &e.related {
+            None => {
+                e.relation.is_none()
+                    && (matches!(role.as_str(), "Title" | "Version")
+                        || role == "Artist" && kind == Artist
+                        || role == "Album" && kind == Album
+                        || role == "Writer" && kind == Song && lane == "WorkKb")
+            }
+            Some(r) if r.kind == Album => {
+                role == "Album" && row.get("albumId").and_then(V::string) == Some(&r.id)
+            }
+            Some(r) if r.kind == Artist => roles.contains(&(
+                r.id.as_str(),
+                match role.as_str() {
+                    "Main" => "main",
+                    "Featured" => "featured",
+                    "AlbumArtist" => "album-artist",
+                    "Writer" => "writer",
+                    _ => continue,
+                },
+            )),
+            _ => false,
+        };
+        if authorized {
+            proof.push(i as u64);
+            weak &= lane == "Typo"
+        }
+    }
+    let accepted = match c.index {
+        Some((p, hit)) => Some((
+            p,
+            Accepted {
+                hit,
+                proof,
+                primary_complete: false,
+            },
+        )),
+        None => {
+            require(!proof.is_empty())?;
+            None
+        }
+    };
+    let album = row.get("albumId").and_then(V::string).map(|id| EntityRef {
+        kind: Album,
+        id: id.into(),
+    });
+    let mut public = Obj::new();
+    for (k, mut v) in row {
+        require(clean(&k))?;
+        if !v.clean() {
+            if matches!(k.as_str(), "album" | "albums" | "sortAlbumName") {
+                let a = runtime
+                    .approval(stamp, &hit.library, album.as_ref().ok_or(Unsafe)?)
+                    .ok_or(Unsafe)?;
+                require(a.shape == "space-90" && safe(&a.display))?;
+                if k != "album" {
+                    continue;
+                }
+                v = V::Str(a.display)
+            } else if repaired && k.starts_with("sort") {
+                continue;
+            } else {
+                return Err(Unsafe);
+            }
+        }
+        if field(kind, &k) && v.text().is_some() {
+            public.insert(k, v);
+        }
+    }
+    if kind == Song {
+        public.insert("isDir".into(), V::Atom("false".into()));
+    }
+    if kind == Album && s.op == Endpoint::Search2 {
+        let title = public.remove("name").ok_or(Unsafe)?;
+        public.insert("title".into(), title);
+        public.insert("isDir".into(), V::Atom("true".into()));
+    }
+    Ok(Verified {
+        kind,
+        row: public,
+        weak,
+        accepted,
+    })
+}
+pub(super) fn wire(json: bool, status: u16, bytes: impl Into<axum::body::Bytes>) -> Response {
+    let bytes = bytes.into();
+    Response::builder()
+        .status(status)
+        .header(
+            "content-type",
+            if json {
+                "application/json"
+            } else {
+                "application/xml"
+            },
+        )
+        .header("content-length", bytes.len())
+        .header("cache-control", "private, no-store")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+pub(super) fn failure(json: bool, meta: &Obj, status: u16, code: u32, message: &str) -> Response {
+    let mut m = meta.clone();
+    m.insert("status".into(), V::Str("failed".into()));
+    m.insert(
+        "error".into(),
+        V::Obj(Obj::from([
+            ("code".into(), V::Atom(code.to_string())),
+            ("message".into(), V::Str(message.into())),
+        ])),
+    );
+    wire(json, status, encode(m, json))
+}
+pub(super) fn render(s: &Spec, meta: &Obj, rows: Vec<Verified>) -> Flow<Response> {
+    let mut m = meta.clone();
+    m.insert("status".into(), V::Str("ok".into()));
+    let mut groups = Obj::new();
+    let term = fold(&s.query);
+    for page in &s.pages {
+        let mut seen = HashSet::new();
+        let mut visible = vec![];
+        for v in rows.iter().filter(|r| r.kind == page.kind) {
+            let id = v.row.get("id").and_then(V::string).ok_or(Unsafe)?;
+            if !seen.insert(id) {
+                continue;
+            }
+            if s.legacy()
+                && !["title", "artist", "album"].iter().any(|k| {
+                    v.row
+                        .get(*k)
+                        .and_then(V::string)
+                        .is_some_and(|x| fold(x).contains(&term))
+                })
+            {
+                continue;
+            }
+            visible.push(V::Obj(v.row.clone()))
+        }
+        let key = if s.legacy() {
+            groups.insert("totalHits".into(), V::Atom(visible.len().to_string()));
+            groups.insert("offset".into(), V::Atom(page.offset.to_string()));
+            "match"
+        } else {
+            name(page.kind)
+        };
+        groups.insert(
+            key.into(),
+            V::Array(
+                visible
+                    .into_iter()
+                    .skip(page.offset)
+                    .take(page.count)
+                    .collect(),
+            ),
+        );
+    }
+    m.insert(
+        match s.op {
+            Endpoint::Search => "searchResult",
+            Endpoint::Search2 => "searchResult2",
+            _ => "searchResult3",
+        }
+        .into(),
+        V::Obj(groups),
+    );
+    let body = encode(m, s.json);
+    require(body.len() <= LIMIT)?;
+    Ok(wire(s.json, 200, body))
+}

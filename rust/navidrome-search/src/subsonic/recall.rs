@@ -1,0 +1,360 @@
+use super::*;
+use search_runtime::knowledge::aliases::AliasSnapshot;
+pub(super) struct Candidate {
+    pub hit: Hit,
+    pub index: Option<(usize, u64)>,
+}
+pub(super) struct Plan<'a> {
+    pub items: Vec<&'a Candidate>,
+    pub(super) required: Vec<(Kind, usize)>,
+}
+impl Plan<'_> {
+    pub fn complete(&self, rows: &[Verified]) -> Flow<()> {
+        if self
+            .required
+            .iter()
+            .any(|(k, n)| rows.iter().filter(|v| v.kind == *k).count() < *n)
+        {
+            return Err(Incomplete);
+        }
+        Ok(())
+    }
+}
+pub(super) struct Catalog<S> {
+    pub stamp: ReadStamp,
+    pub route: RoutingEpoch,
+    pub aliases: Arc<AliasSnapshot>,
+    sessions: Vec<S>,
+    budget: Budget,
+    items: Vec<Candidate>,
+    strict: bool,
+}
+fn engine(e: SearchError) -> Stop {
+    match e {
+        SearchError::Cancelled => Cancelled,
+        SearchError::Stale => Stale,
+        _ => Unavailable,
+    }
+}
+// Optional leases have their own lifetime. Charge elapsed optional time to
+// the total recall allowance, never to the primary lease's TTL.
+pub(super) fn keep_extras(total: Duration, optional: Duration) -> Flow<bool> {
+    if total.saturating_sub(optional) >= Budget::HARD {
+        return Err(Unavailable);
+    }
+    Ok(total < Budget::HARD)
+}
+fn merge(mut main: Vec<Candidate>, extra: Vec<Hit>, limit: usize) -> Vec<Candidate> {
+    let mut added = vec![];
+    for mut hit in extra {
+        hit.evidence
+            .retain(|e| matches!(format!("{:?}", e.lane).as_str(), "Literal" | "WorkKb"));
+        if hit.evidence.is_empty() || added.iter().any(|c: &Candidate| c.hit.key == hit.key) {
+            continue;
+        }
+        if let Some(i) = main.iter().position(|c| c.hit.key == hit.key) {
+            if main[i].hit.library != hit.library || !weak(&main[i].hit) {
+                continue;
+            }
+            main.remove(i);
+        } else if main.len() + added.len() >= limit {
+            continue;
+        }
+        added.push(Candidate { hit, index: None })
+    }
+    if added.is_empty() {
+        return main;
+    }
+    let (mut strong, weak): (Vec<_>, Vec<_>) = main.into_iter().partition(|c| !weak(&c.hit));
+    strong.extend(added);
+    strong.extend(weak);
+    strong
+}
+fn weak(hit: &Hit) -> bool {
+    hit.evidence
+        .iter()
+        .all(|e| format!("{:?}", e.lane) == "Typo")
+}
+impl<R: Runtime> Hook<R> {
+    pub(super) fn recall(
+        &self,
+        s: &Spec,
+        scope: &Scope,
+        wide: bool,
+        end: Instant,
+    ) -> Flow<Catalog<R::Session>> {
+        let (stamp, route) = self.runtime.current();
+        if stamp.generation.trim().is_empty()
+            || stamp.source_instance.trim().is_empty()
+            || stamp.source_key.trim().is_empty()
+        {
+            return Err(Stale);
+        }
+        let aliases = self.expander.snapshot();
+        let pages: Vec<_> = s.pages.iter().filter(|p| p.count > 0).collect();
+        let kinds: Vec<_> = pages.iter().map(|p| p.kind).collect();
+        let limit = if wide {
+            300
+        } else {
+            pages
+                .iter()
+                .map(|p| p.end() + 2)
+                .sum::<usize>()
+                .min(if self.config.batch.is_some() { 64 } else { 24 })
+        };
+        let fetch = |q: String, kinds: Vec<Kind>, budget: &Budget| {
+            if Instant::now() >= end {
+                return Err(Unavailable);
+            }
+            let session = self.runtime.acquire(budget).map_err(engine)?;
+            if session.stamp() != stamp {
+                return Err(Stale);
+            }
+            let set = session
+                .search(
+                    SearchPlan {
+                        q,
+                        kinds: kinds.clone(),
+                        libraries: scope.target.iter().map(ToString::to_string).collect(),
+                        filters: Filter {
+                            ids: vec![],
+                            year_min: None,
+                            year_max: None,
+                            genres: vec![],
+                        },
+                        offset: 0,
+                        limit,
+                        semantic_mode: SemanticMode::Off,
+                        diversity: Default::default(),
+                    },
+                    budget,
+                )
+                .map_err(engine)?;
+            budget.check(Instant::now()).map_err(engine)?;
+            if Instant::now() >= end {
+                return Err(Unavailable);
+            }
+            if set.stamp != stamp || self.runtime.current() != (stamp.clone(), route) {
+                return Err(Stale);
+            }
+            require(
+                set.hits.len() <= limit
+                    && set.hits.iter().all(|h| {
+                        kinds.contains(&h.key.kind)
+                            && valid(&h.key.id)
+                            && scope.target.iter().any(|n| n.to_string() == h.library)
+                    }),
+            )?;
+            Ok((session, set))
+        };
+        let start = Instant::now();
+        let allowance = Duration::from_millis(150);
+        let until = start
+            + allowance.min(
+                end.saturating_duration_since(start)
+                    .saturating_sub(allowance),
+            );
+        let optional_budget = Budget::default();
+        let mut extra = vec![];
+        for (q, k) in aliases.expand(&s.query, &kinds, &stamp).map_err(engine)? {
+            if until
+                .min(optional_budget.hard_deadline())
+                .saturating_duration_since(Instant::now())
+                < Duration::from_millis(12)
+            {
+                break;
+            }
+            if let Ok((lease, set)) = fetch(q, vec![k], &optional_budget) {
+                if set.cut.is_empty()
+                    && Instant::now() + Duration::from_millis(5) < until
+                    && lease.check(&[]).is_ok()
+                {
+                    extra.extend(set.hits)
+                }
+            }
+        }
+        let optional = start.elapsed();
+        let budget = Budget::default();
+        let (main, set) = fetch(s.query.clone(), kinds.clone(), &budget)?;
+        let keep = keep_extras(start.elapsed(), optional)?;
+        if !set.cut.is_empty() && (!wide || set.hits.is_empty()) {
+            return Err(Unavailable);
+        }
+        let quota = set.cut == [Cut::Quota];
+        let mut strict = set
+            .cut
+            .iter()
+            .any(|cut| !matches!(cut, Cut::Soft | Cut::Forms));
+        let mut sessions = vec![main];
+        let mut items = vec![];
+        let mut append = |hits: Vec<Hit>, part| {
+            items.extend(hits.into_iter().enumerate().map(|(i, hit)| Candidate {
+                hit,
+                index: Some((part, i as u64)),
+            }))
+        };
+        if quota && kinds.contains(&Song) && kinds.len() > 1 {
+            if pages
+                .iter()
+                .map(|p| {
+                    p.end()
+                        .min(set.hits.iter().filter(|h| h.key.kind == p.kind).count())
+                })
+                .sum::<usize>()
+                > 64
+            {
+                return Err(Unavailable);
+            }
+            for song in [true, false] {
+                let (session, split) = fetch(
+                    s.query.clone(),
+                    kinds
+                        .iter()
+                        .copied()
+                        .filter(|k| (*k == Song) == song)
+                        .collect(),
+                    &budget,
+                )?;
+                if !split.cut.is_empty() {
+                    return Err(Unavailable);
+                }
+                append(split.hits, sessions.len());
+                sessions.push(session)
+            }
+            if !set.hits.iter().all(|h| {
+                items
+                    .iter()
+                    .any(|c| c.hit.key == h.key && c.hit.library == h.library)
+            }) {
+                return Err(Stale);
+            }
+            strict = false;
+        } else {
+            append(set.hits, 0);
+            if keep && !quota {
+                items = merge(items, extra, limit)
+            }
+        }
+        let mut seen = HashSet::new();
+        require(
+            items
+                .iter()
+                .all(|c| seen.insert((c.hit.key.kind, &c.hit.key.id))),
+        )?;
+        let result = Catalog {
+            stamp,
+            route,
+            aliases,
+            sessions,
+            budget,
+            items,
+            strict,
+        };
+        result.check(&[])?;
+        Ok(result)
+    }
+}
+impl<S: SearchSession> Catalog<S> {
+    pub fn check(&self, refs: &[EntityRef]) -> Flow<()> {
+        self.budget.check(Instant::now()).map_err(engine)?;
+        for session in &self.sessions {
+            session.check(refs).map_err(|_| Stale)?
+        }
+        Ok(())
+    }
+    pub fn plan(&self, s: &Spec, cap: usize) -> Flow<Plan<'_>> {
+        let mut items = vec![];
+        let mut required = vec![];
+        let mut groups = vec![];
+        for p in s.pages.iter().filter(|p| p.count > 0) {
+            let rows: Vec<_> = self
+                .items
+                .iter()
+                .filter(|c| c.hit.key.kind == p.kind)
+                .collect();
+            if self.strict && rows.len() < p.end() {
+                return Err(Unavailable);
+            }
+            groups.push((p, rows, 0usize))
+        }
+        for extra in [0, 2] {
+            loop {
+                let before = items.len();
+                for (p, rows, n) in &mut groups {
+                    if *n < rows.len().min(p.end() + extra) {
+                        if items.len() == cap {
+                            if extra == 0 {
+                                return Err(Unavailable);
+                            }
+                            break;
+                        }
+                        items.push(rows[*n]);
+                        *n += 1
+                    }
+                }
+                if before == items.len() {
+                    break;
+                }
+            }
+        }
+        for (p, rows, n) in groups {
+            if self.strict || n < rows.len() {
+                required.push((p.kind, p.end()))
+            }
+        }
+        Ok(Plan { items, required })
+    }
+    pub fn rank(&self, mut rows: Vec<Verified>) -> Flow<Vec<Verified>> {
+        let has_extras = rows.iter().any(|r| r.accepted.is_none());
+        let mut strong = vec![];
+        let mut weak = vec![];
+        for (part, session) in self.sessions.iter().enumerate() {
+            let accepted: Vec<_> = rows
+                .iter()
+                .filter_map(|r| {
+                    r.accepted
+                        .as_ref()
+                        .filter(|(p, _)| *p == part)
+                        .map(|(_, a)| a.clone())
+                })
+                .collect();
+            if accepted.is_empty() {
+                continue;
+            }
+            let result = session
+                .rank(
+                    VerifiedHits {
+                        stamp: self.stamp.clone(),
+                        accepted,
+                    },
+                    &self.budget,
+                )
+                .map_err(engine)?;
+            require(result.folded.is_empty())?;
+            for i in result.order {
+                let pos = rows
+                    .iter()
+                    .position(|r| {
+                        r.accepted
+                            .as_ref()
+                            .is_some_and(|(p, a)| *p == part && a.hit == i)
+                    })
+                    .ok_or(Unsafe)?;
+                let row = rows.remove(pos);
+                require(
+                    row.accepted
+                        .as_ref()
+                        .is_some_and(|(_, a)| !a.proof.is_empty()),
+                )?;
+                if has_extras && row.weak {
+                    weak.push(row)
+                } else {
+                    strong.push(row)
+                }
+            }
+        }
+        strong.extend(rows.into_iter().filter(|r| r.accepted.is_none()));
+        strong.extend(weak);
+        Ok(strong)
+    }
+}

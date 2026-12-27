@@ -1,0 +1,512 @@
+use super::*;
+use axum::http::header::*;
+use std::{net::IpAddr, pin::Pin};
+/// Transport supplied by deployment, outside the public HTTP pool. Must create
+/// a fresh CA-verified mTLS connection to the pinned IP, without proxy or
+/// redirects. POST form only to /internal/v1/subsonic/resolve.
+pub trait PrivateBatch: Send + Sync {
+    fn peer(&self) -> BatchPeer;
+    fn resolve(
+        &self,
+        peer: BatchPeer,
+        form: String,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send + '_>>;
+}
+pub struct BatchPeer {
+    pub ip: IpAddr,
+    pub https: bool,
+    pub ca_verified: bool,
+    pub client_certificate: bool,
+    pub source: ReadStamp,
+}
+impl BatchPeer {
+    pub(super) fn valid(&self, stamp: &ReadStamp) -> bool {
+        self.https
+            && self.ca_verified
+            && self.client_certificate
+            && self.source == *stamp
+            && match self.ip {
+                IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+                IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+            }
+    }
+}
+pub(super) struct Caller {
+    pool: Pool,
+    headers: HeaderMap,
+    auth: String,
+    pub(super) batch_auth: bool,
+    json: bool,
+    pub deadline: tokio::time::Instant,
+    remaining: AtomicUsize,
+}
+#[derive(PartialEq)]
+pub(super) struct Scope {
+    pub allowed: Libraries,
+    pub target: Libraries,
+    pub meta: Obj,
+}
+fn escape(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char)
+        } else {
+            write!(out, "%{b:02X}").unwrap()
+        }
+    }
+    out
+}
+fn denied(r: &Response) -> bool {
+    matches!(r.status().as_u16(), 401 | 403)
+}
+fn denial(r: Response) -> Response {
+    let mut out = r.status().into_response();
+    for v in r.headers().get_all(WWW_AUTHENTICATE) {
+        out.headers_mut().append(WWW_AUTHENTICATE, v.clone());
+    }
+    out.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    out
+}
+fn library(v: &V) -> Option<i32> {
+    let x = v.text()?;
+    if !x.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    x.parse().ok().filter(|n| *n > 0)
+}
+pub(super) fn meta_default() -> Obj {
+    Obj::from([
+        ("version".into(), V::Str("1.16.1".into())),
+        ("xmlns".into(), V::Str("http://subsonic.org/restapi".into())),
+    ])
+}
+fn metadata(m: &Obj) -> Flow<Obj> {
+    let mut meta = meta_default();
+    for key in ["version", "xmlns", "type", "serverVersion", "openSubsonic"] {
+        if let Some(v) = m.get(key) {
+            let t = v.text().ok_or(Unsafe)?;
+            require(
+                clean(t)
+                    && (v.string().is_some()
+                        || key == "openSubsonic" && matches!(t, "true" | "false")),
+            )?;
+            meta.insert(key.into(), v.clone());
+        }
+    }
+    Ok(meta)
+}
+pub(super) fn directories(root: &Obj, requested: &[i32], json: bool) -> Flow<Scope> {
+    let meta = metadata(root)?;
+    let folders = root.get("musicFolders").and_then(V::object).ok_or(Unsafe)?;
+    let allowed = array(folders, "musicFolder")
+        .ok_or(Unsafe)?
+        .iter()
+        .map(|v| library(v.object()?.get("id")?))
+        .collect::<Option<Libraries>>()
+        .ok_or(Unsafe)?;
+    for id in requested {
+        if !allowed.contains(id) {
+            return reject(failure(
+                json,
+                &meta,
+                200,
+                70,
+                &format!("Library {id} not found or not accessible"),
+            ));
+        }
+    }
+    let target = if requested.is_empty() {
+        allowed.clone()
+    } else {
+        requested.iter().copied().collect()
+    };
+    Ok(Scope {
+        allowed,
+        target,
+        meta,
+    })
+}
+impl Caller {
+    pub fn new(s: &Search, h: &HeaderMap, pool: Pool) -> Self {
+        let mut headers = HeaderMap::new();
+        for key in [AUTHORIZATION, COOKIE, USER_AGENT] {
+            for value in h.get_all(&key) {
+                headers.append(key.clone(), value.clone());
+            }
+        }
+        let mut pairs = BTreeMap::new();
+        let mut batch_auth = !h.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "cookie" | "authorization" | "remote-user" | "forwarded"
+            ) || k.as_str().starts_with("x-")
+        });
+        for (k, v) in s.params.iter().chain(&s.form) {
+            if AUTH.contains(&k.as_str()) && pairs.insert(k.as_str(), v.as_str()).is_some() {
+                batch_auth = false
+            }
+        }
+        let has = |k: &str| pairs.get(k).is_some_and(|v| !v.is_empty());
+        batch_auth &= has("u")
+            && ((has("p") && !pairs.contains_key("t") && !pairs.contains_key("s"))
+                || (!pairs.contains_key("p") && has("t") && has("s")));
+        let json = pairs
+            .get("f")
+            .is_some_and(|v| v.eq_ignore_ascii_case("json"));
+        let auth = pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={}", escape(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        Self {
+            pool,
+            headers,
+            auth,
+            batch_auth,
+            json,
+            deadline: s.deadline,
+            remaining: AtomicUsize::new(3 * LIMIT),
+        }
+    }
+    async fn get(&self, op: &str, id: Option<&str>) -> Flow<Response> {
+        let mut uri = format!("/rest/{op}.view?{}", self.auth);
+        if let Some(id) = id {
+            uri.push_str("&id=");
+            uri.push_str(&escape(id))
+        }
+        let mut request = Request::get(uri).body(Body::empty()).map_err(|_| Unsafe)?;
+        *request.headers_mut() = self.headers.clone();
+        let r = self.pool.subsonic(request, self.deadline).await;
+        if denied(&r) {
+            return reject(denial(r));
+        }
+        Ok(r)
+    }
+    async fn bytes(&self, r: Response) -> Flow<axum::body::Bytes> {
+        require(
+            r.headers()
+                .get_all(CONTENT_ENCODING)
+                .iter()
+                .all(|v| v == "identity"),
+        )?;
+        let b = to_bytes(
+            r.into_body(),
+            LIMIT.min(self.remaining.load(Ordering::Acquire)),
+        )
+        .await
+        .map_err(|_| Unsafe)?;
+        self.remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_sub(b.len())
+            })
+            .map_err(|_| Unsafe)?;
+        Ok(b)
+    }
+    async fn frame(&self, r: Response) -> Flow<Obj> {
+        if denied(&r) {
+            return reject(denial(r));
+        }
+        if r.status() != StatusCode::OK {
+            return Err(Unavailable);
+        }
+        let b = self.bytes(r).await?;
+        let m = decode(&b).ok_or(Unsafe)?;
+        require(
+            metadata(&m)?
+                .values()
+                .all(|v| v.string().is_none_or(|x| !self.echo(x))),
+        )?;
+        match m.get("status").and_then(V::string) {
+            Some("ok") if !m.contains_key("error") => Ok(m),
+            Some("failed") => {
+                let error = m.get("error").and_then(V::object).ok_or(Unsafe)?;
+                let code = error
+                    .get("code")
+                    .and_then(V::text)
+                    .and_then(|x| x.parse().ok())
+                    .ok_or(Unsafe)?;
+                let msg = error
+                    .get("message")
+                    .and_then(V::string)
+                    .filter(|x| clean(x) && !self.echo(x))
+                    .unwrap_or("Request rejected");
+                reject(failure(self.json, &metadata(&m)?, 200, code, msg))
+            }
+            _ => Err(Unsafe),
+        }
+    }
+    fn echo(&self, x: &str) -> bool {
+        let contains = |secret: &str| {
+            !secret.is_empty()
+                && (x == secret
+                    || secret.len() >= 6 && x.contains(secret)
+                    || x.split(|c: char| !c.is_alphanumeric())
+                        .any(|part| part == secret))
+        };
+        self.auth
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .any(|(k, v)| {
+                matches!(k, "p" | "s" | "t")
+                    && (contains(v) || unquote(v).is_some_and(|v| contains(&v)))
+            })
+            || self.headers.iter().any(|(k, v)| {
+                k != USER_AGENT
+                    && v.to_str().is_ok_and(|v| {
+                        if k == COOKIE {
+                            v.split(';')
+                                .filter_map(|pair| pair.split_once('='))
+                                .any(|(_, value)| contains(value.trim()))
+                        } else {
+                            contains(v.split_once(' ').map_or(v, |(_, v)| v))
+                        }
+                    })
+            })
+    }
+    pub async fn authorize(&self, requested: &[i32]) -> Flow<Scope> {
+        let result = async {
+            let r = self.get("getMusicFolders", None).await?;
+            // Pool synthesizes a plain 502 for IO failures. A protocol
+            // upstream 502 with a Date header remains an upstream rejection.
+            if r.status() == StatusCode::BAD_GATEWAY && !r.headers().contains_key(DATE) {
+                return Err(Unavailable);
+            }
+            let root =
+                self.frame(r)
+                    .await
+                    .map_err(|e| if matches!(e, Unavailable) { Unsafe } else { e })?;
+            directories(&root, requested, self.json)
+        }
+        .await;
+        match result {
+            Err(e @ (Unavailable | Unsafe)) => reject(failure(
+                self.json,
+                &meta_default(),
+                if matches!(e, Unavailable) { 503 } else { 502 },
+                0,
+                "Upstream unavailable",
+            )),
+            other => other,
+        }
+    }
+    pub async fn recheck(&self, scope: &Scope) -> Flow<()> {
+        if self.authorize(&[]).await?.allowed_meta() != scope.allowed_meta() {
+            return reject(failure(
+                self.json,
+                &scope.meta,
+                200,
+                70,
+                "Library not accessible",
+            ));
+        }
+        Ok(())
+    }
+    async fn one(&self, scope: &Scope, key: &EntityRef) -> Flow<Option<Obj>> {
+        self.recheck(scope).await?;
+        let r = self
+            .get(
+                match key.kind {
+                    Song => "getSong",
+                    Album => "getAlbum",
+                    Artist => "getArtist",
+                },
+                Some(&key.id),
+            )
+            .await?;
+        if r.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if r.status() != StatusCode::OK {
+            return Err(Incomplete);
+        }
+        let mut m = self.frame(r).await?;
+        require(
+            metadata(&m)? == scope.meta
+                && GROUPS
+                    .iter()
+                    .all(|k| m.contains_key(name(*k)) == (*k == key.kind)),
+        )?;
+        let Some(V::Obj(row)) = m.remove(name(key.kind)) else {
+            return Err(Unsafe);
+        };
+        Ok(Some(row))
+    }
+    pub async fn stock(
+        self: &Arc<Self>,
+        scope: Arc<Scope>,
+        slots: Arc<Semaphore>,
+        plan: &Plan<'_>,
+        wide: bool,
+    ) -> Flow<Vec<Option<Obj>>> {
+        let mut rows = vec![];
+        for chunk in plan.items.chunks(6) {
+            let mut reads = tokio::task::JoinSet::new();
+            for (i, candidate) in chunk.iter().enumerate() {
+                let (caller, scope, slots, key) = (
+                    self.clone(),
+                    scope.clone(),
+                    slots.clone(),
+                    candidate.hit.key.clone(),
+                );
+                reads.spawn(async move {
+                    let _permit = slots.acquire().await.map_err(|_| Cancelled)?;
+                    caller.one(&scope, &key).await.map(|row| (i, row))
+                });
+            }
+            let mut pending = None;
+            let base = rows.len();
+            rows.resize(base + chunk.len(), None);
+            while let Some(result) = reads.join_next().await {
+                match result.unwrap_or(Err(Unsafe)) {
+                    Ok((i, row)) => rows[base + i] = row,
+                    Err(e @ Rejected(_)) => {
+                        reads.shutdown().await;
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        if pending.is_none() || matches!(e, Unsafe) {
+                            pending = Some(e)
+                        }
+                    }
+                }
+            }
+            if !wide {
+                self.recheck(&scope).await?
+            }
+            if let Some(e) = pending {
+                return Err(e);
+            }
+        }
+        Ok(rows)
+    }
+    pub async fn batch(
+        &self,
+        b: &dyn PrivateBatch,
+        stamp: &ReadStamp,
+        s: &Spec,
+        scope: &Scope,
+        plan: &Plan<'_>,
+    ) -> Flow<Vec<Option<Obj>>> {
+        let peer = b.peer();
+        if !self.batch_auth || !peer.valid(stamp) {
+            return Err(Unavailable);
+        }
+        if plan.items.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut form = format!(
+            "{}&shape={}",
+            self.auth,
+            match s.op {
+                Endpoint::Search => "search",
+                Endpoint::Search2 => "search2",
+                _ => "search3",
+            }
+        );
+        for id in &scope.target {
+            form.push_str(&format!("&musicFolderId={id}"))
+        }
+        for c in &plan.items {
+            form.push_str(&format!(
+                "&{}Id={}",
+                name(c.hit.key.kind),
+                escape(&c.hit.key.id)
+            ))
+        }
+        require(form.len() <= 65536 && form.split('&').count() <= 128 && plan.items.len() <= 64)?;
+        let m = self.frame(b.resolve(peer, form).await).await?;
+        batch_rows(&m, scope, plan)
+    }
+    pub(super) fn safe_fallback(&self, v: &V) -> bool {
+        match v {
+            V::Obj(m) => m.iter().all(|(k, v)| {
+                clean(k)
+                    && !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "password"
+                            | "token"
+                            | "secret"
+                            | "authorization"
+                            | "cookie"
+                            | "apikey"
+                            | "access_token"
+                            | "p"
+                            | "t"
+                            | "s"
+                    )
+                    && self.safe_fallback(v)
+            }),
+            V::Array(a) => a.iter().all(|v| self.safe_fallback(v)),
+            V::Str(x) => clean(x) && !self.echo(x),
+            _ => true,
+        }
+    }
+    pub async fn fallback(&self, r: Request) -> Response {
+        let r = self.pool.search(r, self.deadline).await;
+        if denied(&r) {
+            return denial(r);
+        }
+        let status = r.status();
+        let Ok(bytes) = self.bytes(r).await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        if status != StatusCode::OK
+            || !decode(&bytes).is_some_and(|m| {
+                let envelope = match m.get("status").and_then(V::string) {
+                    Some("ok") => {
+                        !m.contains_key("error")
+                            && ["searchResult2", "searchResult3"]
+                                .iter()
+                                .any(|k| m.get(*k).and_then(V::object).is_some())
+                    }
+                    Some("failed") => m.get("error").and_then(V::object).is_some(),
+                    _ => false,
+                };
+                envelope && self.safe_fallback(&V::Obj(m))
+            })
+        {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        wire(self.json, 200, bytes)
+    }
+}
+impl Scope {
+    fn allowed_meta(&self) -> (&Libraries, &Obj) {
+        (&self.allowed, &self.meta)
+    }
+}
+pub(super) fn batch_rows(m: &Obj, scope: &Scope, plan: &Plan<'_>) -> Flow<Vec<Option<Obj>>> {
+    require(m.get("version").and_then(V::string) == Some("1.16.1"))?;
+    let data = m.get("resolve").and_then(V::object).ok_or(Unsafe)?;
+    require(
+        data.keys()
+            .all(|k| matches!(k.as_str(), "musicFolderId" | "artist" | "album" | "song")),
+    )?;
+    let ids = array(data, "musicFolderId").ok_or(Unsafe)?;
+    require(
+        ids.len() == scope.target.len()
+            && ids
+                .iter()
+                .map(library)
+                .collect::<Option<Libraries>>()
+                .as_ref()
+                == Some(&scope.target),
+    )?;
+    let mut rows = vec![None; plan.items.len()];
+    for k in GROUPS {
+        for item in array(data, name(k)).ok_or(Unsafe)? {
+            let obj = item.object().ok_or(Unsafe)?;
+            let id = obj.get("id").and_then(V::string).ok_or(Unsafe)?;
+            let i = plan
+                .items
+                .iter()
+                .position(|c| c.hit.key.kind == k && c.hit.key.id == id)
+                .ok_or(Unsafe)?;
+            require(rows[i].replace(obj.clone()).is_none())?
+        }
+    }
+    Ok(rows)
+}

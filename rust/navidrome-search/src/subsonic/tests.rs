@@ -1,0 +1,935 @@
+use super::*;
+use axum::Router;
+use std::sync::atomic::AtomicBool;
+fn stamp() -> ReadStamp {
+    ReadStamp {
+        source_key: "owner".into(),
+        source_instance: "instance".into(),
+        owner_fingerprint: "digest".into(),
+        generation: "gen".into(),
+        logical_revision: LogicalRevision(1),
+        physical_revision: PhysicalRevision(1),
+        visible_seq: VisibleSeq(1),
+        authorization_epoch: AuthEpoch(1),
+        deletion_epoch: DeletionEpoch(1),
+        policy_version: "policy".into(),
+        kb_version: "kb".into(),
+        bindings_digest: "digest".into(),
+        alias_version: String::new(),
+    }
+}
+#[derive(Default)]
+struct Fixture {
+    version: String,
+    live: Arc<AtomicUsize>,
+    fail: AtomicBool,
+    n: usize,
+    cut: Vec<Cut>,
+    bad_rank: bool,
+    timeout: bool,
+    split: Option<u8>,
+    order: Vec<u64>,
+    folded: Vec<Pair>,
+}
+struct Lease {
+    stamp: ReadStamp,
+    live: Arc<AtomicUsize>,
+    n: usize,
+    cut: Vec<Cut>,
+    bad_rank: bool,
+    timeout: bool,
+    split: Option<u8>,
+    order: Vec<u64>,
+    folded: Vec<Pair>,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+fn candidate(kind: Kind, i: usize) -> Candidate {
+    Candidate {
+        index: Some((0, i as u64)),
+        hit: Hit {
+            key: EntityRef {
+                kind,
+                id: i.to_string(),
+            },
+            library: "1".into(),
+            score: 1,
+            mask: 0,
+            evidence: vec![],
+        },
+    }
+}
+impl SearchSession for Lease {
+    fn stamp(&self) -> ReadStamp {
+        self.stamp.clone()
+    }
+    fn search(&self, p: SearchPlan, _: &Budget) -> Result<CandidateSet, SearchError> {
+        if self.timeout {
+            return Err(SearchError::Deadline);
+        }
+        assert_eq!(p.libraries, ["1"]);
+        let part = self.split.is_some() && p.kinds.len() == 1;
+        let mut stamp = self.stamp();
+        if part && self.split == Some(1) {
+            stamp.logical_revision = LogicalRevision(2)
+        }
+        if part && self.split == Some(2) {
+            stamp.authorization_epoch = AuthEpoch(2)
+        }
+        let hits = if p.kinds.contains(&Song) && !(part && self.split == Some(3)) {
+            (0..self.n.min(p.limit))
+                .map(|i| candidate(Song, i).hit)
+                .collect()
+        } else {
+            vec![]
+        };
+        Ok(CandidateSet {
+            hits,
+            cut: if part { vec![] } else { self.cut.clone() },
+            stamp,
+        })
+    }
+    fn rank(&self, v: VerifiedHits, _: &Budget) -> Result<RankedSet, SearchError> {
+        assert!(v.accepted.iter().all(|a| !a.primary_complete));
+        Ok(RankedSet {
+            order: if self.bad_rank {
+                vec![90]
+            } else {
+                self.order.clone()
+            },
+            folded: self.folded.clone(),
+        })
+    }
+    fn check(&self, _: &[EntityRef]) -> Result<(), SearchError> {
+        Ok(())
+    }
+}
+impl Runtime for Fixture {
+    type Session = Lease;
+    type Guard = ();
+    fn current(&self) -> (ReadStamp, RoutingEpoch) {
+        let mut st = stamp();
+        st.alias_version = self.version.clone();
+        (st, RoutingEpoch(1))
+    }
+    fn acquire(&self, _: &Budget) -> Result<Lease, SearchError> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Ok(Lease {
+            stamp: self.current().0,
+            live: self.live.clone(),
+            n: self.n,
+            cut: self.cut.clone(),
+            bad_rank: self.bad_rank,
+            timeout: self.timeout,
+            split: self.split,
+            order: self.order.clone(),
+            folded: self.folded.clone(),
+        })
+    }
+    fn instance(&self, _: &ReadStamp, _: &str, key: &EntityRef, id: &str) -> bool {
+        key.id == id
+    }
+    fn guard(&self, _: &ReadStamp, _: RoutingEpoch, _: &[EntityRef]) -> Option<()> {
+        (!self.fail.load(Ordering::SeqCst)).then_some(())
+    }
+    fn approval(&self, _: &ReadStamp, _: &str, _: &EntityRef) -> Option<Approval> {
+        None
+    }
+}
+fn hook(mut runtime: Fixture) -> Hook<Fixture> {
+    let expander = QueryExpander::new(Default::default());
+    runtime.version = expander.snapshot().alias_version.clone();
+    Hook::new(
+        runtime,
+        expander,
+        Config {
+            libraries: Some([1].into()),
+            stock_version: Some("test".into()),
+            require_atomic_acl: false,
+            wan: false,
+            batch: None,
+        },
+    )
+}
+fn row(kind: Kind, i: usize) -> Obj {
+    Obj::from([
+        ("id".into(), V::Str(i.to_string())),
+        ("musicFolderId".into(), V::Atom("1".into())),
+        (
+            if kind == Song { "title" } else { "name" }.into(),
+            V::Str("中文 & < > \" '".into()),
+        ),
+        ("path".into(), V::Str("hidden".into())),
+    ])
+}
+async fn serve(app: Router) -> (crate::config::Config, tokio::task::JoinHandle<()>) {
+    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = crate::config::Config {
+        upstream: format!("http://{}", sock.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+        ..Default::default()
+    };
+    (
+        config,
+        tokio::spawn(async move { axum::serve(sock, app).await.unwrap() }),
+    )
+}
+async fn body(r: Response) -> String {
+    String::from_utf8(to_bytes(r.into_body(), LIMIT).await.unwrap().to_vec()).unwrap()
+}
+async fn send(client: &Pool, method: Method, path: &str, form: &str) -> Response {
+    let mut r = Request::builder().method(method).uri(path);
+    if !form.is_empty() {
+        r = r.header(
+            "content-type",
+            "application/x-www-form-urlencoded; charset=utf-8",
+        )
+    }
+    client
+        .forward(r.body(Body::from(form.to_owned())).unwrap())
+        .await
+}
+// Python 2c1b7078 visible_groups and standard_xml, synthetic pre-ranked rows.
+// Exercise V3-03 over TCP, including ordered URL/form input and literal escapes.
+struct Matrix;
+impl SearchHook for Matrix {
+    async fn handle(&self, s: Search, _: Request, _: Pool) -> Response {
+        if s.libraries != [1] || s.term != "中文" {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let spec = Spec::parse(&s).unwrap();
+        let mut rows = vec![];
+        for k in GROUPS {
+            for i in [0, 1, 1, 2] {
+                rows.push(
+                    verify(
+                        &Fixture::default(),
+                        &stamp(),
+                        &spec,
+                        &candidate(k, i),
+                        row(k, i),
+                        false,
+                        &mut vec![],
+                    )
+                    .ok()
+                    .unwrap(),
+                )
+            }
+        }
+        let mut m = meta_default();
+        m.insert("openSubsonic".into(), V::Atom("false".into()));
+        render(&spec, &m, rows).ok().unwrap()
+    }
+}
+#[tokio::test]
+async fn protocol_vectors_1200() {
+    let (config, srv) = serve(crate::http::router(Default::default(), Matrix).unwrap()).await;
+    let client = Pool::new(config).unwrap();
+    let mut cases = 0;
+    for (op, key) in [
+        ("search", "searchResult"),
+        ("search2", "searchResult2"),
+        ("search3", "searchResult3"),
+    ] {
+        for suffix in ["", ".view"] {
+            for post in [false, true] {
+                for json in [false, true] {
+                    for offset in 0usize..5 {
+                        for count in 0usize..10 {
+                            let mut params = format!(
+                                "query=%22%E4%B8%AD%E6%96%87%22&musicFolderId=1&f={}",
+                                if json { "JSON" } else { "xml" }
+                            );
+                            if op == "search" {
+                                params.push_str(&format!("&offset={offset}&count={count}"))
+                            } else {
+                                for k in GROUPS {
+                                    params.push_str(&format!(
+                                        "&{}Offset={offset}&{}Count={count}",
+                                        name(k),
+                                        name(k)
+                                    ))
+                                }
+                            }
+                            let path = format!(
+                                "/rest/{op}{suffix}?musicFolderId=01&{}",
+                                if post { "query=overridden" } else { &params }
+                            );
+                            let r = send(
+                                &client,
+                                if post { Method::POST } else { Method::GET },
+                                &path,
+                                if post { &params } else { "" },
+                            )
+                            .await;
+                            assert_eq!(r.status(), 200);
+                            assert_eq!(r.headers()["cache-control"], "private, no-store");
+                            let data = body(r).await;
+                            assert!(!data.contains("hidden"));
+                            assert_eq!(data.starts_with('{'), json);
+                            let m = decode(data.as_bytes()).unwrap();
+                            assert_eq!(m["openSubsonic"].text(), Some("false"));
+                            assert_eq!(m["openSubsonic"].string().is_none(), json);
+                            let groups = m[key].object().unwrap();
+                            if op == "search" {
+                                assert_eq!(groups["totalHits"].text(), Some("3"));
+                                assert_eq!(
+                                    groups["offset"].text().unwrap().parse::<usize>().unwrap(),
+                                    offset
+                                )
+                            }
+                            for k in GROUPS {
+                                if op == "search" && k != Song {
+                                    continue;
+                                }
+                                let a =
+                                    array(groups, if op == "search" { "match" } else { name(k) })
+                                        .unwrap();
+                                assert_eq!(a.len(), count.min(3usize.saturating_sub(offset)));
+                                for (i, v) in a.iter().enumerate() {
+                                    let obj = v.object().unwrap();
+                                    assert_eq!(
+                                        obj["id"].string().unwrap().parse::<usize>().unwrap(),
+                                        offset + i
+                                    );
+                                    assert_eq!(
+                                        obj[if k == Song || op == "search2" && k == Album {
+                                            "title"
+                                        } else {
+                                            "name"
+                                        }]
+                                        .string(),
+                                        Some("中文 & < > \" '")
+                                    );
+                                    if k == Song {
+                                        assert_eq!(obj["isDir"].text(), Some("false"))
+                                    }
+                                    if k == Album {
+                                        assert_eq!(obj.contains_key("isDir"), op == "search2")
+                                    }
+                                }
+                            }
+                            cases += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 1200);
+    srv.abort()
+}
+fn spec() -> Spec {
+    Spec {
+        op: Endpoint::Search3,
+        json: true,
+        query: "中文".into(),
+        pages: vec![Page {
+            kind: Song,
+            offset: 0,
+            count: 20,
+        }],
+        requested: vec![],
+        supported: true,
+    }
+}
+fn search() -> Search {
+    Search {
+        endpoint: Endpoint::Search3,
+        term: "中文".into(),
+        params: vec![
+            ("f".into(), "json".into()),
+            ("u".into(), "caller".into()),
+            ("p".into(), "sentinel".into()),
+        ],
+        mode: Mode::Ids,
+        form: vec![],
+        libraries: vec![],
+        deadline: tokio::time::Instant::now() + Duration::from_secs(3),
+    }
+}
+const FOLDERS: &str = r#"{"subsonic-response":{"status":"ok","serverVersion":"test","musicFolders":{"musicFolder":[{"id":1}]}}}"#;
+const SONG: &str = r#"{"subsonic-response":{"status":"ok","serverVersion":"test","song":{"musicFolderId":1,"id":"0","title":"ok"}}}"#;
+const DENY: &str = r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"Library not accessible"}}}"#;
+#[tokio::test]
+async fn terminal_matrix() {
+    for (case, status, code) in [
+        ("401", 401, 0),
+        ("403", 403, 0),
+        ("failed", 200, 40),
+        ("forbidden", 200, 70),
+        ("malformed", 502, 0),
+        ("empty", 200, 0),
+        ("wide", 200, 0),
+        ("middle", 200, 70),
+        ("401song", 401, 0),
+        ("403song", 403, 0),
+        ("changed", 200, 70),
+        ("wrong", 502, 0),
+        ("incomplete", 200, 0),
+        ("guard", 503, 0),
+        ("missing", 200, 0),
+        ("rank", 502, 0),
+        ("ok", 200, 0),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let origin = Router::new().fallback(move |r: Request| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let q = r.uri().query().unwrap();
+                assert!(
+                    q.contains("u=caller") && q.contains("p=sentinel") && !q.contains("query=")
+                );
+                if r.uri().path() == "/rest/getSong.view" {
+                    return match case {
+                        "401song" => StatusCode::UNAUTHORIZED.into_response(),
+                        "403song" => StatusCode::FORBIDDEN.into_response(),
+                        "middle" => DENY.into_response(),
+                        "wrong" => SONG.replace("Id\":1", "Id\":2").into_response(),
+                        "incomplete" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        "missing" => StatusCode::NOT_FOUND.into_response(),
+                        _ => SONG.into_response(),
+                    };
+                }
+                if r.uri().path() != "/rest/getMusicFolders.view" {
+                    return "token:sentinel".into_response();
+                }
+                match case {
+                    "401" | "403" => Response::builder()
+                        .status(status)
+                        .header("www-authenticate", "Basic")
+                        .header("www-authenticate", "Bearer")
+                        .body(Body::from("sentinel"))
+                        .unwrap(),
+                    "failed" => DENY.replace("70", "40").into_response(),
+                    "malformed" => FOLDERS.replace(":1}", ":true}").into_response(),
+                    "empty" => FOLDERS.replace("{\"id\":1}", "").into_response(),
+                    "changed" if n >= 5 => FOLDERS.replace("test", "other").into_response(),
+                    _ => FOLDERS.into_response(),
+                }
+            }
+        });
+        let (config, srv) = serve(origin).await;
+        let h = hook(Fixture {
+            n: 1,
+            bad_rank: case == "rank",
+            fail: AtomicBool::new(case == "guard"),
+            ..Default::default()
+        });
+        let mut s = search();
+        if case == "forbidden" {
+            s.libraries = vec![1, 2]
+        }
+        if case == "wide" {
+            s.params.push(("songCount".into(), "5001".into()))
+        }
+        let r = h
+            .handle(
+                s,
+                Request::get("/rest/search3?u=caller&p=sentinel")
+                    .body(Body::empty())
+                    .unwrap(),
+                Pool::new(config).unwrap(),
+            )
+            .await;
+        assert_eq!(r.status(), status, "{case}");
+        if matches!(case, "401" | "403") {
+            assert_eq!(r.headers().get_all("www-authenticate").iter().count(), 2)
+        }
+        let data = body(r).await;
+        assert!(!data.contains("sentinel"));
+        if code > 0 {
+            assert!(data.contains(&format!("\"code\":{code}")), "{case}")
+        }
+        if matches!(
+            case,
+            "401" | "403" | "failed" | "forbidden" | "malformed" | "empty" | "wide"
+        ) {
+            assert_eq!(count.load(Ordering::SeqCst), 1)
+        }
+        if matches!(case, "ok" | "missing" | "empty") {
+            assert!(data.contains("searchResult3"))
+        }
+        assert_eq!(h.runtime.live.load(Ordering::SeqCst), 0);
+        assert_eq!(h.reads.available_permits(), 12);
+        srv.abort()
+    }
+}
+#[tokio::test]
+async fn disconnect_six_reads() {
+    let n = Arc::new(AtomicUsize::new(0));
+    let started = n.clone();
+    let (config, srv) = serve(Router::new().fallback(move |r: Request| {
+        let n = started.clone();
+        async move {
+            if r.uri().path().contains("getSong") {
+                n.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await
+            }
+            FOLDERS
+        }
+    }))
+    .await;
+    let h = Arc::new(hook(Fixture {
+        n: 6,
+        ..Default::default()
+    }));
+    let edge = h.clone();
+    let job = tokio::spawn(async move {
+        edge.handle(
+            search(),
+            Request::new(Body::empty()),
+            Pool::new(config).unwrap(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while n.load(Ordering::SeqCst) != 6 {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    job.abort();
+    let _ = job.await;
+    tokio::task::yield_now().await;
+    assert_eq!(h.searches.available_permits(), 4);
+    assert_eq!(h.reads.available_permits(), 12);
+    assert_eq!(h.runtime.live.load(Ordering::SeqCst), 0);
+    srv.abort()
+}
+#[test]
+fn codec_and_approvals() {
+    for raw in [
+        r#"{"subsonic-response":{"x":1,"x":2}}"#,
+        r#"{"subsonic-response":{"x":NaN}}"#,
+        r#"{"subsonic-response":{"x":1e500}}"#,
+        "<!DOCTYPE x><subsonic-response/>",
+        "<subsonic-response><song/><song/></subsonic-response>",
+        "<subsonic-response a=\"&external;\"/>",
+    ] {
+        assert!(decode(raw.as_bytes()).is_none())
+    }
+    assert!(decode(
+        format!(
+            "{{\"subsonic-response\":{{\"x\":{}0{}}}}}",
+            "[".repeat(33),
+            "]".repeat(33)
+        )
+        .as_bytes()
+    )
+    .is_none());
+    for (shape, raw, out) in [
+        ("inner10x3", "a\x10\x10\x10b", "a b"),
+        ("lead92", "\u{92}a", "a"),
+        ("inner8d-space", "a\u{8d} b", "a b"),
+        ("inner92", "a\u{92}b", "a b"),
+        ("space-90", "a \u{90}b", "a b"),
+        ("private", "a password:hidden", "display"),
+    ] {
+        let a = Approval {
+            shape: shape.into(),
+            display: "display".into(),
+            aliases: vec!["alias".into()],
+        };
+        let kind = if shape == "space-90" { Album } else { Song };
+        assert_eq!(
+            project(raw, kind, "alias", Some(&a)).ok().as_deref(),
+            Some(out)
+        );
+        assert!(project(raw, kind, "alias", None).is_err());
+        if shape == "private" {
+            assert!(project(raw, kind, "other", Some(&a)).is_err())
+        }
+    }
+    let xml="<subsonic-response><song title=\"a\x10\x10\x10b\" musicFolderId=\"1\"/></subsonic-response>";
+    assert!(decode(xml.as_bytes()).is_some());
+    assert!(decode(xml.replace("title", "name").as_bytes()).is_none());
+    assert!(decode(xml.replace('b', "\x10b").as_bytes()).is_none());
+}
+#[test]
+fn identity_and_scope() {
+    let c = candidate(Song, 0);
+    for (k, v) in [
+        ("id", "1"),
+        ("instanceId", "wrong"),
+        ("musicFolderId", "2"),
+        ("isDir", "true"),
+        ("title", ""),
+        ("sortTitle", "token:abc"),
+    ] {
+        let mut o = row(Song, 0);
+        o.insert(k.into(), V::Str(v.into()));
+        assert!(verify(
+            &Fixture::default(),
+            &stamp(),
+            &spec(),
+            &c,
+            o,
+            false,
+            &mut vec![]
+        )
+        .is_err())
+    }
+    let mut o = row(Song, 0);
+    o.insert(
+        "artists".into(),
+        V::Array(vec![V::Obj(Obj::from([(
+            "sort".into(),
+            V::Str("token:abc".into()),
+        )]))]),
+    );
+    assert!(verify(
+        &Fixture::default(),
+        &stamp(),
+        &spec(),
+        &c,
+        o,
+        false,
+        &mut vec![]
+    )
+    .is_err());
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)
+        .ok()
+        .unwrap();
+    let p = Plan {
+        items: vec![&c],
+        required: vec![(Song, 1)],
+    };
+    assert!(p.complete(&[]).is_err());
+    let m = r#"{"subsonic-response":{"version":"1.16.1","resolve":{"musicFolderId":[1],"song":[{"id":"0"}]}}}"#;
+    assert!(batch_rows(&decode(m.as_bytes()).unwrap(), &scope, &p).is_ok());
+    for bad in [
+        m.replace("[1]", "[2]"),
+        m.replace("\"0\"", "\"9\""),
+        m.replace("[{", "[{\"id\":\"0\"},{"),
+    ] {
+        assert!(batch_rows(&decode(bad.as_bytes()).unwrap(), &scope, &p).is_err())
+    }
+}
+#[test]
+fn budget_and_cut() {
+    let ms = Duration::from_millis;
+    assert!(matches!(keep_extras(ms(105), ms(10)), Ok(false)));
+    assert!(keep_extras(ms(110), ms(10)).is_err());
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)
+        .ok()
+        .unwrap();
+    for cut in [Cut::Soft, Cut::Forms, Cut::Hard, Cut::Quota] {
+        let h = hook(Fixture {
+            cut: vec![cut],
+            n: 1,
+            ..Default::default()
+        });
+        let run = |wide| {
+            h.recall(
+                &spec(),
+                &scope,
+                wide,
+                Instant::now() + Duration::from_secs(1),
+            )
+        };
+        assert!(run(false).is_err());
+        let catalog = run(true).ok().unwrap();
+        assert_eq!(
+            catalog.plan(&spec(), 64).is_ok(),
+            matches!(cut, Cut::Soft | Cut::Forms)
+        );
+    }
+    let h = hook(Fixture {
+        timeout: true,
+        ..Default::default()
+    });
+    assert!(h
+        .recall(
+            &spec(),
+            &scope,
+            false,
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+    assert_eq!(h.runtime.live.load(Ordering::SeqCst), 0)
+}
+
+struct Parsed;
+impl SearchHook for Parsed {
+    async fn handle(&self, s: Search, _: Request, _: Pool) -> Response {
+        let Some(spec) = Spec::parse(&s) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        spec.query.into_response()
+    }
+}
+#[tokio::test]
+async fn ingress_limits_and_bypasses() {
+    let (origin, source) = serve(Router::new().fallback(|| async { "pass" })).await;
+    let router = crate::http::router(origin, Parsed)
+        .unwrap()
+        .layer(axum::middleware::from_fn(legacy_query));
+    let (edge, server) = serve(router).await;
+    let client = Pool::new(edge).unwrap();
+    for (query, expected) in [
+        ("query=x&callback=", "pass"),
+        ("query=x&jsonp=1", "pass"),
+        ("query=x&f=jsonp", "pass"),
+        ("query=%22%27%22", "pass"),
+        ("query=x&query=x", "x"),
+        ("query=%ZZ", "%ZZ"),
+        ("query=%", "%"),
+        ("query=a+b", "a b"),
+        ("query=x&any=x", "x"),
+        ("query=x&count=0", "x"),
+    ] {
+        let r = send(&client, Method::GET, &format!("/rest/search?{query}"), "").await;
+        assert_eq!(body(r).await, expected)
+    }
+    for bad in [
+        "query=x&query=y",
+        "query=x&musicFolderId=0",
+        "query=x&musicFolderId=-1",
+        "query=x&musicFolderId=2147483648",
+        "query=x&musicFolderId=1&musicFolderId=",
+        "query=x&count=-1",
+        "query=%FF",
+    ] {
+        assert_eq!(
+            send(&client, Method::GET, &format!("/rest/search?{bad}"), "")
+                .await
+                .status(),
+            400
+        )
+    }
+    for key in ["u", "s", "p", "t", "f", "format", "player", "v", "c"] {
+        assert_eq!(
+            send(
+                &client,
+                Method::POST,
+                &format!("/rest/search?query=x&{key}=a"),
+                &format!("{key}=b")
+            )
+            .await
+            .status(),
+            400
+        )
+    }
+    assert_eq!(
+        send(&client, Method::POST, "/rest/search?query=x", "any=x")
+            .await
+            .status(),
+        400
+    );
+    for extra in [0, 1] {
+        let status = if extra == 0 { 200 } else { 400 };
+        let path = "/rest/search?query=x&z=";
+        assert_eq!(
+            send(
+                &client,
+                Method::GET,
+                &format!("{path}{}", "x".repeat(8193 - path.len() + extra)),
+                ""
+            )
+            .await
+            .status(),
+            status
+        );
+        assert_eq!(
+            send(
+                &client,
+                Method::GET,
+                &format!("/rest/search?query=x{}", "&a=".repeat(127 + extra)),
+                ""
+            )
+            .await
+            .status(),
+            status
+        );
+        assert_eq!(
+            send(
+                &client,
+                Method::POST,
+                "/rest/search?query=x",
+                &format!("z={}", "x".repeat(65534 + extra))
+            )
+            .await
+            .status(),
+            status
+        );
+    }
+    source.abort();
+    server.abort()
+}
+#[test]
+fn batch_is_separate() {
+    let mut peer = BatchPeer {
+        ip: "127.0.0.1".parse().unwrap(),
+        https: true,
+        client_certificate: true,
+        ca_verified: true,
+        source: stamp(),
+    };
+    assert!(peer.valid(&stamp()));
+    peer.ip = "8.8.8.8".parse().unwrap();
+    assert!(!peer.valid(&stamp()));
+    peer.ip = "::1".parse().unwrap();
+    peer.ca_verified = false;
+    assert!(!peer.valid(&stamp()));
+    peer.ca_verified = true;
+    peer.source.source_instance = "wrong".into();
+    assert!(!peer.valid(&stamp()));
+    let pool = Pool::new(Default::default()).unwrap();
+    let mut h = axum::http::HeaderMap::new();
+    let mut s = search();
+    assert!(Caller::new(&s, &h, pool.clone()).batch_auth);
+    for k in ["authorization", "cookie", "remote-user", "x-forwarded-user"] {
+        h.insert(k, "identity".parse().unwrap());
+        assert!(!Caller::new(&s, &h, pool.clone()).batch_auth);
+        h.clear()
+    }
+    s.form.push(("u".into(), "caller".into()));
+    assert!(!Caller::new(&s, &h, pool).batch_auth)
+}
+#[tokio::test]
+async fn stock_disabled_and_fallback_isolation() {
+    for (payload, expected) in [
+        (
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{}}}"#,
+            200,
+        ),
+        (
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"title":"token:abc"}]}}}"#,
+            502,
+        ),
+        (
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{"token":"abc"}}}"#,
+            502,
+        ),
+        (
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"title":"sentinel"}]}}}"#,
+            502,
+        ),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (config, server) = serve(Router::new().fallback(move |r: Request| {
+            let i = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match (i, r.uri().path()) {
+                    (0, "/rest/getMusicFolders.view") => FOLDERS,
+                    (1, "/rest/search3") => payload,
+                    _ => panic!("unexpected read"),
+                }
+            }
+        }))
+        .await;
+        let mut h = hook(Fixture::default());
+        h.config.stock_version = None;
+        let r = h
+            .handle(
+                search(),
+                Request::get("/rest/search3").body(Body::empty()).unwrap(),
+                Pool::new(config).unwrap(),
+            )
+            .await;
+        assert_eq!(r.status(), expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort()
+    }
+}
+
+#[test]
+fn split_quota_requires_coverage_and_stamp() {
+    let mut s = spec();
+    s.pages.push(Page {
+        kind: Artist,
+        offset: 0,
+        count: 1,
+    });
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)
+        .ok()
+        .unwrap();
+    let mut h = hook(Fixture {
+        n: 1,
+        cut: vec![Cut::Quota],
+        ..Default::default()
+    });
+    for mode in 0..4 {
+        h.runtime.split = Some(mode);
+        let result = h.recall(&s, &scope, true, Instant::now() + Duration::from_secs(2));
+        assert_eq!(result.is_ok(), mode == 0);
+        drop(result);
+        assert_eq!(h.runtime.live.load(Ordering::SeqCst), 0)
+    }
+}
+#[test]
+fn rank_contract_and_caps() {
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)
+        .ok()
+        .unwrap();
+    let mut h = hook(Fixture {
+        n: 80,
+        ..Default::default()
+    });
+    let mut s = spec();
+    for cap in [24, 64] {
+        for count in [cap - 1, cap, cap + 1] {
+            s.pages[0].count = count;
+            let catalog = h
+                .recall(&s, &scope, true, Instant::now() + Duration::from_secs(1))
+                .ok()
+                .unwrap();
+            assert_eq!(
+                catalog.plan(&s, cap).ok().map(|p| p.items.len()),
+                (count <= cap).then_some(cap)
+            );
+        }
+    }
+    h.runtime.n = 2;
+    for (order, folded, ok) in [
+        (vec![1, 0], vec![], true),
+        (vec![0, 0], vec![], false),
+        (vec![2], vec![], false),
+        (
+            vec![0],
+            vec![Pair {
+                kept: 0,
+                dropped: 1,
+            }],
+            false,
+        ),
+    ] {
+        h.runtime.order = order;
+        h.runtime.folded = folded;
+        let catalog = h
+            .recall(&s, &scope, false, Instant::now() + Duration::from_secs(1))
+            .ok()
+            .unwrap();
+        let mut rows = vec![];
+        for i in 0..2 {
+            let mut v = verify(
+                &h.runtime,
+                &stamp(),
+                &s,
+                &candidate(Song, i),
+                row(Song, i),
+                false,
+                &mut vec![],
+            )
+            .ok()
+            .unwrap();
+            // Inject the authorized indices at the rank boundary. The wire Evidence
+            // constructor is private to the sidecar crate.
+            v.accepted.as_mut().unwrap().1.proof.push(0);
+            rows.push(v)
+        }
+        let result = catalog.rank(rows);
+        assert_eq!(result.is_ok(), ok);
+        if let Ok(rows) = result {
+            assert_eq!(rows[0].accepted.as_ref().unwrap().1.hit, 1)
+        }
+    }
+}

@@ -1,0 +1,423 @@
+//! Subsonic IDs hook. Install with http::managed_router and the same publication
+//! control as Runtime. Apply legacy_query as an outer middleware for old clients.
+mod codec;
+mod recall;
+#[cfg(test)]
+mod tests;
+mod upstream;
+mod verify;
+use crate::{
+    config::Mode,
+    http::{Endpoint, Pool, Search, SearchHook},
+};
+use axum::{
+    body::{to_bytes, Body},
+    extract::Request,
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use codec::*;
+use recall::*;
+use search_runtime::{
+    knowledge::aliases::{safe, QueryExpander},
+    *,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    future::Future,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+use upstream::*;
+use verify::*;
+use Kind::*;
+const LIMIT: usize = 4 << 20;
+const AUTH: [&str; 9] = ["u", "t", "s", "p", "c", "v", "f", "format", "player"];
+const GROUPS: [Kind; 3] = [Artist, Album, Song];
+fn name(k: Kind) -> &'static str {
+    match k {
+        Artist => "artist",
+        Album => "album",
+        Song => "song",
+    }
+}
+fn clean(s: &str) -> bool {
+    (s.is_empty() || safe(s)) && !s.contains(['\u{fffe}', '\u{ffff}'])
+}
+type Libraries = BTreeSet<i32>;
+pub struct Config {
+    pub libraries: Option<Libraries>,
+    pub stock_version: Option<String>,
+    pub require_atomic_acl: bool,
+    pub wan: bool,
+    pub batch: Option<Arc<dyn PrivateBatch>>,
+}
+/// Implement with a local InProcessSession factory and the publication controller.
+/// current must bind the upstream, routing epoch and approval snapshot. guard
+/// holds the publication fence until encoding ends. The managed HTTP Control
+/// rechecks the same request lease immediately before sending headers.
+pub trait Runtime: Send + Sync + 'static {
+    type Session: SearchSession + Send + Sync;
+    type Guard;
+    fn current(&self) -> (ReadStamp, RoutingEpoch);
+    fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError>;
+    /// Verify this exact upstream instance against the pinned reader's binding.
+    fn instance(
+        &self,
+        stamp: &ReadStamp,
+        library: &str,
+        key: &EntityRef,
+        upstream_id: &str,
+    ) -> bool;
+    fn guard(
+        &self,
+        stamp: &ReadStamp,
+        route: RoutingEpoch,
+        refs: &[EntityRef],
+    ) -> Option<Self::Guard>;
+    /// Return only unique, instance-bound approvals for this exact ReadStamp.
+    fn approval(&self, stamp: &ReadStamp, library: &str, key: &EntityRef) -> Option<Approval>;
+}
+/// Insert a clone in Control::bind and consume the proof from the same lease
+/// in Control::commit. A routing-only check cannot detect a deleted relation.
+#[derive(Clone, Default)]
+pub struct CommitProof(pub Arc<std::sync::OnceLock<CommitGuard>>);
+pub struct CommitGuard {
+    pub stamp: ReadStamp,
+    pub route: RoutingEpoch,
+    pub refs: Vec<EntityRef>,
+}
+pub struct Hook<R> {
+    runtime: R,
+    expander: QueryExpander,
+    config: Config,
+    searches: Semaphore,
+    reads: Arc<Semaphore>,
+    batch_slot: Semaphore,
+}
+impl<R: Runtime> Hook<R> {
+    pub fn new(runtime: R, expander: QueryExpander, config: Config) -> Self {
+        Self {
+            runtime,
+            expander,
+            config,
+            searches: Semaphore::new(4),
+            reads: Arc::new(Semaphore::new(12)),
+            batch_slot: Semaphore::new(1),
+        }
+    }
+}
+pub use upstream::{BatchPeer, PrivateBatch};
+pub use verify::Approval;
+enum Stop {
+    Rejected(Box<Response>),
+    Unavailable,
+    Incomplete,
+    Unsafe,
+    Stale,
+    Cancelled,
+}
+use Stop::*;
+type Flow<T> = Result<T, Stop>;
+fn require(ok: bool) -> Flow<()> {
+    ok.then_some(()).ok_or(Unsafe)
+}
+fn reject<T>(r: Response) -> Flow<T> {
+    Err(Rejected(Box::new(r)))
+}
+struct Page {
+    kind: Kind,
+    offset: usize,
+    count: usize,
+}
+impl Page {
+    fn end(&self) -> usize {
+        self.offset.saturating_add(self.count)
+    }
+}
+struct Spec {
+    op: Endpoint,
+    json: bool,
+    query: String,
+    pages: Vec<Page>,
+    requested: Vec<i32>,
+    supported: bool,
+}
+impl Spec {
+    fn legacy(&self) -> bool {
+        self.op == Endpoint::Search
+    }
+    fn parse(s: &Search) -> Option<Self> {
+        let legacy = s.endpoint == Endpoint::Search;
+        let values: BTreeMap<_, _> = s
+            .params
+            .iter()
+            .chain(&s.form)
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let get = |k: &str| values.get(k).copied().unwrap_or("");
+        let mut pages = vec![];
+        for kind in GROUPS {
+            if legacy && kind != Song {
+                continue;
+            }
+            let number = |suffix: &str, default| {
+                let key = if legacy {
+                    suffix.to_lowercase()
+                } else {
+                    format!("{}{suffix}", name(kind))
+                };
+                values
+                    .get(key.as_str())
+                    .map_or(Some(default), |v| v.trim().parse::<usize>().ok())
+            };
+            pages.push(Page {
+                kind,
+                offset: number("Offset", 0)?,
+                count: number("Count", 20)?,
+            })
+        }
+        let query = if legacy && s.term.is_empty() {
+            get("any").to_string()
+        } else {
+            s.term.clone()
+        };
+        Some(Self {
+            op: s.endpoint,
+            json: get("f").eq_ignore_ascii_case("json"),
+            query,
+            pages,
+            requested: s.libraries.clone(),
+            supported: !values.contains_key("newerThan")
+                && ["artist", "album", "title"]
+                    .iter()
+                    .all(|k| get(k).is_empty())
+                && (legacy || get("any").is_empty()),
+        })
+    }
+}
+/// Normalize only the legacy GET exception before V3-03 validates query/any.
+/// Keep the byte and pair limits on the original URI.
+pub async fn legacy_query(mut r: Request, next: axum::middleware::Next) -> Response {
+    if r.method() == Method::GET && matches!(r.uri().path(), "/rest/search" | "/rest/search.view") {
+        let raw = r.uri().query().unwrap_or("");
+        let parts: Vec<_> = raw.split('&').filter(|x| !x.is_empty()).take(129).collect();
+        if parts.len() <= 128 && r.uri().path().len() + raw.len() <= 8192 {
+            let pairs: Vec<_> = parts
+                .iter()
+                .map(|p| p.split_once('=').unwrap_or((p, "")))
+                .map(|(k, v)| (unquote(k), unquote(v)))
+                .collect();
+            let find = |key: &str| {
+                pairs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.0.as_deref() == Some(key))
+                    .map(|(i, p)| (i, p.1.as_deref()))
+                    .collect::<Vec<_>>()
+            };
+            if let ([(i, Some(q))], [(_, Some(a))]) =
+                (find("query").as_slice(), find("any").as_slice())
+            {
+                if q == a
+                    && !q.is_empty()
+                    && !pairs.iter().any(|(k, v)| {
+                        matches!(k.as_deref(), Some("callback" | "jsonp"))
+                            || k.as_deref() == Some("f")
+                                && v.as_deref().is_none_or(|x| {
+                                    !matches!(x.to_ascii_lowercase().as_str(), "xml" | "json")
+                                })
+                    })
+                {
+                    let mut rest = parts;
+                    rest.remove(*i);
+                    if let Ok(uri) = format!("{}?{}", r.uri().path(), rest.join("&")).parse() {
+                        *r.uri_mut() = uri
+                    }
+                }
+            }
+        }
+    }
+    next.run(r).await
+}
+fn unquote(s: &str) -> Option<String> {
+    let mut bytes = s.as_bytes();
+    let mut out = vec![];
+    while let Some((&c, rest)) = bytes.split_first() {
+        bytes = rest;
+        if c == b'%' && rest.len() >= 2 {
+            if let (Some(a), Some(b)) = (
+                (rest[0] as char).to_digit(16),
+                (rest[1] as char).to_digit(16),
+            ) {
+                out.push((16 * a + b) as u8);
+                bytes = &rest[2..];
+                continue;
+            }
+        }
+        out.push(if c == b'+' { b' ' } else { c })
+    }
+    String::from_utf8(out).ok()
+}
+impl<R: Runtime> SearchHook for Hook<R> {
+    fn ready(&self) -> bool {
+        !self.runtime.current().0.generation.is_empty()
+    }
+    async fn handle(&self, s: Search, r: Request, pool: Pool) -> Response {
+        if s.mode != Mode::Ids
+            || !matches!(
+                s.endpoint,
+                Endpoint::Search | Endpoint::Search2 | Endpoint::Search3
+            )
+        {
+            return pool.search(r, s.deadline).await;
+        }
+        let Some(spec) = Spec::parse(&s) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let caller = Arc::new(Caller::new(&s, r.headers(), pool));
+        let result = self
+            .execute(
+                &spec,
+                &caller,
+                r.extensions()
+                    .get::<CommitProof>()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+            .await;
+        match result {
+            Ok(w) => w,
+            Err(Rejected(w)) => *w,
+            Err(Unavailable) if spec.legacy() => {
+                failure(spec.json, &meta_default(), 200, 0, "Search unavailable")
+            }
+            Err(Unavailable) => caller.fallback(r).await,
+            Err(Incomplete) => failure(
+                spec.json,
+                &meta_default(),
+                200,
+                0,
+                "Verification window incomplete",
+            ),
+            Err(Cancelled) => StatusCode::from_u16(499).unwrap().into_response(),
+            Err(Stale) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Err(Unsafe) => StatusCode::BAD_GATEWAY.into_response(),
+        }
+    }
+}
+impl<R: Runtime> Hook<R> {
+    async fn execute(&self, s: &Spec, c: &Arc<Caller>, proof: CommitProof) -> Flow<Response> {
+        let _slot = self.searches.acquire().await.map_err(|_| Cancelled)?;
+        let scope = Arc::new(c.authorize(&s.requested).await?);
+        let meta = &scope.meta;
+        if scope.target.is_empty() {
+            let (stamp, route) = self.runtime.current();
+            let _guard = self.runtime.guard(&stamp, route, &[]).ok_or(Stale)?;
+            proof
+                .0
+                .set(CommitGuard {
+                    stamp,
+                    route,
+                    refs: vec![],
+                })
+                .map_err(|_| Stale)?;
+            return render(s, meta, vec![]);
+        }
+        if s.pages.iter().any(|p| p.end() > 5000) {
+            return reject(failure(
+                s.json,
+                meta,
+                200,
+                0,
+                "Verification window incomplete",
+            ));
+        }
+        if !s.supported
+            || s.pages.iter().all(|p| p.count == 0)
+            || self
+                .config
+                .libraries
+                .as_ref()
+                .is_some_and(|set| !scope.target.is_subset(set))
+        {
+            return Err(Unavailable);
+        }
+        let batch = self.config.batch.as_ref();
+        if batch.is_none()
+            && (self.config.require_atomic_acl
+                || scope.allowed != scope.target
+                || self.config.stock_version.as_ref().is_none_or(|v| {
+                    v.trim().is_empty() || meta.get("serverVersion").and_then(V::string) != Some(v)
+                }))
+        {
+            return Err(Unavailable);
+        }
+        let wide = batch.is_none()
+            && self.config.wan
+            && !s.legacy()
+            && c.deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                > Duration::from_millis(800);
+        let catalog = self.recall(s, &scope, wide, c.deadline.into_std())?;
+        let plan = catalog.plan(s, if wide || batch.is_some() { 64 } else { 24 })?;
+        c.recheck(&scope).await?;
+        let objects = if let Some(b) = batch {
+            let _permit = self.batch_slot.acquire().await.map_err(|_| Cancelled)?;
+            c.batch(&**b, &catalog.stamp, s, &scope, &plan).await?
+        } else {
+            c.stock(scope.clone(), self.reads.clone(), &plan, wide)
+                .await?
+        };
+        c.recheck(&scope).await?;
+        let mut refs = vec![];
+        let mut verified = vec![];
+        for (candidate, obj) in plan.items.iter().zip(objects) {
+            if let Some(row) = obj {
+                verified.push(verify(
+                    &self.runtime,
+                    &catalog.stamp,
+                    s,
+                    candidate,
+                    row,
+                    self.config.libraries.as_ref() == Some(&scope.allowed)
+                        && scope.allowed.len() == 1,
+                    &mut refs,
+                )?);
+            }
+        }
+        for row in &verified {
+            row.check_caller(c)?
+        }
+        plan.complete(&verified)?;
+        let ranked = catalog.rank(verified)?;
+        plan.complete(&ranked)?;
+        c.recheck(&scope).await?;
+        let _guard = self
+            .runtime
+            .guard(&catalog.stamp, catalog.route, &refs)
+            .ok_or(Stale)?;
+        catalog.check(&refs)?;
+        let response = render(s, meta, ranked)?;
+        catalog.check(&refs)?;
+        if !self.expander.is_current(&catalog.aliases)
+            || self.runtime.current() != (catalog.stamp.clone(), catalog.route)
+            || tokio::time::Instant::now() >= c.deadline
+        {
+            return Err(Stale);
+        }
+        proof
+            .0
+            .set(CommitGuard {
+                stamp: catalog.stamp.clone(),
+                route: catalog.route,
+                refs,
+            })
+            .map_err(|_| Stale)?;
+        Ok(response)
+    }
+}
