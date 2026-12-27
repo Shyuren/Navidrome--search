@@ -106,7 +106,8 @@ impl Caller<'_> {
             return Err(Stop::Denied(Box::new(response(
                 parts.headers,
                 parts.status,
-                data.unwrap_or_default(),
+                data.filter(|body| body.as_ref() == b"denied")
+                    .unwrap_or_default(),
             ))));
         }
         Ok((parts.headers, data.ok_or(Stop::Fallback)?))

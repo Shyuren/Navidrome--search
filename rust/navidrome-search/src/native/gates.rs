@@ -498,3 +498,23 @@ async fn fallback_errors_discard_upstream_credentials() {
         assert_eq!(harness.seen.lock().unwrap().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn auth_denials_discard_upstream_credentials_without_fallback() {
+    for (count, status, data) in [
+        (1, 403, "token:fixture"),
+        (0, 401, "caller=1"),
+        (1, 401, "fixture"),
+        (0, 403, r#"{"password":"fixture"}"#),
+    ] {
+        let harness = fixture(count).await;
+        harness.push(reply(status, data));
+        let result = harness.run(SONG, "q=test").await;
+        assert_eq!(result.status(), status);
+        assert_eq!(result.headers()["content-length"], "0");
+        assert!(body(result).await.is_empty());
+        let seen = harness.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0 == "/api/keepalive/", count == 0);
+    }
+}
