@@ -1,0 +1,540 @@
+use super::*;
+use search_sidecar::wire::{Event, Op};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::Command,
+    sync::{Barrier, LazyLock},
+};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let root = if Path::new("/dev/shm").is_dir() {
+            PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = root.join(format!(
+            "control-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, SeqCst)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn open(&self, create: bool) -> CoordinatorControl {
+        CoordinatorControl::open(&self.0, source(), create).unwrap()
+    }
+    fn active(&self) -> CoordinatorControl {
+        let c = self.open(true);
+        let p = initial(&c);
+        c.prepare(p).unwrap();
+        c.publish(applied).unwrap();
+        c.refresh(|_| true).unwrap();
+        c
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap()
+    }
+}
+fn source() -> Source<'static> {
+    Source {
+        key: "test",
+        url: "local",
+        user: "reader",
+        index: "index",
+    }
+}
+fn initial(c: &CoordinatorControl) -> PublishIntent {
+    let b = c.binding().unwrap();
+    PublishIntent {
+        forward: None,
+        target: Manifest {
+            stamp: ReadStamp {
+                source_key: b.source_key,
+                source_instance: b.source_instance,
+                owner_fingerprint: b.owner_fingerprint,
+                generation: "g1".into(),
+                logical_revision: LogicalRevision(0),
+                physical_revision: PhysicalRevision(12),
+                visible_seq: VisibleSeq(0),
+                authorization_epoch: AuthEpoch(0),
+                deletion_epoch: DeletionEpoch(0),
+                policy_version: "policy".into(),
+                kb_version: "kb".into(),
+                bindings_digest: hash(b"bindings"),
+                alias_version: "v1".into(),
+            },
+            source_digest: hash(b"source"),
+            chain_digest: chain_digest(&[]),
+            shadow_digest: hash(b"shadow"),
+        },
+        body: Body::Publish {
+            tx: "tx".into(),
+            parent: None,
+            through: 0,
+            counts: vec![0; 3],
+            digest: chain_digest(&[]),
+        },
+        fences: vec![],
+    }
+}
+fn evidence(m: &Manifest) -> Box<Evidence> {
+    Box::new(Evidence {
+        active: m.clone(),
+        latest: m.clone(),
+        reader: m.stamp.clone(),
+        private_source: b"source".to_vec(),
+        parts: vec![],
+        shadow: b"shadow".to_vec(),
+    })
+}
+fn applied(p: &PublishIntent) -> Observation {
+    Observation::Applied(evidence(&p.target), p.receipt())
+}
+fn deletion(c: &CoordinatorControl, n: u64) -> SourceFence {
+    SourceFence {
+        source_instance: c.binding().unwrap().source_instance,
+        entity: InstanceRef {
+            library: 1,
+            kind: Kind::Song,
+            entity_id: "id".into(),
+            entity_instance: "old".into(),
+        },
+        source_delete_seq: n,
+        ever_public: false,
+    }
+}
+fn delta(c: &CoordinatorControl) -> PublishIntent {
+    let mut p = initial(c);
+    let mut f = deletion(c, 20);
+    f.ever_public = true;
+    let s = &mut p.target.stamp;
+    s.visible_seq = VisibleSeq(1);
+    s.logical_revision = LogicalRevision(1);
+    s.physical_revision = PhysicalRevision(13);
+    s.deletion_epoch = DeletionEpoch(1);
+    p.body = Body::Delta {
+        gen: s.generation.clone(),
+        rev: 12,
+        from: 1,
+        events: vec![Event {
+            seq: 1,
+            key: f.entity.key(),
+            op: Op::Delete,
+            doc: None,
+        }],
+    };
+    p.fences.push(f);
+    p
+}
+struct Reader(ReadStamp);
+impl SearchSession for Reader {
+    fn stamp(&self) -> ReadStamp {
+        self.0.clone()
+    }
+    fn search(&self, _: SearchPlan, _: &Budget) -> std::result::Result<CandidateSet, SearchError> {
+        unreachable!()
+    }
+    fn rank(&self, _: VerifiedHits, _: &Budget) -> std::result::Result<RankedSet, SearchError> {
+        unreachable!()
+    }
+    fn check(&self, _: &[EntityRef]) -> std::result::Result<(), SearchError> {
+        Ok(())
+    }
+}
+fn reader(s: &ReadStamp) -> Result<Reader> {
+    Ok(Reader(s.clone()))
+}
+
+#[test]
+fn competing_process() {
+    if let Some(path) = std::env::var_os("CONTROL_TEST_LOCK") {
+        for _ in 0..100 {
+            assert!(CoordinatorControl::open(Path::new(&path), source(), false).is_err());
+        }
+        return;
+    }
+    let d = Temp::new();
+    let c = d.active();
+    assert!(CoordinatorControl::open(&d.0, source(), false).is_err());
+    assert!(Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "control::tests::competing_process"])
+        .env("CONTROL_TEST_LOCK", &d.0)
+        .status()
+        .unwrap()
+        .success());
+    drop(c);
+    assert_eq!(d.open(false).snapshot().routing_epoch, RoutingEpoch(2));
+}
+
+#[test]
+fn lost_reply_and_replay() {
+    let d = Temp::new();
+    let c = d.active();
+    let p = delta(&c);
+    c.prepare(p.clone()).unwrap();
+    assert!(c.publish(|_| Observation::Unknown).unwrap().is_none());
+    drop(c);
+    let c = d.open(false);
+    assert_eq!(c.snapshot().recovery, RecoveryState::Recovering);
+    assert!(c.acquire(reader).is_err());
+    c.recover(|_| Observation::Unwritten(Some(evidence(&initial_manifest(&p)))))
+        .unwrap();
+    assert_eq!(c.snapshot().recovery, RecoveryState::Prepared);
+    drop(c);
+    let c = d.open(false);
+    assert_eq!(c.recover(applied).unwrap(), Some(p.receipt()));
+    drop(c);
+    for epoch in 4..8 {
+        let c = d.open(false);
+        assert_eq!(c.snapshot().routing_epoch, RoutingEpoch(epoch));
+        c.verify_active(&evidence(&p.target)).unwrap();
+        assert_eq!(c.prepare(p.clone()).unwrap(), Some(p.receipt()));
+        assert_eq!(c.snapshot().stamp.as_ref(), Some(&p.target.stamp));
+        c.inspect(|l| {
+            assert!(l.event(LocalSeq(0)).is_some());
+            assert!(l.event(LocalSeq(1)).is_none());
+            assert!(l.source_fence(&p.fences[0].entity).is_some());
+        })
+        .unwrap();
+        let mut changed = p.clone();
+        changed.fences[0].source_delete_seq += 1;
+        assert!(c.prepare(changed).is_err());
+    }
+}
+fn initial_manifest(p: &PublishIntent) -> Manifest {
+    let mut m = p.target.clone();
+    m.stamp.logical_revision = LogicalRevision(0);
+    m.stamp.physical_revision = PhysicalRevision(12);
+    m.stamp.visible_seq = VisibleSeq(0);
+    m.stamp.deletion_epoch = DeletionEpoch(0);
+    m
+}
+#[test]
+fn rejects_gaps_mismatches_and_historical_publish() {
+    let d = Temp::new();
+    let c = d.active();
+    let p = delta(&c);
+    let mut gap = p.clone();
+    if let Body::Delta { events, .. } = &mut gap.body {
+        events[0].seq = 2;
+    }
+    assert!(c.prepare(gap).is_err());
+    c.verify_active(&evidence(&initial(&c).target)).unwrap();
+    c.prepare(p.clone()).unwrap();
+    for i in 0..3 {
+        let mut e = evidence(&p.target);
+        match i {
+            0 => e.reader.physical_revision = PhysicalRevision(14),
+            1 => e.shadow.clear(),
+            _ => e.active.stamp.generation = "retired".into(),
+        }
+        assert!(c.recover(|_| Observation::Applied(e, p.receipt())).is_err());
+        assert_eq!(c.snapshot().recovery, RecoveryState::Blocked);
+        assert!(c.acquire(reader).is_err());
+    }
+    drop(c);
+    assert!(CoordinatorControl::open(
+        &d.0,
+        Source {
+            user: "other",
+            ..source()
+        },
+        false
+    )
+    .is_err());
+    fs::remove_file(d.0.join("journal.db")).unwrap();
+    for create in [true, false] {
+        assert!(CoordinatorControl::open(&d.0, source(), create).is_err())
+    }
+}
+#[test]
+fn private_fence_and_isolation() {
+    let d = Temp::new();
+    let c = d.active();
+    let f = deletion(&c, 2);
+    c.delete(std::slice::from_ref(&f)).unwrap();
+    c.delete(std::slice::from_ref(&f)).unwrap();
+    assert_eq!(
+        c.snapshot().stamp.as_ref().unwrap().deletion_epoch,
+        DeletionEpoch(1)
+    );
+    assert!(c.inspect(|l| l.event(LocalSeq(0)).is_none()).unwrap());
+    assert!(c
+        .acquire(reader)
+        .unwrap()
+        .commit(std::slice::from_ref(&f.entity), |_| true, || panic!())
+        .is_err());
+    let mut new = f.entity.clone();
+    new.entity_instance = "new".into();
+    c.acquire(reader)
+        .unwrap()
+        .commit(&[new], |_| true, || Ok(()))
+        .unwrap();
+    assert!(c.delete(&[deletion(&c, 1)]).is_err());
+    c.isolate().unwrap();
+    drop(c);
+    let c = d.open(false);
+    assert_eq!(c.snapshot().recovery, RecoveryState::Blocked);
+    assert!(c.inspect(|l| l.source_fence(&f.entity).is_some()).unwrap());
+}
+static BASE: LazyLock<Instant> = LazyLock::new(Instant::now);
+#[test]
+fn stale_boundary() {
+    static MS: AtomicUsize = AtomicUsize::new(0);
+    let d = Temp::new();
+    let mut c = d.active();
+    c.clock = || *BASE + Duration::from_millis(MS.load(SeqCst) as u64);
+    c.gate.write().unwrap().healthy = None;
+    c.refresh(|_| true).unwrap();
+    MS.store(1999, SeqCst);
+    let lease = c.acquire(reader).unwrap();
+    MS.store(2000, SeqCst);
+    assert!(lease.commit(&[], |_| true, || panic!()).is_err());
+    assert!(c.acquire(reader).is_err());
+    MS.store(2001, SeqCst);
+    assert!(c.acquire(reader).is_err());
+}
+
+#[test]
+fn ten_thousand_header_races() {
+    const HEADER: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+    let d = Temp::new();
+    let mut c = d.active();
+    static TICKS: AtomicUsize = AtomicUsize::new(0);
+    c.clock = || *BASE + Duration::from_millis(TICKS.load(SeqCst) as u64);
+    c.gate.write().unwrap().healthy = Some(*BASE);
+    let barrier = Barrier::new(2);
+    let transport = Mutex::new(Vec::new());
+    let send = || transport.lock().unwrap().write_all(HEADER);
+    let f = deletion(&c, 0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..10000 {
+                let lease = c.acquire(reader).unwrap();
+                if i % 5 == 3 {
+                    lease
+                        .commit(
+                            &[],
+                            |_| true,
+                            || {
+                                barrier.wait();
+                                barrier.wait();
+                                send()
+                            },
+                        )
+                        .unwrap();
+                } else {
+                    barrier.wait();
+                    barrier.wait();
+                    if i % 5 == 4 && i % 3 == 1 {
+                        assert!(lease
+                            .commit(
+                                &[],
+                                |_| {
+                                    TICKS.fetch_add(300, SeqCst);
+                                    true
+                                },
+                                send
+                            )
+                            .is_err());
+                    } else if i % 5 == 4 && i % 3 == 0 {
+                        drop(lease)
+                    } else {
+                        assert!(lease.commit(&[], |_| true, send).is_err());
+                    }
+                }
+                barrier.wait();
+                barrier.wait();
+            }
+        });
+        for i in 0..10000 {
+            barrier.wait();
+            match i % 5 {
+                0 => {
+                    let mut f = f.clone();
+                    f.source_delete_seq = i;
+                    c.delete(&[f]).unwrap();
+                }
+                1 => c.revoke().unwrap(),
+                2 => {
+                    let mut p = initial(&c);
+                    let old = c.snapshot().stamp.clone().unwrap();
+                    p.target.stamp = old.clone();
+                    p.target.stamp.generation = format!("gen{i}");
+                    if let Body::Publish { parent, .. } = &mut p.body {
+                        *parent = Some(old.generation);
+                    }
+                    c.prepare(p).unwrap();
+                }
+                3 => assert!(c.gate.try_write().is_err()),
+                _ if i % 3 == 2 => {
+                    TICKS.fetch_add(2000, SeqCst);
+                }
+                _ => (),
+            }
+            barrier.wait();
+            match i % 5 {
+                2 => {
+                    c.publish(applied).unwrap();
+                }
+                3 => {
+                    c.revoke().unwrap();
+                    assert_eq!(*transport.lock().unwrap(), HEADER);
+                }
+                _ => (),
+            }
+            barrier.wait();
+            assert_eq!(c.readers.load(SeqCst), 0);
+            let mut headers = transport.lock().unwrap();
+            if i % 5 != 3 {
+                assert!(headers.is_empty())
+            }
+            headers.clear();
+            c.refresh(|_| true).unwrap();
+            barrier.wait();
+        }
+    });
+}
+
+#[test]
+fn missing_tail_blocks_restart() {
+    let d = Temp::new();
+    let c = d.active();
+    c.revoke().unwrap();
+    c.inspect(|log| log.owner.truncate_tail()).unwrap();
+    drop(c);
+    assert!(CoordinatorControl::open(&d.0, source(), false).is_err());
+}
+#[test]
+fn switch_drains_and_blocks_unproved_rollback() {
+    let d = Temp::new();
+    let c = d.active();
+    let m = initial(&c).target;
+    let lease = c.acquire(reader).unwrap();
+    thread::scope(|scope| {
+        let switch = scope.spawn(|| c.switch("tantivy", || Some(*evidence(&m))));
+        while !lease.cancelled() && !switch.is_finished() {
+            thread::yield_now();
+        }
+        assert!(lease.commit(&[], |_| true, || panic!()).is_err());
+        switch.join().unwrap().unwrap();
+    });
+    c.switch("tantivy", || panic!()).unwrap();
+    assert_eq!(c.snapshot().routing_epoch, RoutingEpoch(2));
+    assert!(c.switch("sqlite", || None).is_err());
+    assert_eq!(c.snapshot().routing_epoch, RoutingEpoch(2));
+    drop(c);
+    let c = d.open(false);
+    assert_eq!(c.snapshot().backend, "tantivy");
+    assert_eq!(c.snapshot().recovery, RecoveryState::Blocked);
+}
+#[test]
+fn pending_revoke_prevents_engine_write() {
+    let d = Temp::new();
+    let c = d.active();
+    c.prepare(delta(&c)).unwrap();
+    c.revoke().unwrap();
+    assert!(c.publish(|_| panic!()).is_err());
+}
+
+#[test]
+fn stage_reply_retained_and_abort_scoped() {
+    let d = Temp::new();
+    let c = d.open(true);
+    let begin = StageIntent {
+        generation: "g1".into(),
+        body: StageBody::Begin {
+            gen: "g1".into(),
+            parent: None,
+            base_seq: 0,
+            schema: hash(b"schema"),
+            owner: c.binding().unwrap().owner_fingerprint,
+        },
+    };
+    assert!(c.prepare_stage(begin.clone()).unwrap().is_none());
+    drop(c);
+    let c = d.open(false);
+    assert_eq!(c.snapshot().recovery, RecoveryState::Recovering);
+    let reply = StageReply::Begin { tx: "tx".into() };
+    c.confirm_stage(reply.clone()).unwrap();
+    assert_eq!(c.prepare_stage(begin).unwrap(), Some(reply));
+    c.prepare_stage(StageIntent {
+        generation: "g1".into(),
+        body: StageBody::Abort { tx: "tx".into() },
+    })
+    .unwrap();
+    c.confirm_stage(StageReply::Abort { aborted: true })
+        .unwrap();
+    drop(c);
+    let c = d.open(false);
+    assert!(c.prepare(initial(&c)).is_err());
+}
+#[test]
+fn wildcard_is_library_scoped_and_refs_are_bounded() {
+    let d = Temp::new();
+    let c = d.active();
+    let mut f = deletion(&c, 1);
+    let mut key = f.entity.clone();
+    f.entity.entity_instance.clear();
+    c.delete(&[f]).unwrap();
+    assert!(c
+        .acquire(reader)
+        .unwrap()
+        .commit(std::slice::from_ref(&key), |_| true, || panic!())
+        .is_err());
+    key.library += 1;
+    c.acquire(reader)
+        .unwrap()
+        .commit(std::slice::from_ref(&key), |_| true, || Ok(()))
+        .unwrap();
+    assert!(c
+        .acquire(reader)
+        .unwrap()
+        .commit(&vec![key; 2049], |_| true, || panic!())
+        .is_err());
+}
+
+#[test]
+fn forwarded_delta_maps_child_to_parent_receipt() {
+    let d = Temp::new();
+    let c = d.active();
+    let mut p = delta(&c);
+    p.forward = Some(Forward {
+        child: "child".into(),
+        logical: LogicalRevision(1),
+        parent_digest: hash(&p.canonical().unwrap()),
+    });
+    c.prepare(p.clone()).unwrap();
+    drop(c);
+    let c = d.open(false);
+    c.recover(applied).unwrap();
+    c.inspect(|log| {
+        let (forward, revision, r) = log.forwarded("child", LogicalRevision(1)).unwrap();
+        assert_eq!(forward.parent_digest, hash(&p.canonical().unwrap()));
+        assert_eq!(revision, p.target.stamp.logical_revision);
+        assert_eq!(*r, p.receipt());
+    })
+    .unwrap();
+}
+#[test]
+fn isolation_and_failed_transport_release_reader() {
+    let d = Temp::new();
+    let c = d.active();
+    let error = c.acquire(reader).unwrap().commit(
+        &[],
+        |_| true,
+        || Err(std::io::ErrorKind::BrokenPipe.into()),
+    );
+    assert!(matches!(error, Err(Failure::Io(_))));
+    let lease = c.acquire(reader).unwrap();
+    c.isolate().unwrap();
+    assert!(lease.commit(&[], |_| true, || panic!()).is_err());
+    assert_eq!(c.readers.load(SeqCst), 0);
+}

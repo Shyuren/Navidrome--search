@@ -185,5 +185,8 @@ mod tests {
 pub mod knowledge;
 pub mod session;
 
+pub mod control;
+pub mod fence;
 pub mod isolation;
+pub mod journal;
 pub mod sync;
