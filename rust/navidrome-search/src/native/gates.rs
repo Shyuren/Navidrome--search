@@ -1,0 +1,381 @@
+use super::*;
+#[tokio::test]
+async fn same_generation_approval_and_revocation() {
+    for stage in 0..4 {
+        let mut record = Approval {
+            stamp: stamp(),
+            key: EntityRef {
+                kind: Kind::Song,
+                id: "a".into(),
+            },
+            library: "1".into(),
+            instance: "a".into(),
+            shape: "private".into(),
+            display: "Public".into(),
+            aliases: vec!["Test".into()],
+        };
+        if stage == 1 {
+            record.aliases.clear()
+        }
+        if stage == 2 {
+            record.stamp.authorization_epoch = AuthEpoch(2)
+        }
+        let harness = Harness::new(
+            Fake {
+                count: 1,
+                approvals: Arc::from([record]),
+                revoke: stage == 3,
+                ..Default::default()
+            },
+            vec![1],
+        )
+        .await;
+        for _ in 0..2 {
+            harness.push(reply(
+                200,
+                r#"[{"id":"a","title":"hidden token:fixture","libraryId":1}]"#,
+            ))
+        }
+        let result = harness.run(SONG, "q=test").await;
+        assert_eq!(result.status(), if stage == 0 { 200 } else { 503 });
+        let text = body(result).await;
+        assert_eq!(text.contains("Public"), stage == 0);
+        assert!(!text.contains("fixture"))
+    }
+}
+#[tokio::test]
+async fn router_and_cookie_isolation() {
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+    let harness = fixture(1).await;
+    let hook = NativeHook::new(
+        harness.hook.source.clone(),
+        &harness.config,
+        vec![1],
+        vec![Kind::Song],
+        false,
+    );
+    let app = crate::http::router(harness.config.clone(), hook).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Client::builder(TokioExecutor::new()).build_http::<Body>();
+    for (path, cookie) in [("song/", "first"), ("song", "second"), ("artist", "third")] {
+        for _ in 0..if path == "artist" { 1 } else { 2 } {
+            harness.push(reply(200, rows("title", 1)))
+        }
+        let request = Request::get(format!(
+            "http://{address}/api/{path}?filter=%7B%22q%22%3A%22test%22%2C%22year%22%3A2000%7D"
+        ))
+        .header("cookie", cookie)
+        .body(Body::empty())
+        .unwrap();
+        let result = client.request(request).await.unwrap();
+        assert_eq!(result.status(), 200);
+        let _data = to_bytes(Body::new(result.into_body()), 4096).await.unwrap();
+        let mut log = harness.seen.lock().unwrap();
+        assert_eq!(log.len(), if path == "artist" { 1 } else { 2 });
+        for (uri, headers) in log.drain(..) {
+            assert_eq!(headers["cookie"], cookie);
+            assert_eq!(uri.contains("_filters="), path != "artist");
+        }
+    }
+    assert_eq!(harness.fake.calls.load(SeqCst), 2);
+    server.abort()
+}
+struct Pending;
+impl axum::body::HttpBody for Pending {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+#[tokio::test]
+async fn auth_body_deadline() {
+    let mut harness = fixture(0).await;
+    Arc::get_mut(&mut harness.hook).unwrap().timeout = Duration::from_millis(120);
+    harness.push(reply(403, Body::new(Pending)));
+    let result = harness.run(SONG, "q=test").await;
+    assert_eq!(result.status(), 403);
+    assert!(body(result).await.is_empty());
+    assert_eq!(harness.seen.lock().unwrap().len(), 1);
+}
+
+async fn fixture(count: usize) -> Harness {
+    Harness::new(
+        Fake {
+            count,
+            ..Default::default()
+        },
+        vec![1],
+    )
+    .await
+}
+#[tokio::test]
+async fn bounds_and_windows() {
+    for (count, visible, start, end, enhanced) in [
+        (64, 64, 63, 64, true),
+        (65, 64, 63, 64, true),
+        (65, 63, 63, 64, false),
+        (65, 19, 0, 20, false),
+        (65, 20, 0, 20, true),
+        (12, 9, 10, 20, true),
+        (37, 37, 0, 10, true),
+    ] {
+        let harness = fixture(count).await;
+        for _ in 0..2 {
+            harness.push(reply(200, rows("title", visible)))
+        }
+        if !enhanced {
+            harness.push(reply(200, "[]"))
+        }
+        let result = harness
+            .run(SONG, &format!("q=test&_start={start}&_end={end}"))
+            .await;
+        assert_eq!(result.status(), 200);
+        if enhanced {
+            assert_eq!(result.headers()["x-total-count"], visible.to_string());
+            let Value::Array(items) = Value::parse(&body(result).await).unwrap() else {
+                panic!()
+            };
+            assert_eq!(items.len(), visible.min(end).saturating_sub(start))
+        }
+        let log = harness.seen.lock().unwrap();
+        assert_eq!(log.len(), if enhanced { 2 } else { 3 });
+        assert_eq!(log[0].0.matches("id=").count(), count.min(64));
+        assert_eq!(log[0].0, log[1].0)
+    }
+    for raw in [
+        "q=test&_start=64&_end=65",
+        "q=test&library_id=2",
+        "q=test&id=absent",
+    ] {
+        let harness = fixture(1).await;
+        harness.push(reply(200, "[]"));
+        let result = harness.run(SONG, raw).await;
+        assert_eq!(result.status(), 200);
+        assert_eq!(
+            harness.fake.calls.load(SeqCst),
+            usize::from(raw.ends_with("absent"))
+        );
+        assert_eq!(harness.seen.lock().unwrap()[0].0, format!("{SONG}?{raw}"));
+    }
+}
+#[tokio::test]
+async fn empty_and_auth_terminal() {
+    for (cut, raw, keep) in [
+        (false, "q=test", true),
+        (false, "q=test&library_id=1", false),
+        (true, "q=test", false),
+    ] {
+        let harness = Harness::new(
+            Fake {
+                cut,
+                ..Default::default()
+            },
+            vec![1],
+        )
+        .await;
+        harness.push(reply(200, "[]"));
+        let result = harness.run(SONG, raw).await;
+        if keep {
+            assert_eq!(result.headers()["x-total-count"], "0")
+        }
+        assert_eq!(body(result).await, "[]");
+        let seen = harness.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0 == "/api/keepalive/", keep)
+    }
+    for code in [401, 403] {
+        for stage in 0..3 {
+            for huge in [false, true] {
+                let harness = fixture(usize::from(stage > 0)).await;
+                if stage == 2 {
+                    harness.push(reply(200, rows("title", 1)))
+                }
+                harness.push(reply(
+                    code,
+                    if huge {
+                        "x".repeat(2097153)
+                    } else {
+                        "denied".into()
+                    },
+                ));
+                let result = harness.run(SONG, "q=test").await;
+                assert_eq!(result.status(), code);
+                assert_eq!(body(result).await, if huge { "" } else { "denied" });
+                assert_eq!(harness.seen.lock().unwrap().len(), stage.max(1));
+                assert_eq!(harness.fake.live.load(SeqCst), 0)
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn inconsistent_second_read() {
+    let initial = r#"[{"id":"a","title":"same","libraryId":1,"artists":[{"id":"p","role":"main"}]},{"id":"z","title":"same","libraryId":1}]"#;
+    for changed in [
+        initial.replace("same", "changed"),
+        initial.replace("main", "featured"),
+        initial.replace("libraryId\":1", "libraryId\":2"),
+        "[]".into(),
+        format!(
+            "[{},{}]",
+            &initial[initial.find("},{").unwrap() + 2..initial.len() - 1],
+            &initial[1..=initial.find("},{").unwrap()]
+        ),
+    ] {
+        let harness = fixture(2).await;
+        harness.push(reply(200, initial));
+        harness.push(reply(200, changed));
+        harness.push(reply(200, "[]"));
+        assert_eq!(
+            body(harness.run(SONG, "q=test&_sort=relevance&_order=ASC").await).await,
+            "[]"
+        );
+        let log = harness.seen.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[2].0, "/api/song?q=test")
+    }
+    let harness = fixture(1).await;
+    let row = r#"{"title":"same","id":"a","libraryId":1}"#;
+    harness.push(reply(200, format!("[{row},{row}]")));
+    harness.push(reply(200, rows("title", 1)));
+    let result = harness.run(SONG, "q=test").await;
+    assert_eq!(result.headers()["x-total-count"], "1");
+    assert_eq!(harness.seen.lock().unwrap().len(), 2);
+}
+#[tokio::test]
+async fn safety_rejection() {
+    for row in [
+        r#"{"id":"x","title":"x","libraryId":1}"#,
+        r#"{"id":"a","title":"x","libraryId":2}"#,
+        r#"{"id":"a","title":"x","libraryId":1,"library_id":2}"#,
+        r#"{"id":"a","title":"x"}"#,
+        r#"{"id":"a","title":"x","libraryId":1,"libraries":[]}"#,
+        r#"{"id":"a","title":"x","libraryId":1,"libraryIds":[1]}"#,
+        r#"{"id":"a","title":"x","libraryId":1,"artists":[{"id":"p","role":"\u0010"}]}"#,
+        r#"{"id":"a","title":"x token:fixture","libraryId":1}"#,
+        r#"{"id":"a","title":"x","libraryId":1},{"id":"a","title":"y","libraryId":1}"#,
+    ] {
+        let harness = fixture(1).await;
+        harness.push(reply(200, format!("[{row}]")));
+        let result = harness.run(SONG, "q=test").await;
+        assert_eq!(result.status(), 503);
+        assert!(body(result).await.is_empty());
+        assert_eq!(harness.seen.lock().unwrap().len(), 1);
+    }
+    for (path, libraries, row, allowed) in [
+        ("/api/artist", vec![1], r#"[{"id":"a","name":"x"}]"#, true),
+        (
+            "/api/artist",
+            vec![1, 2],
+            r#"[{"id":"a","name":"x"}]"#,
+            false,
+        ),
+        ("/api/album", vec![1], r#"[{"id":"a","name":"x"}]"#, false),
+        (
+            "/api/album",
+            vec![1],
+            r#"[{"id":"a","name":"x","libraryId":1,"other":{"nested":"\u0010"}}]"#,
+            true,
+        ),
+        (
+            "/api/album",
+            vec![1],
+            r#"[{"id":"a","name":"x","libraryId":1,"artistId":"\u0010"}]"#,
+            false,
+        ),
+    ] {
+        let harness = Harness::new(
+            Fake {
+                count: 1,
+                ..Default::default()
+            },
+            libraries,
+        )
+        .await;
+        harness.push(reply(200, row));
+        harness.push(reply(200, row));
+        let result = harness.run(path, "q=test").await;
+        assert_eq!(result.status(), if allowed { 200 } else { 503 });
+        assert!(!body(result).await.contains("nested"))
+    }
+}
+#[tokio::test]
+async fn rank_and_commit() {
+    for stage in 0..3 {
+        let harness = Harness::new(
+            Fake {
+                count: 1,
+                invalid: stage == 0,
+                fold: stage == 1,
+                stale: stage == 2,
+                ..Default::default()
+            },
+            vec![1],
+        )
+        .await;
+        for _ in 0..2 {
+            harness.push(reply(200, rows("title", 1)))
+        }
+        assert_eq!(harness.run(SONG, "q=test").await.status(), 503);
+        assert_eq!(harness.fake.live.load(SeqCst), 0);
+        assert_eq!(
+            harness.seen.lock().unwrap().len(),
+            if stage == 2 { 2 } else { 1 }
+        );
+    }
+}
+#[tokio::test]
+async fn cancellation_releases_both_reads() {
+    for stage in 1..=2 {
+        let harness = fixture(1).await;
+        if stage == 2 {
+            harness.push(reply(200, rows("title", 1)))
+        }
+        {
+            let request = harness.run(SONG, "q=test");
+            tokio::pin!(request);
+            tokio::select! {_=&mut request=>panic!(),_=async{while harness.seen.lock().unwrap().len()!=stage{tokio::task::yield_now().await}}=>()}
+        }
+        assert_eq!(harness.fake.live.load(SeqCst), 0);
+        assert_eq!(harness.hook.slots.available_permits(), 4);
+        assert_eq!(harness.fake.checks.load(SeqCst), 0)
+    }
+}
+#[tokio::test]
+async fn t30() {
+    let budget = Budget::default();
+    let start = budget.hard_deadline() - Budget::HARD;
+    assert_eq!(
+        budget.expand_deadline(start),
+        start + Duration::from_millis(35)
+    );
+    assert_eq!(
+        budget.expand_deadline(start + Budget::SOFT),
+        start + Budget::SOFT
+    );
+    let aliases = AliasSnapshot::default();
+    assert!(!aliases.plan("gundamAB", &[Kind::Song]).is_empty());
+    let harness = Harness::new(
+        Fake {
+            count: 1,
+            delay: true,
+            ..Default::default()
+        },
+        vec![1],
+    )
+    .await;
+    for _ in 0..2 {
+        harness.push(reply(200, rows("title", 1)))
+    }
+    let result = harness.run(SONG, "q=gundamAB").await;
+    assert_eq!(result.headers()["x-total-count"], "1");
+    assert_eq!(harness.fake.extensions.load(SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(harness.fake.live.load(SeqCst), 0);
+    assert_eq!(harness.hook.optional.available_permits(), 1)
+}

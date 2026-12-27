@@ -1,0 +1,407 @@
+use super::{
+    json::{Object, Value},
+    spec::valid_id,
+    NativeSpec,
+};
+use search_runtime::{
+    knowledge::aliases::safe, Accepted, EntityRef, Hit, Kind, RankedSet, ReadStamp,
+};
+use std::collections::{HashMap, HashSet};
+
+#[derive(PartialEq, Eq)]
+pub struct Approval {
+    pub stamp: ReadStamp,
+    pub key: EntityRef,
+    pub library: String,
+    pub instance: String,
+    pub shape: String,
+    pub display: String,
+    pub aliases: Vec<String>,
+}
+fn approval<'a>(
+    records: &'a [Approval],
+    stamp: &ReadStamp,
+    library: &str,
+    key: &EntityRef,
+) -> Option<&'a Approval> {
+    let mut matching = records.iter().filter(|record| {
+        &record.stamp == stamp
+            && record.library == library
+            && record.key == *key
+            && record.instance == key.id
+    });
+    let record = matching.next()?;
+    matching.next().is_none().then_some(record)
+}
+pub fn clean(raw: &str) -> bool {
+    !raw.chars().any(char::is_control) && (raw.trim().is_empty() || safe(raw))
+}
+pub fn public(value: &Value) -> bool {
+    match value {
+        Value::Text(raw) => clean(raw),
+        Value::Array(items) => items.iter().all(public),
+        Value::Object(fields) => fields
+            .iter()
+            .all(|(key, value)| clean(key) && public(value)),
+        _ => true,
+    }
+}
+fn private(raw: &str) -> bool {
+    let Some((prefix, secret)) = raw.split_once(':') else {
+        return false;
+    };
+    let Some((name, label)) = prefix.rsplit_once(' ') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains('=')
+        && matches!(label.to_ascii_lowercase().as_str(), "token" | "password")
+        && !secret.is_empty()
+        && !secret.contains([':', '=', ';', '&'])
+        && !raw.chars().any(char::is_control)
+        && !secret.contains(char::is_whitespace)
+}
+fn display(raw: &str, kind: Kind, term: &str, record: Option<&Approval>) -> Option<(String, bool)> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    if safe(raw) {
+        return Some((raw.into(), false));
+    }
+    if raw.contains(['\n', '\r']) {
+        let lines: Vec<_> = raw
+            .split(['\n', '\r'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        let name = lines.join(" ");
+        return (lines.iter().all(|part| clean(part)) && safe(&name)).then_some((name, false));
+    }
+    let record = record?;
+    let shape = record.shape.as_str();
+    if kind == Kind::Song && shape == "private" && private(raw) {
+        let names = std::iter::once(&record.display).chain(&record.aliases);
+        return (names.clone().all(|name| safe(name))
+            && names
+                .into_iter()
+                .any(|name| name.to_lowercase() == term.to_lowercase()))
+        .then(|| (record.display.clone(), true));
+    }
+    if kind == Kind::Song && shape == "lead92" {
+        let name = raw.strip_prefix('\u{92}')?;
+        return (safe(name) && !name.starts_with(char::is_whitespace)).then(|| (name.into(), true));
+    }
+    let marker = match (kind, shape) {
+        (Kind::Song, "inner10x3") => "\x10\x10\x10",
+        (Kind::Song, "inner8d-space") => "\u{8d} ",
+        (Kind::Song, "inner92") => "\u{92}",
+        (Kind::Album, "space-90") => " \u{90}",
+        _ => return None,
+    };
+    let (left, right) = raw.split_once(marker)?;
+    let name = format!("{left} {right}");
+    (safe(left)
+        && safe(right)
+        && !left.ends_with(char::is_whitespace)
+        && !right.starts_with(char::is_whitespace)
+        && safe(&format!("{left}{right}"))
+        && safe(&name))
+    .then_some((name, true))
+}
+fn sanitize(
+    row: &mut Object,
+    hit: &Hit,
+    term: &str,
+    stamp: &ReadStamp,
+    records: &[Approval],
+) -> Option<()> {
+    let kind = hit.key.kind;
+    let field = if kind == Kind::Song { "title" } else { "name" };
+    let (name, approved) = display(
+        row.get(field)?.text()?,
+        kind,
+        term,
+        approval(records, stamp, &hit.library, &hit.key),
+    )?;
+    row.insert(field.into(), Value::Text(name));
+    let album = row.get("albumId").and_then(Value::text).map(str::to_owned);
+    let mut remove = vec![];
+    for (key, value) in row.iter_mut() {
+        if clean(key) && public(value) {
+            continue;
+        }
+        if !clean(key) && kind != Kind::Album {
+            return None;
+        }
+        if kind == Kind::Album
+            && !matches!(
+                key.as_str(),
+                "id" | "name"
+                    | "libraryId"
+                    | "library_id"
+                    | "musicFolderId"
+                    | "artistId"
+                    | "albumArtistId"
+                    | "albumId"
+                    | "artists"
+            )
+        {
+            remove.push(key.clone())
+        } else if matches!(key.as_str(), "album" | "albums" | "sortAlbumName") {
+            let record = approval(
+                records,
+                stamp,
+                &hit.library,
+                &EntityRef {
+                    kind: Kind::Album,
+                    id: album.clone()?,
+                },
+            )?;
+            if record.shape != "space-90" || !safe(&record.display) {
+                return None;
+            }
+            if key == "album" {
+                *value = Value::Text(record.display.clone())
+            } else {
+                remove.push(key.clone())
+            }
+        } else if approved && key.starts_with("sort") {
+            remove.push(key.clone())
+        } else {
+            return None;
+        }
+    }
+    for key in remove {
+        row.remove(&key);
+    }
+    Some(())
+}
+
+pub fn entities(bytes: &[u8], selected: &HashSet<String>) -> Option<Vec<Object>> {
+    let Value::Array(items) = Value::parse(std::str::from_utf8(bytes).ok()?)? else {
+        return None;
+    };
+    let mut rows = vec![];
+    let mut seen = HashMap::new();
+    for item in items {
+        let Value::Object(fields) = item else {
+            return None;
+        };
+        let id = fields.get("id")?.text()?;
+        if !valid_id(id) || !selected.contains(id) {
+            return None;
+        }
+        if let Some(index) = seen.get(id) {
+            if rows[*index] != fields {
+                return None;
+            }
+        } else {
+            seen.insert(id.to_owned(), rows.len());
+            rows.push(fields)
+        }
+    }
+    Some(rows)
+}
+fn library(row: &Object, hit: &Hit, single: bool) -> Option<()> {
+    if [
+        "libraries",
+        "libraryIds",
+        "library_ids",
+        "musicFolderIds",
+        "library",
+    ]
+    .iter()
+    .any(|name| row.contains_key(*name))
+    {
+        return None;
+    }
+    let mut found = false;
+    for value in ["musicFolderId", "libraryId", "library_id"]
+        .iter()
+        .filter_map(|key| row.get(*key))
+    {
+        if value.scalar()? != hit.library {
+            return None;
+        }
+        found = true
+    }
+    (found || single && hit.key.kind == Kind::Artist).then_some(())
+}
+fn proofs(row: &Object, hit: &Hit, refs: &mut HashSet<(Kind, String)>) -> Option<Vec<u64>> {
+    refs.insert((hit.key.kind, hit.key.id.clone()));
+    for (field, kind) in [
+        ("artistId", Kind::Artist),
+        ("albumArtistId", Kind::Artist),
+        ("albumId", Kind::Album),
+    ] {
+        if let Some(value) = row.get(field) {
+            if matches!(value, Value::Null) || value.text() == Some("") {
+                continue;
+            }
+            let id = value.text()?;
+            if !valid_id(id) {
+                return None;
+            }
+            refs.insert((kind, id.into()));
+        }
+    }
+    let mut roles = HashSet::new();
+    if let Some(value) = row.get("artists") {
+        let Value::Array(items) = value else {
+            return None;
+        };
+        for item in items {
+            let artist = item.object()?;
+            let id = artist.get("id")?.text()?;
+            if !valid_id(id) {
+                return None;
+            }
+            refs.insert((Kind::Artist, id.into()));
+            if let Some(role) = artist.get("role") {
+                roles.insert((id, role.text()?));
+            }
+        }
+    }
+    let mut proof = vec![];
+    for (index, evidence) in hit.evidence.iter().enumerate() {
+        let role = format!("{:?}", evidence.role);
+        let valid = match (&evidence.related, &evidence.relation) {
+            (None, None) => {
+                matches!(role.as_str(), "Title" | "Version")
+                    || role == "Artist" && hit.key.kind == Kind::Artist
+                    || role == "Writer"
+                        && hit.key.kind == Kind::Song
+                        && format!("{:?}", evidence.lane) == "WorkKb"
+            }
+            (Some(key), Some(id)) if key.id == *id => match key.kind {
+                Kind::Album if hit.key.kind == Kind::Song && role == "Album" => {
+                    row.get("albumId").and_then(Value::text) == Some(id)
+                }
+                Kind::Artist if hit.key.kind != Kind::Artist => {
+                    let name = match role.as_str() {
+                        "Main" => "main",
+                        "Featured" => "featured",
+                        "AlbumArtist" => "album-artist",
+                        "Writer" => "writer",
+                        "Artist" => "artist",
+                        _ => return None,
+                    };
+                    roles.contains(&(id.as_str(), name))
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if valid {
+            proof.push(index as u64)
+        }
+    }
+    Some(proof)
+}
+
+pub struct Candidate {
+    pub hit: Hit,
+    pub index: Option<u64>,
+}
+impl Candidate {
+    pub fn weak(&self) -> bool {
+        self.hit
+            .evidence
+            .iter()
+            .all(|item| format!("{:?}", item.lane) == "Typo")
+    }
+}
+pub struct Verified {
+    pub accepted: Vec<Accepted>,
+    pub refs: Vec<EntityRef>,
+    rows: Vec<(String, Object)>,
+    authorized: HashMap<u64, (String, bool)>,
+    extras: Vec<(usize, String)>,
+}
+impl Verified {
+    pub fn new(
+        spec: &NativeSpec,
+        stamp: &ReadStamp,
+        records: &[Approval],
+        single: bool,
+        hits: &[Candidate],
+        rows: &[Object],
+    ) -> Option<Self> {
+        let mut accepted = vec![];
+        let mut refs = HashSet::new();
+        let mut authorized = HashMap::new();
+        let mut extras = vec![];
+        let mut visible = vec![];
+        for row in rows {
+            let id = row.get("id")?.text()?;
+            let (position, candidate) = hits
+                .iter()
+                .enumerate()
+                .find(|(_, candidate)| candidate.hit.key.id == id)?;
+            let hit = &candidate.hit;
+            library(row, hit, single)?;
+            let mut clean = row.clone();
+            sanitize(&mut clean, hit, &spec.term, stamp, records)?;
+            let proof = proofs(&clean, hit, &mut refs)?;
+            if let Some(index) = candidate.index {
+                let weak = proof
+                    .iter()
+                    .all(|index| format!("{:?}", hit.evidence[*index as usize].lane) == "Typo");
+                authorized.insert(index, (id.to_owned(), weak));
+                accepted.push(Accepted {
+                    hit: index,
+                    proof,
+                    primary_complete: false,
+                })
+            } else if !proof.is_empty() {
+                extras.push((position, id.to_owned()))
+            }
+            visible.push((id.to_owned(), clean))
+        }
+        extras.sort_by_key(|entry| entry.0);
+        let refs = refs
+            .into_iter()
+            .map(|(kind, id)| EntityRef { kind, id })
+            .collect();
+        Some(Self {
+            accepted,
+            refs,
+            rows: visible,
+            authorized,
+            extras,
+        })
+    }
+    pub fn validate_rank(&self, ranked: RankedSet) -> Option<Vec<String>> {
+        if !ranked.folded.is_empty() {
+            return None;
+        }
+        let mut order = vec![];
+        let mut weak = vec![];
+        let mut seen = HashSet::new();
+        for index in ranked.order {
+            if !seen.insert(index) {
+                return None;
+            }
+            let (id, typo) = self.authorized.get(&index)?;
+            if *typo && !self.extras.is_empty() {
+                weak.push(id.clone())
+            } else {
+                order.push(id.clone())
+            }
+        }
+        order.extend(self.extras.iter().map(|(_, id)| id.clone()));
+        order.extend(weak);
+        Some(order)
+    }
+    pub fn ordered(self, order: Vec<String>, upstream: bool) -> Option<Vec<Object>> {
+        if upstream {
+            return Some(
+                self.rows
+                    .into_iter()
+                    .filter_map(|(id, row)| order.contains(&id).then_some(row))
+                    .collect(),
+            );
+        }
+        let mut rows: HashMap<_, _> = self.rows.into_iter().collect();
+        order.iter().map(|id| rows.remove(id)).collect()
+    }
+}
