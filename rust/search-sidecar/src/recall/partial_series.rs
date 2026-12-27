@@ -27,6 +27,7 @@ fn partial_series_reports_local_deadline_and_keeps_valid_prefix() {
         .iter()
         .enumerate()
         .map(|(i, d)| BindingRow {
+            recording_rid: None,
             key: d.key.clone(),
             library: d.library.clone(),
             instance: d.instance.clone(),

@@ -50,6 +50,7 @@ fn bound_songs_fit_the_integration_slice() {
     let rows: Vec<_> = docs
         .iter()
         .map(|d| BindingRow {
+            recording_rid: None,
             key: d.key.clone(),
             library: d.library.clone(),
             instance: d.instance.clone(),
@@ -81,10 +82,10 @@ fn bound_songs_fit_the_integration_slice() {
     // Allow lookup plus both integration guards per song. A segment walk
     // and a store read for every song exhaust this synthetic work budget.
     let full = run(&e, &r, 100, 3);
-    assert_eq!(full.hits.len(), 30);
+    assert_eq!(full.hits.len(), 32);
     assert!(full.cut.is_empty());
     let bounded = run(&e, &r, 100, 4);
-    assert_eq!((bounded.hits.len(), &bounded.cut), (30, &full.cut));
+    assert_eq!((bounded.hits.len(), &bounded.cut), (32, &full.cut));
     assert_eq!(bounded, full);
     assert_eq!(e.projections.get().unwrap().len(), rows.len());
     let mut filtered = r.clone();

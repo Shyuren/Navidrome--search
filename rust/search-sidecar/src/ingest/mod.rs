@@ -107,6 +107,7 @@ pub fn projection_digest(row: &Doc) -> R<String> {
 }
 /// Exact T-21 private lookup. No matcher or network is used in this process.
 pub struct BindingLookup {
+    has_rid: bool,
     conn: Connection,
     kb: Connection,
     pub identity: crate::store::KbIdentity,
@@ -135,7 +136,20 @@ impl BindingLookup {
         if version != identity.version || dictionary != identity.dictionary_digest {
             return Err(Error::Conflict);
         }
-        Ok(Self { conn, kb, identity })
+        Self::from_connections(conn, kb, identity)
+    }
+    pub(crate) fn from_connections(
+        conn: Connection,
+        kb: Connection,
+        identity: crate::store::KbIdentity,
+    ) -> R<Self> {
+        let has_rid=conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('binding') WHERE name='rid' COLLATE NOCASE)",[],|r|r.get(0)).map_err(db)?;
+        Ok(Self {
+            conn,
+            kb,
+            identity,
+            has_rid,
+        })
     }
     fn check_credit(&self, pid: &str, credit: &CreditRef) -> R<()> {
         let name: String = self
@@ -176,7 +190,8 @@ impl BindingLookup {
         if row.key.kind != Kind::Song {
             return Ok(BindingProjection::default());
         }
-        let mut query = self.conn.prepare("SELECT refs,slots FROM binding WHERE instance=?1 AND library=?2 AND song=?3 AND projection=?4 AND kb_version=?5").map_err(db)?;
+        let column = if self.has_rid { "rid" } else { "NULL" };
+        let mut query = self.conn.prepare_cached(&format!("SELECT refs,slots,{column} FROM binding WHERE instance=?1 AND library=?2 AND song=?3 AND projection=?4 AND kb_version=?5")).map_err(db)?;
         let mut found = query
             .query(rusqlite::params![
                 self.identity.source_instance,
@@ -200,6 +215,10 @@ impl BindingLookup {
         let refs: Refs =
             serde_json::from_str(&record.get::<_, String>(0).map_err(db)?).map_err(db)?;
         let p = BindingProjection {
+            recording_rid: record
+                .get::<_, Option<String>>(2)
+                .map_err(db)?
+                .filter(|id| !id.trim().is_empty()),
             works: refs.works,
             credits: refs.credits,
             slots: serde_json::from_str(&record.get::<_, String>(1).map_err(db)?).map_err(db)?,

@@ -134,6 +134,7 @@ pub(crate) fn append_checked(
     let mut rows = puts.to_vec();
     for (key, library) in deletes {
         rows.push(BindingRow {
+            recording_rid: None,
             key: key.clone(),
             library: library.clone(),
             instance: next.instance.clone(),
@@ -200,7 +201,15 @@ pub(super) fn candidate(reader: &Reader, p: usize) -> Result<Candidate, Error> {
     if instance != reader.identity.instance && instance != id {
         return Err(Error::Corrupt);
     }
+    let recording_rid = match &reader.rids {
+        Some(table) => match u32_at(table, ord * 4)? {
+            u32::MAX => None,
+            offset => Some(reader.string(offset)?),
+        },
+        None => None,
+    };
     Ok(Candidate {
+        recording_rid,
         segment: 0,
         offset: p,
         key: Key {
@@ -238,6 +247,18 @@ pub(super) fn validate(reader: &Reader) -> Result<(), Error> {
         sql(insert.execute([p as u32]))?;
         let (_, tail) = reader.string_parts(p)?;
         p += 4 + tail.len();
+    }
+    if let Some(table) = &reader.rids {
+        if table.len() != reader.keys.len() / 3 {
+            return Err(Error::Corrupt);
+        }
+        for p in (0..table.len()).step_by(4) {
+            let offset = u32_at(table, p)?;
+            if offset != u32::MAX && (!valid(offset)? || !valid_recording(&reader.string(offset)?))
+            {
+                return Err(Error::Corrupt);
+            }
+        }
     }
     for p in (0..reader.keys.len()).step_by(4) {
         if !valid(u32_at(&reader.keys, p)?)? {
@@ -345,6 +366,7 @@ pub fn compact(
             let row = rows
                 .entry((c.key.id.clone(), c.library.clone()))
                 .or_insert_with(|| BindingRow {
+                    recording_rid: c.recording_rid.clone(),
                     key: c.key.clone(),
                     library: c.library.clone(),
                     instance: c.instance.clone(),

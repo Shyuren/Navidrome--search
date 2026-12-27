@@ -215,11 +215,27 @@ impl KbIdentity {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingProjection {
+    #[serde(skip)]
+    pub recording_rid: Option<String>,
     pub works: Vec<WorkRef>,
     pub credits: Vec<CreditRef>,
     pub slots: Vec<(String, CreditRole, u64)>,
 }
 impl BindingProjection {
+    pub(crate) fn into_binding(self, doc: &Doc) -> R<BindingRow> {
+        let projection = self;
+        let mut bound = base_doc(doc);
+        projection.apply(&mut bound);
+        let slots = projection
+            .slots
+            .into_iter()
+            .map(|(pid, role, confidence)| (pid, role, confidence as u16))
+            .collect::<Vec<_>>();
+        let mut row = BindingRow::from_projection(&bound, &slots)?;
+        row.recording_rid = projection.recording_rid;
+        Ok(row)
+    }
+
     pub fn validate(&self) -> R<()> {
         require(
             self.works.len() <= 32
@@ -278,14 +294,9 @@ pub trait KbReader: Send + Sync {
         &self,
         base: &Engine,
         request: Search,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &dyn crate::QueryControl,
     ) -> R<SearchReply>;
-    fn rank(
-        &self,
-        base: &Engine,
-        request: Rank,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> R<RankReply>;
+    fn rank(&self, base: &Engine, request: Rank, cancel: &dyn crate::QueryControl) -> R<RankReply>;
 }
 
 pub struct KbChanges<'a> {
@@ -318,16 +329,11 @@ impl KbReader for WorkKbReader {
         &self,
         _: &Engine,
         request: Search,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &dyn crate::QueryControl,
     ) -> R<SearchReply> {
         self.0.search_cancel(request, cancel)
     }
-    fn rank(
-        &self,
-        _: &Engine,
-        request: Rank,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> R<RankReply> {
+    fn rank(&self, _: &Engine, request: Rank, cancel: &dyn crate::QueryControl) -> R<RankReply> {
         self.0.rank_cancel(request, cancel)
     }
 }
@@ -448,15 +454,7 @@ impl WorkKbSnapshot {
     }
 
     fn binding(&self, doc: &Doc) -> R<BindingRow> {
-        let projection = self.lookup(doc)?;
-        let mut bound = base_doc(doc);
-        projection.apply(&mut bound);
-        let slots = projection
-            .slots
-            .into_iter()
-            .map(|(pid, role, confidence)| (pid, role, confidence as u16))
-            .collect::<Vec<_>>();
-        BindingRow::from_projection(&bound, &slots)
+        self.lookup(doc)?.into_binding(doc)
     }
     fn bindings(&self, rows: &[Doc]) -> R<Vec<BindingRow>> {
         rows.iter()
@@ -1344,6 +1342,8 @@ impl Catalog {
     pub(crate) fn claim(&self, id: &str, rank: bool) -> R<Arc<Engine>> {
         let mut s = self.lock()?;
         let seq = s.m.seq;
+        // A socket lease may finish against its pinned generation at the same seq.
+        // In-process sessions also fence physical revisions in validate_reader.
         let lease = s.leases.get_mut(id).ok_or(Error::Stale)?;
         if lease.seq != seq || (rank && !lease.searched) {
             return Err(Error::Stale);
@@ -1383,7 +1383,9 @@ impl Catalog {
             .ok_or(Error::Unready)?;
         // The snapshot pins the source. Doc.instance belongs to the entity.
         require(t.kb.as_ref() == Some(&hook.identity()))?;
-        let p = hook.lookup(&base_doc(row))?;
+        let mut p = hook.lookup(&base_doc(row))?;
+        // v1 companion receipts bind display and credit projections only.
+        p.recording_rid = None;
         p.validate()?;
         if verify {
             require(row.works == p.works && row.credits == p.credits)?;
@@ -1543,25 +1545,106 @@ impl Catalog {
         drop(self.lock()?);
         Ok(())
     }
-    pub fn acquire_endpoint(&self, r: Acquire, enhanced: bool) -> R<AcquireReply> {
-        let reply = self.acquire(r)?;
-        let mut s = self.lock()?;
-        let kb = s.kb.clone();
-        require(s.leases.get(&reply.lease).ok_or(Error::Stale)?.rev == s.m.rev)?;
-        if enhanced && kb.is_none() {
-            s.leases.remove(&reply.lease);
-            return Err(Error::Unready);
+    /// Check the pinned reader against the active generation without reopening the index.
+    pub fn validate_reader(
+        &self,
+        acquired: &AcquireReply,
+        owner: &str,
+        kb: Option<(&str, &str, &str)>,
+    ) -> R<()> {
+        let s = self.lock()?;
+        let l = s.leases.get(&acquired.lease).ok_or(Error::Stale)?;
+        if s.m.owner != owner
+            || s.m.active.as_ref() != Some(&acquired.gen)
+            || l.rev != s.m.rev
+            || l.seq != s.m.seq
+            || l.rev != acquired.rev
+            || l.seq != acquired.seq
+            || l.enhanced != kb.is_some()
+        {
+            return Err(Error::Stale);
         }
-        let l = s.leases.get_mut(&reply.lease).ok_or(Error::Stale)?;
-        l.enhanced = enhanced;
-        l.kb = if enhanced { kb } else { None };
-        Ok(reply)
+        if let Some(expected) = kb {
+            let identity =
+                s.m.gens
+                    .get(&acquired.gen)
+                    .and_then(|g| g.kb.as_ref())
+                    .ok_or(Error::Stale)?;
+            if s.kb.is_none()
+                || expected
+                    != (
+                        identity.source_instance.as_str(),
+                        identity.version.as_str(),
+                        identity.bindings_digest.as_str(),
+                    )
+            {
+                return Err(Error::Stale);
+            }
+        }
+        Ok(())
+    }
+    /// Diagnostic counts for leases, base contexts and enhanced contexts.
+    pub fn reader_counts(&self) -> R<(usize, usize, usize)> {
+        let s = self.lock()?;
+        let base = s
+            .engine
+            .as_ref()
+            .map(|e| e.active_contexts())
+            .transpose()?
+            .unwrap_or_default();
+        let enhanced =
+            s.kb.as_ref()
+                .and_then(|kb| kb.projection_engine())
+                .map(Engine::active_contexts)
+                .transpose()?
+                .unwrap_or_default();
+        Ok((s.leases.len(), base, enhanced))
+    }
+    pub fn acquire_endpoint(&self, r: Acquire, enhanced: bool) -> R<AcquireReply> {
+        let mut s = self.lock()?;
+        if s.m.active.as_ref() != Some(&r.gen) {
+            return Err(Error::Stale);
+        }
+        if s.leases.len() >= 256 {
+            return Err(Error::Busy);
+        }
+        let kb = if enhanced {
+            Some(s.kb.clone().ok_or(Error::Unready)?)
+        } else {
+            None
+        };
+        let lease = nonce()?;
+        let rev = s.m.rev;
+        let engine = s.engine.clone().ok_or(Error::Unready)?;
+        let seq = s.m.seq;
+        s.leases.insert(
+            lease.clone(),
+            Lease {
+                seq,
+                start: Instant::now(),
+                searched: false,
+                ranked: false,
+                rev,
+                engine,
+                enhanced,
+                kb,
+            },
+        );
+        Ok(AcquireReply {
+            v: 1,
+            rid: r.rid,
+            lease,
+            rev,
+            gen: r.gen,
+            seq: s.m.seq,
+            ttl_ms: 2000,
+        })
     }
     pub fn search_endpoint(
         &self,
         r: Search,
         enhanced: bool,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &dyn crate::QueryControl,
     ) -> R<SearchReply> {
         let kb = self.lease_kb(&r.lease, enhanced)?;
         let e = self.claim(&r.lease, false)?;
@@ -1575,7 +1658,7 @@ impl Catalog {
         &self,
         r: Rank,
         enhanced: bool,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &dyn crate::QueryControl,
     ) -> R<RankReply> {
         let kb = self.lease_kb(&r.lease, enhanced)?;
         let e = self.claim(&r.lease, true)?;
@@ -1596,13 +1679,23 @@ impl Catalog {
         self.check(r)
     }
     pub fn release_endpoint(&self, r: Release, enhanced: bool) -> R<ReleaseReply> {
-        {
-            let s = self.lock()?;
-            if let Some(l) = s.leases.get(&r.lease) {
-                require(l.enhanced == enhanced)?;
-            }
+        // Releasing memory must also work after a failed manifest validation.
+        let mut s = self.inner.lock().map_err(bad)?;
+        if let Some(l) = s.leases.get(&r.lease) {
+            require(l.enhanced == enhanced)?;
         }
-        self.release(r)
+        Ok(Self::release_locked(&mut s, r))
+    }
+    fn release_locked(s: &mut Inner, r: Release) -> ReleaseReply {
+        let l = s.leases.remove(&r.lease);
+        if let Some(l) = &l {
+            l.release(&r.lease)
+        }
+        ReleaseReply {
+            v: 1,
+            rid: r.rid,
+            released: l.is_some(),
+        }
     }
     pub fn seal_due(count: usize, elapsed: Duration) -> bool {
         count >= 512 || (count > 0 && elapsed >= Duration::from_millis(250))
@@ -2309,39 +2402,7 @@ impl Store for Catalog {
         Ok(reply)
     }
     fn acquire(&self, r: Acquire) -> R<AcquireReply> {
-        let mut s = self.lock()?;
-        if s.m.active.as_ref() != Some(&r.gen) {
-            return Err(Error::Stale);
-        }
-        if s.leases.len() >= 256 {
-            return Err(Error::Busy);
-        }
-        let lease = nonce()?;
-        let rev = s.m.rev;
-        let engine = s.engine.clone().ok_or(Error::Unready)?;
-        let seq = s.m.seq;
-        s.leases.insert(
-            lease.clone(),
-            Lease {
-                seq,
-                start: Instant::now(),
-                searched: false,
-                ranked: false,
-                rev,
-                engine,
-                enhanced: false,
-                kb: None,
-            },
-        );
-        Ok(AcquireReply {
-            v: 1,
-            rid: r.rid,
-            lease,
-            rev,
-            gen: r.gen,
-            seq: s.m.seq,
-            ttl_ms: 2000,
-        })
+        self.acquire_endpoint(r, false)
     }
     fn check(&self, r: Check) -> R<CheckReply> {
         let s = self.lock()?;
@@ -2358,15 +2419,7 @@ impl Store for Catalog {
     }
     fn release(&self, r: Release) -> R<ReleaseReply> {
         let mut s = self.lock()?;
-        let l = s.leases.remove(&r.lease);
-        if let Some(l) = &l {
-            l.release(&r.lease)
-        }
-        Ok(ReleaseReply {
-            v: 1,
-            rid: r.rid,
-            released: l.is_some(),
-        })
+        Ok(Self::release_locked(&mut s, r))
     }
     fn status(&self, r: Status) -> R<StatusReply> {
         let s = self.lock()?;

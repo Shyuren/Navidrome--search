@@ -7,10 +7,7 @@ use std::{
     fs,
     io::Read,
     path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 mod language;
 mod storage;
@@ -106,6 +103,7 @@ pub struct BindingEdge {
 }
 #[derive(Clone, Debug)]
 pub struct BindingRow {
+    pub recording_rid: Option<String>,
     pub key: Key,
     pub library: String,
     pub instance: String,
@@ -180,6 +178,7 @@ impl BindingRow {
             });
         }
         Ok(Self {
+            recording_rid: None,
             key: doc.key.clone(),
             library: doc.library.clone(),
             instance: doc.instance.clone(),
@@ -443,6 +442,7 @@ pub(crate) fn build_stream(
         length: 0,
     };
     let mut keys = output(path, "keys.bin")?;
+    let mut rids = output(path, "rids.bin")?;
     let mut next_ord = 0u32;
     let mut touch = sql(db.prepare("INSERT OR IGNORE INTO touched VALUES(?)"))?;
     let mut post = sql(db.prepare("INSERT INTO postings VALUES(?,?,?,?,?,?)"))?;
@@ -478,6 +478,12 @@ pub(crate) fn build_stream(
         for value in [&row.key.id, &row.library, &row.instance] {
             io(keys.write_all(&strings.intern(value)?.to_le_bytes()))?;
         }
+        let rid = match row.recording_rid.as_deref() {
+            None => u32::MAX,
+            Some(id) if valid_recording(id) => strings.intern(id)?,
+            _ => return Err(Error::Invalid),
+        };
+        io(rids.write_all(&rid.to_le_bytes()))?;
         let mut unique = BTreeSet::new();
         for edge in &row.edges {
             if !(850..=1000).contains(&edge.confidence)
@@ -511,6 +517,7 @@ pub(crate) fn build_stream(
         Ok(())
     })?;
     io(keys.flush())?;
+    io(rids.flush())?;
     writer.commit().map_err(|_| Error::Corrupt)?;
     writer.wait_merging_threads().map_err(|_| Error::Corrupt)?;
     write_postings(&db, path)?;
@@ -612,6 +619,7 @@ struct Reader {
     _index: Index,
     strings: OwnedBytes,
     keys: OwnedBytes,
+    rids: Option<OwnedBytes>,
     edges: OwnedBytes,
     ambiguity: OwnedBytes,
     aliases: TermDictionary,
@@ -623,6 +631,7 @@ struct Reader {
 pub struct WorkKbHandle(Option<Arc<Reader>>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
+    recording_rid: Option<String>,
     segment: usize,
     offset: usize,
     pub key: Key,
@@ -660,31 +669,30 @@ fn sort_unique(out: &mut Vec<Candidate>) {
     out.retain(|_| keep.next().unwrap());
 }
 
-// Only the grade crossing the cap can lose a work. Share its remaining
-// slots in rounds, breaking ties by the original order. Keep raw confidence
-// order for both provisional recall and the subsequent authorized rank.
-fn trim_series(out: &mut Vec<Candidate>) {
-    if out.len() <= 30 {
-        return;
+fn valid_recording(id: &str) -> bool {
+    let mut parts = id.rsplit(':');
+    parts
+        .next()
+        .is_some_and(|last| last.bytes().any(|b| !matches!(b, b'0' | b'-')))
+        && parts.all(|p| !p.is_empty())
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub const MAX_CANDIDATES: usize = 200;
+
+// Preserve priority bands, sharing a series band between its works before
+// taking any prefix. The result is independent of the requested page size.
+fn share_series(rows: &mut [Candidate]) {
+    for band in rows.chunk_by_mut(|a, b| a.grade() == b.grade()) {
+        let mut counts = BTreeMap::new();
+        let mut rounds = BTreeMap::new();
+        for hit in band.iter() {
+            let round = counts.entry(&hit.entity_id).or_insert(0);
+            rounds.insert((hit.segment, hit.offset), *round);
+            *round += 1;
+        }
+        band.sort_by_key(|hit| rounds[&(hit.segment, hit.offset)]);
     }
-    let grade = out[29].grade();
-    let start = out.partition_point(|hit| hit.grade() < grade);
-    out.truncate(out.partition_point(|hit| hit.grade() <= grade));
-    let mut counts = BTreeMap::new();
-    let mut rounds = Vec::new();
-    for hit in &out[start..] {
-        let count = counts.entry(&hit.entity_id).or_insert(0);
-        rounds.push(*count);
-        *count += 1;
-    }
-    let mut indices: Vec<_> = (0..rounds.len()).collect();
-    indices.sort_by_key(|&i| rounds[i]);
-    indices.truncate(30 - start);
-    indices.sort_unstable();
-    for (dest, src) in indices.into_iter().enumerate() {
-        out.swap(start + dest, start + src);
-    }
-    out.truncate(30);
 }
 
 const CONTEXT_ONLY: u32 = u32::MAX - 2;
@@ -853,6 +861,11 @@ impl WorkKbHandle {
             _index: index,
             strings: bytes("strings.bin")?,
             keys: bytes("keys.bin")?,
+            rids: m
+                .files
+                .contains_key("rids.bin")
+                .then(|| bytes("rids.bin"))
+                .transpose()?,
             edges: bytes("edges.bin")?,
             ambiguity: bytes("ambiguity.bin")?,
             aliases: dict("aliases.fst")?,
@@ -878,26 +891,34 @@ impl WorkKbHandle {
         &self,
         query: &str,
         libraries: &[String],
-        cancel: &AtomicBool,
+        cancel: &dyn crate::QueryControl,
         check: impl Fn() -> Result<(), Error>,
     ) -> Result<Vec<Candidate>, Error> {
-        self.lookup_filtered(query, libraries, &[], cancel, check, |_| Ok(true))
+        self.lookup_filtered(
+            query,
+            libraries,
+            &[],
+            (cancel, MAX_CANDIDATES),
+            check,
+            |_| Ok(true),
+        )
+        .map(|(hits, _)| hits)
     }
     pub(crate) fn lookup_filtered(
         &self,
         query: &str,
         libraries: &[String],
         ids: &[String],
-        cancel: &AtomicBool,
+        (cancel, limit): (&dyn crate::QueryControl, usize),
         check: impl Fn() -> Result<(), Error>,
         mut eligible: impl FnMut(&str) -> Result<bool, Error>,
-    ) -> Result<Vec<Candidate>, Error> {
+    ) -> Result<(Vec<Candidate>, bool), Error> {
         let Some(reader) = &self.0 else {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         };
         let tick = || {
             check()?;
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.cancelled() {
                 Err(Error::Deadline)
             } else {
                 Ok(())
@@ -924,13 +945,13 @@ impl WorkKbHandle {
                 && (parts.clone().map(str::len).sum::<usize>() <= 3
                     || parts.clone().all(|part| part.len() == 1))
             {
-                return Ok(vec![]);
+                return Ok((vec![], false));
             }
         }
         let keys = language::keys(&name);
         let unique_libraries = libraries.iter().collect::<BTreeSet<_>>();
         let mut out: Vec<Candidate> = vec![];
-        let mut ordinary = Vec::new();
+        let mut series = false;
         let segments: Vec<_> = std::iter::once(reader.as_ref())
             .chain(reader.older.iter().map(AsRef::as_ref))
             .collect();
@@ -946,16 +967,16 @@ impl WorkKbHandle {
                     let mut start = alias.postings_range.start;
                     if u32_at(&reader.ambiguity, start)? == CONTEXT_ONLY {
                         if wanted.is_none() {
-                            return Ok(vec![]);
+                            return Ok((vec![], false));
                         }
                         start += 4;
                     }
                     let reviewed = u32_at(&reader.ambiguity, start)? == u32::MAX - 1;
                     if alias.postings_range.end != start + 4 && !reviewed {
-                        return Ok(vec![]);
+                        return Ok((vec![], false));
                     }
                     if reviewed && explicit_season(&name) {
-                        return Ok(vec![]);
+                        return Ok((vec![], false));
                     }
                     let mut matched = BTreeSet::new();
                     for p in
@@ -963,17 +984,17 @@ impl WorkKbHandle {
                     {
                         let entity = u32_at(&reader.ambiguity, p)?;
                         if entity == u32::MAX {
-                            return Ok(vec![]);
+                            return Ok((vec![], false));
                         }
                         matched.insert(entity);
                     }
                     if !entities.is_empty() && entities != matched {
-                        return Ok(vec![]);
+                        return Ok((vec![], false));
                     }
                     entities = matched;
                 }
             }
-            let series = entities.len() > 1;
+            series |= entities.len() > 1;
             for entity in entities {
                 for &library in &unique_libraries {
                     tick()?;
@@ -985,25 +1006,10 @@ impl WorkKbHandle {
                         let Some(range) = io(reader.groups.get(format!("{prefix}:{c:02}")))? else {
                             continue;
                         };
-                        // A sorted role list can never contribute more than 30
-                        // distinct eligible songs, even when its work is underrepresented.
-                        let mut seen = BTreeSet::new();
                         for start in
                             (range.postings_range.start..range.postings_range.end).step_by(12 * 32)
                         {
                             tick()?;
-                            // First row is the exact upper bound for this sorted role block.
-                            if out.len() == 30 {
-                                let bound = storage::candidate(reader, start)?;
-                                let last = out.last().unwrap();
-                                if bound.grade() > last.grade()
-                                    || (!series && bound.order() >= last.order())
-                                    || seen.len() >= 30
-                                {
-                                    break;
-                                }
-                            }
-                            let mut block = vec![];
                             for p in
                                 (start..(start + 12 * 32).min(range.postings_range.end)).step_by(12)
                             {
@@ -1027,42 +1033,44 @@ impl WorkKbHandle {
                                     }
                                 }
                                 if !replaced && eligible(&pk)? {
-                                    block.push(candidate);
+                                    out.push(candidate);
                                 }
                             }
                             tick()?;
-                            if block.is_empty() {
-                                continue;
-                            }
-                            if series {
-                                seen.extend(block.iter().map(|hit| hit.key.id.clone()));
-                                ordinary.extend(block.iter().cloned());
-                                sort_unique(&mut ordinary);
-                                ordinary.truncate(30);
-                            }
-                            out.extend(block);
-                            sort_unique(&mut out);
-                            if series {
-                                trim_series(&mut out);
-                            } else {
-                                out.truncate(30);
-                            }
                         }
                     }
                 }
             }
         }
         tick()?;
-        // Leave the original sequence intact unless a previously absent
-        // work can actually be represented at the cutoff grade.
-        if ordinary.len() == out.len()
-            && out
-                .iter()
-                .all(|hit| ordinary.iter().any(|old| old.entity_id == hit.entity_id))
-        {
-            return Ok(ordinary);
+        sort_unique(&mut out);
+        if series {
+            share_series(&mut out);
         }
-        Ok(out)
+        tick()?;
+        // Each unbound physical key has a unique ordinal after sort_unique.
+        // Disjoint namespaces avoid collisions with opaque recording IDs.
+        let groups: Vec<_> = out
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match &c.recording_rid {
+                Some(id) => format!("known:{id}"),
+                None => format!("unknown:file{i}"),
+            })
+            .collect();
+        let ranked: Vec<_> = out
+            .iter()
+            .zip(&groups)
+            .map(|(c, id)| (id.as_str(), c.code == 3))
+            .collect();
+        let limit = limit.clamp(1, MAX_CANDIDATES);
+        let order = cancel.page(&ranked, limit)?;
+        tick()?;
+        let hits = order
+            .into_iter()
+            .map(|i| out.get(i).cloned().ok_or(Error::Invalid))
+            .collect::<Result<_, _>>()?;
+        Ok((hits, out.len() > limit))
     }
 }
 fn intent(q: &str) -> (String, Option<u8>) {

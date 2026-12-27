@@ -34,6 +34,7 @@ fn fixture(records: Vec<Doc>, bound: usize) -> (test_dir::TestDir, Engine) {
         .iter()
         .take(bound)
         .map(|record| BindingRow {
+            recording_rid: None,
             key: record.key.clone(),
             library: record.library.clone(),
             instance: record.instance.clone(),
@@ -263,7 +264,7 @@ fn explicit_credit_excludes_performer_only_and_filters_before_top_k() {
     }
     assert!(search(&legacy, request()).is_empty());
     let hits = search(&engine, request());
-    assert_eq!(hits.len(), 30);
+    assert_eq!(hits.len(), 35);
     assert!(hits
         .iter()
         .all(|hit| hit.mask == 32 && hit.key.id.starts_with("bound-")));
@@ -322,9 +323,9 @@ fn same_clock_bounds_lookup_integration_soft_hard_and_cancellation() {
     };
     let full = run(usize::MAX, 0, 150, false).unwrap();
     let last = calls.get();
-    assert_eq!(full.hits.len(), 31);
+    assert_eq!(full.hits.len(), 46);
     assert_eq!(full.hits[0].key.id, "exact");
-    assert_eq!(full.hits[30].key.id, "bound-29");
+    assert_eq!(full.hits[45].key.id, "bound-44");
     for (elapsed, budget) in [(100, 150), (17, 17)] {
         let hard = run(last, elapsed, budget, false).unwrap();
         assert!(hard.cut.contains(&Cut::Hard));
@@ -347,8 +348,228 @@ fn same_clock_bounds_lookup_integration_soft_hard_and_cancellation() {
         }
     }
     for tick in [during_lookup.unwrap(), during_integration.unwrap()] {
-        assert_eq!(run(tick, 3, 150, false).unwrap().hits.len(), 31);
+        assert_eq!(run(tick, 3, 150, false).unwrap().hits.len(), 46);
         assert_eq!(run(tick, 0, 150, true), Err(Error::Deadline));
         assert!(engine.contexts.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn gundam_seed_recording_rounds_survive_rank_and_legacy_reopen() {
+    use crate::ingest::{projection_digest, BindingLookup};
+    use rusqlite::{params, Connection};
+    use std::fs;
+    let temp = test_dir::TestDir::new();
+    let path = temp.index();
+    let identity = Identity {
+        generation: "g".into(),
+        revision: 0,
+        sequence: 0,
+        instance: "i".into(),
+        kb_version: "a".repeat(64),
+        dictionary_version: "b".repeat(64),
+    };
+    let alias = Alias {
+        form: "norm".into(),
+        norm: "高达SEED".into(),
+        raw: "高达SEED".into(),
+        kind: "work".into(),
+        entity_id: "seed".into(),
+        priority: 0,
+        locale: "zh".into(),
+        ambiguous: 0,
+    };
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE binding(instance,library,song,projection,kb_version,refs,slots,rid)",
+    )
+    .unwrap();
+    let mut docs = vec![];
+    let mut expected = vec![];
+    let counts = [7, 3, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    for (song, n) in counts.into_iter().enumerate() {
+        let name = match song {
+            0 => "FIND THE WAY",
+            1 => "Believe",
+            16 => "Honoo no Tobira",
+            17 => "Meteor",
+            18 => "Mizu no Akashi",
+            19 => "Boukyou",
+            _ => "theme",
+        };
+        let relation = if song >= 16 {
+            "insert"
+        } else if song % 2 == 0 {
+            "ed"
+        } else {
+            "op"
+        };
+        let refs=json!({"works":[{"work_id":"seed","title":"高达SEED","aliases":[],"media_type":"anime","relation":relation,"source":"kb","confidence":1000}]}).to_string();
+        for copy in 0..n {
+            let mut doc = base(&format!("s{song:02}-{copy}"), name);
+            doc.instance = doc.key.id.clone();
+            db.execute(
+                "INSERT INTO binding VALUES('i','one',?1,?2,?3,?4,'[]',?5)",
+                params![
+                    doc.key.id,
+                    projection_digest(&doc).unwrap(),
+                    identity.kb_version,
+                    refs,
+                    format!("private:recording:{}", song + 1)
+                ],
+            )
+            .unwrap();
+            docs.push(doc);
+        }
+    }
+    for pass in 0..7 {
+        for (song, n) in counts.iter().enumerate().take(16) {
+            if pass < *n {
+                expected.push(format!("s{song:02}-{pass}"));
+            }
+            if pass == 0 && song < 4 {
+                expected.push(format!("s{}-0", song + 16));
+            }
+        }
+    }
+    assert_eq!(expected.len(), 35);
+    let lookup = BindingLookup::from_connections(
+        db,
+        Connection::open_in_memory().unwrap(),
+        crate::store::KbIdentity {
+            source_instance: "i".into(),
+            version: identity.kb_version.clone(),
+            dictionary_digest: identity.dictionary_version.clone(),
+            bindings_digest: "c".repeat(64),
+            format: 1,
+        },
+    )
+    .unwrap();
+    let rows: Vec<_> = docs
+        .iter()
+        .map(|doc| {
+            let projection = lookup.lookup(doc).unwrap();
+            assert!(!serde_json::to_string(&projection)
+                .unwrap()
+                .contains("private:"));
+            projection.into_binding(doc).unwrap()
+        })
+        .collect();
+    drop(lookup);
+    let aliases = [alias];
+    build(&path, &identity, &rows, &aliases).unwrap();
+    let open = || {
+        Engine::memory(docs.clone())
+            .unwrap()
+            .attach_work_kb(WorkKbHandle::open_readonly(&path, &identity).unwrap())
+            .unwrap()
+    };
+    let run = |engine: &Engine, limit| {
+        let mut req = request();
+        req.q = "高达SEED".into();
+        req.limit = limit;
+        let now = Instant::now();
+        let reply = engine
+            .search_at(req, &AtomicBool::new(false), &|| now)
+            .unwrap();
+        assert!(!serde_json::to_string(&reply).unwrap().contains("private:"));
+        assert_eq!(reply.cut.contains(&Cut::Quota), limit < 35);
+        let mut accepted = authorize(&reply.hits);
+        accepted.accepted.reverse();
+        let ranked = engine.rank(accepted).unwrap();
+        assert_eq!(
+            ranked.order,
+            (0..reply.hits.len() as u64).collect::<Vec<_>>()
+        );
+        reply.hits.into_iter().map(|h| h.key.id).collect::<Vec<_>>()
+    };
+    let engine = open();
+    assert_eq!(run(&engine, 20), expected[..20]);
+    assert_eq!(run(&engine, 60), expected);
+    drop(engine);
+    let next = Identity {
+        revision: 1,
+        sequence: 1,
+        ..identity.clone()
+    };
+    append_delta(&path, &identity, &next, &rows[1..2], &[], &aliases).unwrap();
+    let output = path.with_file_name("compacted");
+    crate::work_kb::compact(&path, &output, &next, &aliases).unwrap();
+    for dir in [&path, &output] {
+        let handle = WorkKbHandle::open_readonly(dir, &next).unwrap();
+        let hits = handle
+            .lookup(
+                "高达SEED",
+                &["one".into()],
+                &AtomicBool::new(false),
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| &h.key.id).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+    }
+    // Restore the original leaf as an independent pre-ADR-09 snapshot.
+    fs::remove_file(path.join("head.json")).unwrap();
+    fs::remove_file(path.join("rids.bin")).unwrap();
+    assert!(WorkKbHandle::open_readonly(&path, &identity).is_err());
+    let manifest = path.join("work-kb.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    m["files"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rids.bin")
+        .unwrap();
+    fs::write(manifest, m.to_string()).unwrap();
+    let legacy = run(&open(), 60);
+    assert_eq!(legacy.len(), 35);
+    assert_eq!(&legacy[..3], ["s00-0", "s16-0", "s00-1"]);
+}
+
+#[test]
+fn work_kb_quota_caps_only_after_eligibility() {
+    let records = (0..205)
+        .map(|n| base(&format!("bound-{n:03}"), "melody"))
+        .collect();
+    let (_dir, engine) = fixture(records, 205);
+    let now = Instant::now();
+    for limit in [1, 30, 31, 199, 200, 201, 300] {
+        let mut req = request();
+        req.limit = limit;
+        let reply = engine
+            .search_at(req, &AtomicBool::new(false), &|| now)
+            .unwrap();
+        assert_eq!(reply.hits.len(), limit.min(200) as usize);
+        assert!(reply.cut.contains(&Cut::Quota));
+        engine.release("l");
+    }
+}
+
+#[test]
+fn ordinary_fixed_clock_control_parity() {
+    struct Local;
+    impl crate::QueryControl for Local {
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+    let engine = Engine::memory(vec![base("a", "melody"), base("b", "harmony")]).unwrap();
+    let now = Instant::now();
+    let run = |req: Search, control: &dyn crate::QueryControl| {
+        let reply = engine.search_at(req, control, &|| now).unwrap();
+        let rank = engine.rank_cancel(authorize(&reply.hits), control).unwrap();
+        (reply, rank)
+    };
+    let socket = AtomicBool::new(false);
+    let queries = ["melody", "harmony", "unknown", "melodx", "旋律"];
+    let requests = queries.map(|q| Search {
+        q: q.into(),
+        ..request()
+    });
+    let expected = requests.clone().map(|req| run(req, &socket));
+    for i in (0..10_000).map(|i| i % queries.len()) {
+        assert_eq!(run(requests[i].clone(), &Local), expected[i]);
+    }
+    assert_eq!(engine.active_contexts().unwrap(), 0);
 }

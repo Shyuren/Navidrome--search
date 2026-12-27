@@ -7,6 +7,7 @@ use std::{
     sync::LazyLock,
 };
 pub(crate) struct Row {
+    pub kb_ordinal: usize,
     pub kb: Option<crate::work_kb::Candidate>,
     pub hit: Hit,
     pub doc: Doc,
@@ -400,12 +401,7 @@ pub(crate) fn run(
         };
         tier(a).cmp(&tier(b)).then_with(|| {
             if tier(a) == 1 && tier(b) == 1 {
-                a.row
-                    .kb
-                    .as_ref()
-                    .unwrap()
-                    .order()
-                    .cmp(&b.row.kb.as_ref().unwrap().order())
+                a.row.kb_ordinal.cmp(&b.row.kb_ordinal)
             } else {
                 a.key().cmp(&b.key())
             }

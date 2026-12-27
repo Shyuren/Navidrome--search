@@ -99,7 +99,7 @@ impl Engine {
             while scorer.doc() != TERMINATED {
                 if steps.is_multiple_of(16) {
                     clock.check()?;
-                } else if clock.cancel.load(Ordering::Relaxed) {
+                } else if clock.cancel.cancelled() {
                     return Err(Error::Deadline);
                 }
                 steps += 1;

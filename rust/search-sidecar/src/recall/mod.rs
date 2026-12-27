@@ -18,14 +18,13 @@ use crate::{
     wire::*,
     Retrieval,
 };
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
     ops::Bound::*,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{atomic::AtomicBool, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 #[cfg(test)]
@@ -73,13 +72,13 @@ enum Slot {
 }
 struct Clock<'a> {
     now: &'a dyn Fn() -> Instant,
-    cancel: &'a AtomicBool,
+    cancel: &'a dyn crate::QueryControl,
     end: Instant,
     soft: Instant,
 }
 impl Clock<'_> {
     fn check(&self) -> Result<(), Error> {
-        if self.cancel.load(Ordering::Relaxed) || (self.now)() >= self.end {
+        if self.cancel.cancelled() || (self.now)() >= self.end {
             Err(Error::Deadline)
         } else {
             Ok(())
@@ -544,6 +543,9 @@ impl Engine {
             contexts: Mutex::new(HashMap::new()),
         })
     }
+    pub(crate) fn active_contexts(&self) -> Result<usize, Error> {
+        Ok(self.contexts.lock().map_err(|_| Error::Corrupt)?.len())
+    }
     pub fn release(&self, lease: &str) {
         if let Ok(mut c) = self.contexts.lock() {
             c.remove(lease);
@@ -584,13 +586,17 @@ impl Engine {
             let _ = self.projections.set(cache);
         })
     }
-    pub fn search_cancel(&self, r: Search, cancel: &AtomicBool) -> Result<SearchReply, Error> {
+    pub fn search_cancel(
+        &self,
+        r: Search,
+        cancel: &dyn crate::QueryControl,
+    ) -> Result<SearchReply, Error> {
         self.search_at(r, cancel, &Instant::now)
     }
     fn search_at(
         &self,
         r: Search,
-        cancel: &AtomicBool,
+        cancel: &dyn crate::QueryControl,
         time: &dyn Fn() -> Instant,
     ) -> Result<SearchReply, Error> {
         let now = time();
@@ -626,7 +632,7 @@ impl Engine {
         if !matches!(c.get(&r.lease),Some(Slot::Searching(t)) if Arc::ptr_eq(t,&token)) {
             return Err(Error::Stale);
         }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             c.remove(&r.lease);
             return Err(Error::Deadline);
         }
@@ -649,7 +655,11 @@ impl Engine {
             }
         }
     }
-    pub fn rank_cancel(&self, r: Rank, cancel: &AtomicBool) -> Result<RankReply, Error> {
+    pub fn rank_cancel(
+        &self,
+        r: Rank,
+        cancel: &dyn crate::QueryControl,
+    ) -> Result<RankReply, Error> {
         let now = Instant::now();
         let clock = Clock {
             now: &Instant::now,
@@ -828,6 +838,7 @@ impl Engine {
             versions,
             points: vec![],
             kb: None,
+            kb_ordinal: 0,
         }))
     }
     fn retrieve(&self, r: &Search, clock: &Clock) -> Result<(Context, Vec<Cut>), Error> {
@@ -876,11 +887,11 @@ impl Engine {
                             || r.filters.year_max.is_some();
                         let mut eligible = HashMap::new();
                         let mut store = None;
-                        let candidates = self.work_kb.lookup_filtered(
+                        let (candidates, more) = self.work_kb.lookup_filtered(
                             &r.q,
                             &r.libraries,
                             &r.filters.ids,
-                            clock.cancel,
+                            (clock.cancel, r.limit as usize),
                             || kb_clock.check(),
                             |key| {
                                 if !filtered
@@ -898,7 +909,10 @@ impl Engine {
                                 Ok(true)
                             },
                         )?;
-                        for candidate in candidates.into_iter().take(30) {
+                        if more && !cuts.contains(&Cut::Quota) {
+                            cuts.push(Cut::Quota)
+                        }
+                        for (ordinal, candidate) in candidates.into_iter().enumerate() {
                             kb_clock.check()?;
                             let key = index::pk(&candidate.key, &candidate.library);
                             let previous = lookup.get(&key).copied();
@@ -936,6 +950,7 @@ impl Engine {
                             });
                             row.points.push(None);
                             row.hit.mask |= 32;
+                            row.kb_ordinal = ordinal;
                             row.kb = Some(candidate);
                             if let Some(new_row) = fresh {
                                 lookup.insert(key.clone(), ctx.rows.len());
@@ -1103,6 +1118,7 @@ impl Engine {
                                 versions,
                                 points: vec![],
                                 kb: None,
+                                kb_ordinal: 0,
                             });
                             ctx.rows.len() - 1
                         });
@@ -1131,7 +1147,7 @@ impl Engine {
             Ok(())
         };
         let outcome = run().and_then(|_| clock.check());
-        if clock.cancel.load(Ordering::Relaxed) {
+        if clock.cancel.cancelled() {
             return Err(Error::Deadline);
         }
         match outcome {
@@ -1188,7 +1204,7 @@ impl Engine {
             }
             let mut tail = reserved.split_off(after_exact);
             tail.sort_by(|(_, left), (_, right)| match (&left.kb, &right.kb) {
-                (Some(first), Some(second)) => first.order().cmp(&second.order()),
+                (Some(_), Some(_)) => left.kb_ordinal.cmp(&right.kb_ordinal),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 _ => std::cmp::Ordering::Equal,
@@ -1276,7 +1292,7 @@ fn scan_dense(
     while id != TERMINATED {
         if steps.is_multiple_of(16) {
             clock.check()?;
-        } else if clock.cancel.load(Ordering::Relaxed) {
+        } else if clock.cancel.cancelled() {
             return Err(Error::Deadline);
         }
         steps += 1;
@@ -1331,7 +1347,10 @@ mod tests {
         let on: Vec<_> = (0..5).map(|n| quota(n, true)).collect();
         assert_eq!(on, [(100, 128), (80, 128), (60, 112), (25, 88), (15, 40)]);
         assert_eq!(on.iter().map(|(_, forms)| forms).sum::<usize>() + 16, 512);
-        assert_eq!(on.iter().map(|(rows, _)| rows).sum::<usize>() + 30, 310);
+        assert_eq!(
+            on.iter().map(|(rows, _)| rows).sum::<usize>() + crate::work_kb::MAX_CANDIDATES,
+            480
+        );
     }
     #[test]
     fn shared_clock_checks_cancellation_soft_and_hard_boundaries() {

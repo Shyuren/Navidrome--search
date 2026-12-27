@@ -28,3 +28,38 @@ pub trait Monitoring {
     fn metrics(&self) -> String;
 }
 pub mod server;
+
+/// Synchronous request hooks shared by socket and in-process callers.
+pub trait QueryControl: Sync {
+    fn cancelled(&self) -> bool;
+    fn page(&self, rows: &[(&str, bool)], limit: usize) -> Result<Vec<usize>, Error> {
+        // Socket clients use the default 1:1 quotas of ADR-09.
+        let mut counts = std::collections::HashMap::new();
+        let mut passes = Vec::new();
+        for (i, &(rid, insert)) in rows.iter().enumerate() {
+            let pass = counts.entry(rid).or_insert(0);
+            if *pass == passes.len() {
+                passes.push([Vec::new(), Vec::new()]);
+            }
+            passes[*pass][insert as usize].push(i);
+            *pass += 1;
+        }
+        let mut order = Vec::new();
+        for [a, b] in passes {
+            for i in 0..a.len().max(b.len()) {
+                order.extend(a.get(i).copied());
+                order.extend(b.get(i).copied());
+            }
+            if order.len() >= limit {
+                break;
+            }
+        }
+        order.truncate(limit);
+        Ok(order)
+    }
+}
+impl QueryControl for std::sync::atomic::AtomicBool {
+    fn cancelled(&self) -> bool {
+        self.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
