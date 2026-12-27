@@ -475,3 +475,33 @@ def test_extension_budget_keeps_completed_primary(
         assert peer.serial == (1 if spent_ms == 52 else 2)
         assert not backend.pending
         peer.assert_closed()
+
+
+@pytest.mark.parametrize("prefix", ["高达", "高達 ", "Gundam ", "ガンダム"])
+def test_t33_multiword_work_suffix(prefix):
+    from app.query_aliases import QueryExpander
+
+    plan = QueryExpander(None, None, None).plan(prefix + "seed   freedom", ("song",))
+    assert all("SEEDFREEDOM" not in name for name, _ in plan)
+    assert ("机动战士高达SEED FREEDOM", "song") in plan
+    assert ("機動戦士ガンダムSEED FREEDOM", "song") in plan
+    if prefix != "Gundam ":
+        assert ("Gundam SEED FREEDOM", "song") in plan
+
+
+def test_t33_authoritative_work_before_fallback(tmp_path, snapshot):
+    from types import SimpleNamespace
+
+    from app.query_aliases import QueryExpander
+
+    title = "Mobile Suit Gundam SEED"
+    snapshot([dict(kind="work", id="tmdb:tv:1", name=title, media="anime"),
+              dict(kind="alias", id="tmdb:tv:1", name="高达SEED", verified=True)])
+    expander = QueryExpander(SimpleNamespace(work_kb_snapshot_dir=tmp_path), None, None)
+    for query in ("高达seed", "高达 seed"):
+        plan = expander.plan(query, ("song",))
+        assert plan[0] == (title, "song")
+        assert not {"Realize", "INVOKE", "あんなに一緒だったのに"} & {n for n, _ in plan}
+    for term in ("大话西游", "泰坦尼克号", "黑神话悟空", "拔剑神曲", "四海一家"):
+        assert expander.plan(term, ("song",))
+    assert ("Linkin Park", "artist") in expander.plan("林肯公园", ("artist",))

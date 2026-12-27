@@ -311,8 +311,8 @@ def work_queries(query):
     key = _key(query)
     options = list(_SERIES.get(key, ()))
     if not options:
-        match = re.fullmatch(r"(?:高达|高達|ガンダム|gundam)(.{2,80})", key)
-        if match and match[1].isalnum():
+        match = re.fullmatch(r"(?:高达|高達|ガンダム|gundam) *(.{2,80})", _normalize(query))
+        if match and match[1].replace(" ", "").isalnum():
             suffix = match[1].upper()
             options.extend(("机动战士高达" + suffix, "機動戦士ガンダム" + suffix,
                             "Gundam " + suffix))
@@ -512,20 +512,23 @@ class QueryExpander:
         groups = self.aliases.expand_by_kind(term, limit=5)
         key = _key(term)
         normal, bare = self.foreign.lookup(term)
-        choices = [(name, kind) for name, kind in normal if kind in kinds]
-        if "song" in kinds:
-            title = self.index.lookup(term) if self.index else None
-            if title:
-                choices.append((title, "song"))
+        works = work_queries(term) if "song" in kinds else []
+        title = self.index.lookup(term) if self.index and "song" in kinds else None
+        if not title and self.index and works:
+            resolved = {hit for name in works if (hit := self.index.lookup(name))}
+            if len(resolved) == 1:
+                title = resolved.pop()
+        choices = [(title, "song")] if title else []
+        choices.extend((name, kind) for name, kind in normal if kind in kinds)
         for kind in ("song", "album", "artist"):
-            if kind in kinds:
+            if kind in kinds and not (kind == "song" and title):
                 choices.extend((name, kind) for name in groups[kind + "s"])
         if "song" in kinds:
-            choices.extend((name, "song") for name in work_queries(term))
+            choices.extend((name, "song") for name in works)
             # A legacy dictionary can contain the same translation (e.g. First Love).
             # Defer it to the last optional slot even in that case. Edge ranks all
             # extension hits behind exact primary results on separate short leases.
-            if bare:
+            if bare and not title:
                 deferred = {_foreign_key(name) for name, _ in bare}
                 deferred.add(_foreign_key(term))
                 choices = [(name, kind) for name, kind in choices
