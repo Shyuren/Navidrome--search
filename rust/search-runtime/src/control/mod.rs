@@ -36,6 +36,8 @@ pub(crate) struct State {
     healthy: Option<Instant>,
     failed: Option<Instant>,
     last_probe: usize,
+    // Only extends an existing healthy interval. Gate precedes heartbeat.
+    heartbeat: Mutex<Option<(Instant, usize)>>,
 }
 impl State {
     fn snapshot(&self) -> RouteSnapshot {
@@ -46,7 +48,11 @@ impl State {
             recovery: self.recovery,
         }
     }
-    fn ready(&self, now: Instant) -> Result<()> {
+    fn ready(&self, clock: fn() -> Instant) -> Result<()> {
+        // Sample time after reading the heartbeat so a concurrent refresh
+        // cannot appear to be in the future.
+        let pulse = *self.heartbeat.lock().map_err(|_| Invalid)?;
+        let now = clock();
         ensure(
             self.recovery == RecoveryState::Active
                 && !self.log.route.blocked
@@ -54,6 +60,7 @@ impl State {
                 && self.log.pending_stage().is_none()
                 && self
                     .healthy
+                    .map(|base| pulse.map_or(base, |p| p.0))
                     .and_then(|t| now.checked_duration_since(t))
                     .is_some_and(|age| age < STALE),
         )?;
@@ -103,6 +110,7 @@ impl CoordinatorControl {
             healthy: None,
             failed: None,
             last_probe: 0,
+            heartbeat: Mutex::new(None),
         };
         Ok(Self {
             writer: Mutex::new(()),
@@ -163,12 +171,28 @@ impl CoordinatorControl {
         let sequence = self.probes.fetch_add(1, SeqCst);
         let start = (self.clock)();
         let healthy = probe(&route);
+        if healthy {
+            let s = self.gate.read().map_err(|_| Invalid)?;
+            ensure(Arc::ptr_eq(&self.snapshot(), &route))?;
+            if let Some(base) = s.healthy {
+                let mut pulse = s.heartbeat.lock().map_err(|_| Invalid)?;
+                if pulse.unwrap_or((base, s.last_probe)) < (start, sequence) {
+                    *pulse = Some((start, sequence));
+                }
+                return Ok(());
+            }
+        }
+        // Transitions remain exclusive through transport send. Revalidate
+        // both route and probe order after obtaining the exclusive gate.
         let mut s = self.gate.write().map_err(|_| Invalid)?;
         ensure(Arc::ptr_eq(&self.snapshot(), &route))?;
-        if s.healthy
-            .or(s.failed)
-            .is_none_or(|old| (old, s.last_probe) < (start, sequence))
-        {
+        let pulse = *s.heartbeat.get_mut().map_err(|_| Invalid)?;
+        let latest = s
+            .healthy
+            .map(|base| pulse.unwrap_or((base, s.last_probe)))
+            .or_else(|| s.failed.map(|t| (t, s.last_probe)));
+        if latest.is_none_or(|old| old < (start, sequence)) {
+            *s.heartbeat.get_mut().map_err(|_| Invalid)? = None;
             s.last_probe = sequence;
             s.failed = (!healthy).then_some(start);
             s.healthy = healthy.then_some(start);
@@ -359,12 +383,12 @@ impl CoordinatorControl {
     ) -> Result<ReadLease<'_, S>> {
         let s = self.gate.try_read().map_err(|_| Invalid)?;
         ensure(!self.stopped.load(SeqCst))?;
-        s.ready((self.clock)())?;
+        s.ready(self.clock)?;
         let route = self.snapshot();
         let stamp = route.stamp.as_ref().ok_or(Invalid)?;
         let session = open(stamp)?;
         ensure(session.stamp() == *stamp)?;
-        s.ready((self.clock)())?;
+        s.ready(self.clock)?;
         self.readers.fetch_add(1, SeqCst);
         Ok(ReadLease {
             control: self,
@@ -405,7 +429,7 @@ impl<S: SearchSession> ReadLease<'_, S> {
         let start = (c.clock)();
         let s = c.gate.try_read().map_err(|_| Invalid)?;
         ensure(Arc::ptr_eq(&self.route, &c.snapshot()) && refs.len() <= 2048)?;
-        s.ready((c.clock)())?;
+        s.ready(c.clock)?;
         let stamp = self.route.stamp.as_ref().ok_or(Invalid)?;
         for key in refs {
             s.log.tombstones.check(key)?;
@@ -416,7 +440,7 @@ impl<S: SearchSession> ReadLease<'_, S> {
                 && recheck(stamp)
                 && self.session().stamp() == *stamp,
         )?;
-        s.ready((c.clock)())?;
+        s.ready(c.clock)?;
         ensure(
             !c.stopped.load(SeqCst)
                 && (c.clock)()

@@ -828,3 +828,41 @@ fn reopen_while_child_holds_inherited_directory_fd() {
         assert!(CoordinatorControl::open(&d.0, source(), false).is_err());
     }
 }
+
+#[test]
+fn continuous_heartbeat_preserves_reads_and_real_fences() {
+    let d = Temp::new();
+    let c = d.active();
+    let start = Barrier::new(5);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..20_000 {
+                c.refresh(|_| true).unwrap();
+            }
+        });
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..2500 {
+                    c.acquire(reader)
+                        .unwrap()
+                        .commit(&[], |_| true, || Ok(()))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    for revoke in [false, true] {
+        let leases: Vec<_> = (0..64).map(|_| c.acquire(reader).unwrap()).collect();
+        if revoke {
+            c.revoke().unwrap();
+        } else {
+            c.refresh(|_| false).unwrap();
+        }
+        for lease in leases {
+            assert!(lease.commit(&[], |_| true, || panic!()).is_err());
+        }
+        c.refresh(|_| true).unwrap();
+    }
+}
