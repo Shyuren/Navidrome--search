@@ -27,6 +27,10 @@ pub trait Api {
         end: usize,
         deadline: Instant,
     ) -> Result<Response>;
+    fn full_interval(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+    fn begin_scan(&mut self, _full: bool) {}
     fn full_scan_budget(&self) -> (usize, Duration) {
         (20, Duration::from_secs(60))
     }
@@ -47,6 +51,7 @@ struct Requests<'a, A> {
     deadline: Instant,
     pages: usize,
     max_pages: usize,
+    interval: Duration,
 }
 impl<A: Api> Requests<'_, A> {
     fn wait(&mut self) -> Result<()> {
@@ -59,7 +64,7 @@ impl<A: Api> Requests<'_, A> {
         if now >= self.deadline {
             return Err(Error::Deadline);
         }
-        self.next = now + Duration::from_secs(1);
+        self.next = now.checked_add(self.interval).ok_or(Error::Deadline)?;
         Ok(())
     }
     fn page(&mut self, k: Kind, start: usize, size: usize) -> Result<Page> {
@@ -91,6 +96,13 @@ impl<A: Api> Source for ApiSource<A> {
         if !(250..=500).contains(&size) {
             return Err(Error::Invalid);
         }
+        let full = lower.is_none();
+        self.api.begin_scan(full);
+        let interval = if full {
+            self.api.full_interval()
+        } else {
+            Duration::from_secs(1)
+        };
         let next = self.api.now();
         let (max_pages, timeout) = if lower.is_none() {
             self.api.full_scan_budget()
@@ -104,6 +116,7 @@ impl<A: Api> Source for ApiSource<A> {
             deadline,
             pages: 0,
             max_pages,
+            interval,
         };
         req.wait()?;
         let (before, scan) = req.api.probe(deadline)?;
@@ -111,72 +124,91 @@ impl<A: Api> Source for ApiSource<A> {
             return Err(Error::Drift);
         }
         before.validate()?;
-        let mut rows = vec![];
-        let mut counts = Counts::default();
-        for (k, count) in [
-            (Kind::Song, &mut counts.song),
-            (Kind::Album, &mut counts.album),
-            (Kind::Artist, &mut counts.artist),
-        ] {
-            let mut pages = vec![];
-            let mut seen = BTreeSet::new();
-            let mut previous = i64::MAX;
-            loop {
-                let start = pages.len() * size;
-                let p = req.page(k, start, size)?;
-                if start == 0 {
-                    *count = p.total
-                }
-                if *count != p.total || p.rows.len() != size.min(p.total.saturating_sub(start)) {
-                    return Err(Error::Drift);
-                }
-                for r in &p.rows {
-                    if r.doc.key.kind != k
-                        || r.doc.key.id.is_empty()
-                        || !before.libraries.contains(&r.doc.library)
-                        || !seen.insert(r.doc.key.id.clone())
-                        || r.updated_at > previous
+        let mut restarted = false;
+        'pass: loop {
+            let mut rows = vec![];
+            let mut counts = Counts::default();
+            for (k, count) in [
+                (Kind::Song, &mut counts.song),
+                (Kind::Album, &mut counts.album),
+                (Kind::Artist, &mut counts.artist),
+            ] {
+                let mut pages = vec![];
+                let mut seen = BTreeSet::new();
+                let mut previous = i64::MAX;
+                let mut start = 0;
+                loop {
+                    let p = match req.page(k, start, size) {
+                        Err(Error::Unauthorized) if full && !restarted => {
+                            restarted = true;
+                            req.wait()?;
+                            req.api.begin_scan(true);
+                            let (scope, identity) = req.api.probe(deadline)?;
+                            if scope != before || identity != scan {
+                                return Err(Error::Scope);
+                            }
+                            continue 'pass;
+                        }
+                        result => result?,
+                    };
+                    if start == 0 {
+                        *count = p.total
+                    }
+                    if *count != p.total || p.rows.len() != size.min(p.total.saturating_sub(start))
                     {
                         return Err(Error::Drift);
                     }
-                    previous = r.updated_at;
-                    if lower.is_none_or(|lo| previous >= lo) {
-                        rows.push(r.clone())
+                    for r in &p.rows {
+                        if r.doc.key.kind != k
+                            || r.doc.key.id.is_empty()
+                            || !before.libraries.contains(&r.doc.library)
+                            || !seen.insert(r.doc.key.id.clone())
+                            || (!full && r.updated_at > previous)
+                        {
+                            return Err(Error::Drift);
+                        }
+                        previous = r.updated_at;
+                        if lower.is_none_or(|lo| previous >= lo) {
+                            rows.push(r.clone())
+                        }
+                    }
+                    if !full {
+                        pages.push(p);
+                    }
+                    if start + size >= *count || lower.is_some_and(|lo| previous < lo) {
+                        break;
+                    }
+                    start += size;
+                }
+                if pages.len() > 1 {
+                    for (i, p) in pages.into_iter().enumerate() {
+                        if req.page(k, i * size, size)? != p {
+                            return Err(Error::Drift);
+                        }
                     }
                 }
-                pages.push(p);
-                if start + size >= *count || lower.is_some_and(|lo| previous < lo) {
-                    break;
-                }
             }
-            if pages.len() > 1 {
-                for (i, p) in pages.into_iter().enumerate() {
-                    if req.page(k, i * size, size)? != p {
-                        return Err(Error::Drift);
-                    }
-                }
+            req.wait()?;
+            let (after, end) = req.api.probe(deadline)?;
+            if req.api.now() >= deadline {
+                return Err(Error::Deadline);
             }
+            if before != after {
+                return Err(Error::Scope);
+            }
+            if end != scan {
+                return Err(Error::Drift);
+            }
+            return Ok(Scan {
+                before,
+                after,
+                scan,
+                rows,
+                complete: true,
+                stable: true,
+                authoritative_counts: counts,
+            });
         }
-        req.wait()?;
-        let (after, end) = req.api.probe(deadline)?;
-        if req.api.now() >= deadline {
-            return Err(Error::Deadline);
-        }
-        if before != after {
-            return Err(Error::Scope);
-        }
-        if end != scan {
-            return Err(Error::Drift);
-        }
-        Ok(Scan {
-            before,
-            after,
-            scan,
-            rows,
-            complete: true,
-            stable: true,
-            authoritative_counts: counts,
-        })
     }
 }
 

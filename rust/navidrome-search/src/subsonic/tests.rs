@@ -129,8 +129,8 @@ impl Runtime for Fixture {
             folded: self.folded.clone(),
         })
     }
-    fn instance(&self, _: &ReadStamp, _: &str, key: &EntityRef, id: &str) -> bool {
-        key.id == id
+    fn instance(&self, _: &ReadStamp, _: &str, key: &EntityRef, id: Option<&str>) -> bool {
+        id.is_none_or(|id| key.id == id)
     }
     fn guard(&self, _: &ReadStamp, _: RoutingEpoch, _: &[EntityRef]) -> Option<()> {
         (!self.fail.load(Ordering::SeqCst)).then_some(())
@@ -551,6 +551,45 @@ fn codec_and_approvals() {
     assert!(decode(xml.as_bytes()).is_some());
     assert!(decode(xml.replace("title", "name").as_bytes()).is_none());
     assert!(decode(xml.replace('b', "\x10b").as_bytes()).is_none());
+}
+#[test]
+fn stock_instance_fields() {
+    for (json, xml, accepted) in [
+        ("", "", true),
+        (
+            r#","instance":"0","instanceId":"0""#,
+            r#"instance="0" instanceId="0""#,
+            true,
+        ),
+        (
+            r#","instance":"0","instanceId":"1""#,
+            r#"instance="0" instanceId="1""#,
+            false,
+        ),
+        (r#","instance":null"#, r#"instance="""#, false),
+        (r#","instanceId":"wrong""#, r#"instanceId="wrong""#, false),
+        (r#","nested":{"libraryId":2}"#, r#"libraryId="2""#, false),
+    ] {
+        for raw in [
+            format!(r#"{{"subsonic-response":{{"song":{{"id":"0","title":"ok"{json}}}}}}}"#),
+            format!(r#"<subsonic-response><song id="0" title="ok" {xml}/></subsonic-response>"#),
+        ] {
+            let root = decode(raw.as_bytes()).unwrap_or_else(|| panic!("{raw}"));
+            let obj = root["song"].object().unwrap();
+            for infer in [true, false] {
+                let result = verify(
+                    &Fixture::default(),
+                    &stamp(),
+                    &spec(),
+                    &candidate(Song, 0),
+                    obj.clone(),
+                    infer,
+                    &mut vec![],
+                );
+                assert_eq!(result.is_ok(), accepted && infer, "{raw}");
+            }
+        }
+    }
 }
 #[test]
 fn identity_and_scope() {

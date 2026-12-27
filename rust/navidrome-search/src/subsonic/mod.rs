@@ -71,7 +71,7 @@ pub trait Runtime: Send + Sync + 'static {
         stamp: &ReadStamp,
         library: &str,
         key: &EntityRef,
-        upstream_id: &str,
+        upstream_id: Option<&str>,
     ) -> bool;
     fn guard(
         &self,

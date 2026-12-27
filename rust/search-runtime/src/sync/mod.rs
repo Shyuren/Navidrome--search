@@ -1,7 +1,7 @@
 //! One store per source. Only Outbox stages work. Publication belongs to the coordinator.
 mod delta;
 mod online;
-pub use online::OnlineReader;
+pub use online::{OnlineReader, SnapshotSession};
 mod outbox;
 mod scan;
 mod sqlite;
@@ -13,6 +13,7 @@ pub use scan::*;
 use search_sidecar::wire::{self, Doc, Kind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub(crate) use sqlite::Db as SealedDb;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},

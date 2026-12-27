@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -151,6 +151,8 @@ impl Edge {
 #[derive(Default)]
 struct Origin {
     added: AtomicBool,
+    full_requests: AtomicUsize,
+    malformed: AtomicBool,
 }
 impl Origin {
     async fn respond(self: Arc<Self>, request: Request) -> Response {
@@ -169,11 +171,31 @@ impl Origin {
             "/api/song" if query.contains("id=first") => {
                 json!([{"id":"first","title":"Aurora","musicFolderId":1}])
             }
-            "/api/song" | "/api/album" | "/api/artist" if query.contains("_sort=updated_at") => {
+            "/api/song" | "/api/album" | "/api/artist"
+                if query.contains("_sort=updated_at&_order=DESC")
+                    || query.contains("_sort=created_at&_order=ASC") =>
+            {
                 assert_eq!(
                     request.headers()["x-nd-authorization"],
                     "Bearer secret-value"
                 );
+                if request.uri().path() == "/api/song" && query.contains("_sort=created_at") {
+                    if self.malformed.load(Ordering::Acquire) {
+                        return ([("x-total-count", "1")], r#"[{"id":"secret-value"}]"#)
+                            .into_response();
+                    }
+                    match self.full_requests.fetch_add(1, Ordering::AcqRel) {
+                        0 => {
+                            return (
+                                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                [("retry-after", "1")],
+                            )
+                                .into_response()
+                        }
+                        1 => return axum::http::StatusCode::UNAUTHORIZED.into_response(),
+                        _ => (),
+                    }
+                }
                 let rows = if request.uri().path() != "/api/song" {
                     vec![]
                 } else if self.added.load(Ordering::Acquire) {
@@ -270,12 +292,31 @@ async fn origin(root: &Temp, tls: bool) -> (String, Arc<Origin>, tokio::task::Jo
     )
 }
 #[tokio::test]
+async fn sanitized_scan_error() {
+    let root = Temp::new("diagnostic");
+    let (url, state, server) = origin(&root, false).await;
+    state.malformed.store(true, Ordering::Release);
+    let edge = Edge::launch(&root, &url, false, false).await;
+    edge.wait("last_error_stage", json!("page")).await;
+    let status = edge.status().await;
+    assert_eq!(status["last_error_kind"], "invalid");
+    assert_eq!(status["last_error_pass"], 1);
+    assert_eq!(status["last_error_entity"], "song");
+    assert_eq!(status["last_error_offset"], 0);
+    assert_eq!(status["last_error_status"], 200);
+    assert_eq!(status["last_error_total"], 1);
+    assert_eq!(status["ready"], false);
+    edge.shutdown().await;
+    server.abort();
+}
+#[tokio::test]
 async fn tls_api_bootstrap_and_stream() {
     let root = Temp::new("tls");
     let (url, state, server) = origin(&root, true).await;
     let bad = Edge::launch(&root, &url, false, false).await;
     assert!(bad.get("/proxy").await.starts_with("HTTP/1.1 502"));
     bad.shutdown().await;
+    let started = std::time::Instant::now();
     let edge = Edge::launch(&root, &url, false, true).await;
     assert!(edge.get("/readyz").await.contains("503"));
     assert_eq!(edge.status().await["source_mode"], "api");
@@ -290,6 +331,8 @@ async fn tls_api_bootstrap_and_stream() {
     write.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 404"));
     edge.wait("ready", json!(true)).await;
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(state.full_requests.load(Ordering::Acquire), 4);
     assert!(edge.get("/readyz").await.contains("200"));
     assert!(edge.get("/api/song?q=Aurora").await.contains("Aurora"));
     state.added.store(true, Ordering::Release);

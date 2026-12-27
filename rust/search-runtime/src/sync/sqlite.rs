@@ -45,7 +45,7 @@ unsafe extern "C" {
     fn sqlite3_set_authorizer(db: Handle, callback: Authorizer, data: Handle) -> c_int;
     fn sqlite3_db_readonly(db: Handle, name: *const c_char) -> c_int;
 }
-pub(super) struct Db(Handle);
+pub(crate) struct Db(Handle);
 struct Statement(Handle);
 impl Drop for Db {
     fn drop(&mut self) {
@@ -101,25 +101,22 @@ unsafe extern "C" fn authorize(
     i32::from(!allowed)
 }
 impl Db {
+    pub(crate) fn sealed(path: &Path) -> Result<Self> {
+        use std::fmt::Write;
+        let mut uri = String::from("file:");
+        for byte in path.as_os_str().as_encoded_bytes() {
+            write!(uri, "%{byte:02X}").unwrap();
+        }
+        uri.push_str("?mode=ro&immutable=1");
+        let db = Self::connect(Path::new(&uri), 65)?;
+        db.query("PRAGMA trusted_schema=OFF", &[])?;
+        db.query("PRAGMA query_only=ON", &[])?;
+        db.query("BEGIN", &[])?;
+        Ok(db)
+    }
     pub(super) fn open(path: &Path, readonly: bool) -> Result<Self> {
-        let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Error::Storage)?;
-        let mut raw = null_mut();
-        // SAFETY: valid output slot, terminated native path. URI processing is off.
-        let rc = unsafe {
-            sqlite3_open_v2(
-                path.as_ptr(),
-                &mut raw,
-                if readonly { 1 } else { 6 },
-                null(),
-            )
-        };
-        if raw.is_null() {
-            return Err(Error::Storage);
-        }
-        let db = Self(raw);
-        if rc != 0 {
-            return Err(Error::Storage);
-        }
+        let db = Self::connect(path, if readonly { 1 } else { 6 })?;
+        let raw = db.0;
         if readonly {
             db.query("PRAGMA query_only=ON", &[])?;
             db.query("PRAGMA trusted_schema=OFF", &[])?;
@@ -135,6 +132,19 @@ impl Db {
         }
         Ok(db)
     }
+    fn connect(path: &Path, flags: c_int) -> Result<Self> {
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Error::Storage)?;
+        let mut raw = null_mut();
+        let rc = unsafe { sqlite3_open_v2(path.as_ptr(), &mut raw, flags, null()) };
+        if raw.is_null() {
+            return Err(Error::Storage);
+        }
+        let db = Self(raw);
+        if rc != 0 {
+            return Err(Error::Storage);
+        }
+        Ok(db)
+    }
     pub(super) fn one(&self, sql: &str) -> Result<String> {
         let mut rows = self.query(sql, &[])?;
         if rows.len() != 1 || rows[0].len() != 1 {
@@ -142,7 +152,7 @@ impl Db {
         }
         Ok(rows.remove(0).remove(0))
     }
-    pub(super) fn query(&self, sql: &str, args: &[&str]) -> Result<Vec<Vec<String>>> {
+    pub(crate) fn query(&self, sql: &str, args: &[&str]) -> Result<Vec<Vec<String>>> {
         let sql = CString::new(sql).map_err(|_| Error::Storage)?;
         let mut raw = null_mut();
         // SAFETY: SQL and bound slices outlive the statement. Copy each non-null

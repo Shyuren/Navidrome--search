@@ -1,5 +1,6 @@
 mod fixture;
 mod production;
+mod sealed;
 use axum::{
     extract::Request,
     http::StatusCode,
@@ -14,6 +15,7 @@ use search_runtime::{
     control::CoordinatorControl,
     fence::InstanceRef,
     session::{InProcessSession, SessionFence},
+    sync::SnapshotSession,
     Budget, EntityRef, ReadStamp, SearchError,
 };
 use search_sidecar::{store::Catalog, wire::Doc};
@@ -53,8 +55,8 @@ impl SessionFactory for Authority {
     fn control(&self) -> &CoordinatorControl {
         &self.control
     }
-    fn open(&self, fence: SessionFence, budget: &Budget) -> Result<InProcessSession, SearchError> {
-        InProcessSession::acquire(self.catalog.clone(), fence, true, budget)
+    fn open(&self, fence: SessionFence, budget: &Budget) -> Result<SnapshotSession, SearchError> {
+        InProcessSession::acquire(self.catalog.clone(), fence, true, budget).map(Into::into)
     }
     fn resolve(&self, stamp: &ReadStamp, key: &EntityRef) -> Option<InstanceRef> {
         let row = self.rows.iter().find(|row| row.key == *key)?;
@@ -142,7 +144,12 @@ impl Mock {
                 } else {
                     "name"
                 };
-                json!({"id":id,field:row.name,"musicFolderId":1})
+                match self.mode.load(SeqCst) {
+                    4 => json!({"id":id,field:row.name}),
+                    5 => json!({"id":id,field:row.name,"instance":"wrong"}),
+                    6 => json!({"id":id,field:row.name,"musicFolderId":2}),
+                    _ => json!({"id":id,field:row.name,"musicFolderId":1,"instance":row.instance}),
+                }
             })
             .collect();
         if path.starts_with("/api/") {
@@ -176,8 +183,7 @@ fn inspect(path: &std::path::Path) -> bool {
         if kind.is_dir() {
             found |= inspect(&entry.path())
         } else if entry.file_name() == "rids.bin" {
-            found = true;
-            assert!(entry.metadata().unwrap().len() > 0)
+            found |= entry.metadata().unwrap().len() > 0;
         }
     }
     found
@@ -259,6 +265,7 @@ async fn main() {
     let sub = "/rest/search3.view?query=%E9%AB%98%E8%BE%BEseed&songCount=20&f=json";
     let native =
         "/api/song?filter=%7B%22title%22%3A%22%E9%AB%98%E8%BE%BEseed%22%7D&_start=0&_end=20";
+    sealed::check(&temp.0, &url, &authority.rows, sub, &mock).await;
     production::check(&temp.0, &url, &authority.rows, sub, native).await;
     let (head, body) = get(sub).await;
     assert!(

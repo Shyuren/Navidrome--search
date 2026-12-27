@@ -137,12 +137,18 @@ impl PublishAuthority {
             .as_ref()
             .map(|b| b.mount(&self.root))
             .transpose()?;
+        let verifier = verifier(&src.bundle)?;
         let mut events = s.events.clone();
         for event in &mut events {
             event.seq = next(event.seq)?;
             for d in event.doc.iter_mut().flatten() {
-                project(&kb, d)?;
+                let instance = d.instance.clone();
+                project(&verifier, &kb, d)?;
+                d.instance = instance;
             }
+        }
+        if let Some(bundle) = &src.bundle {
+            bundle.recheck()?;
         }
         src.scope = s.checkpoint.proof.clone();
         src.batch = Some(digest(s)?);

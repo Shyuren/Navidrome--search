@@ -79,6 +79,7 @@ impl PublishAuthority {
             let task = &live.envelope.task_digest;
             let verified = checked(v.verify(task, live))?;
             let bundle = Bundle {
+                sealed: None,
                 manifest: verified.manifest.clone(),
                 path: v.root.join(task).canonicalize()?,
             };
@@ -204,9 +205,10 @@ impl PublishAuthority {
         let mut parts = vec![];
         let mut counts = vec![0; 3];
         let mut rows = docs(&cp);
+        let verifier = verifier(&bundle)?;
         for d in &mut rows {
             counts[d.key.kind as usize] += 1;
-            project(&kb, d)?;
+            project(&verifier, &kb, d)?;
         }
         for (part, chunk) in rows.chunks(sync::MAX_DOCS).enumerate() {
             let sha = checked(part_sha256(chunk))?;

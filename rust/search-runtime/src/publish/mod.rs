@@ -8,7 +8,7 @@ use crate::{
         self, ensure, hash, next, Body, Evidence, Invalid, Manifest, PublishIntent, Receipt, Result,
     },
     knowledge::bundle::{CandidateVerifier, Shard},
-    session::{InProcessSession, SessionFence},
+    session::SessionFence,
     sync::{self, Checkpoint, Outbox, Position, StagedDelta},
     *,
 };
@@ -26,6 +26,8 @@ use std::{
     sync::Arc,
 };
 mod delta;
+mod sealed;
+pub use sealed::SealedBindings;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +83,8 @@ fn digest(x: &impl Serialize) -> Result<String> {
 pub(crate) struct Bundle {
     path: PathBuf,
     manifest: SnapshotBundle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed: Option<sealed::Files>,
 }
 impl Bundle {
     fn identity(&self) -> KbIdentity {
@@ -94,15 +98,18 @@ impl Bundle {
         }
     }
     pub(crate) fn mount(&self, root: &Path) -> Result<Arc<dyn KbSnapshot>> {
+        self.recheck()?;
         let path = &self.path;
         let current: serde_json::Value = serde_json::from_slice(&fs::read(path.join("CURRENT"))?)?;
         ensure(
             current["sha256"] == self.manifest.kb_sha256
-                && serde_json::from_slice::<SnapshotBundle>(&fs::read(path.join("bundle.json"))?)?
-                    == self.manifest,
+                && (self.sealed.is_some()
+                    || serde_json::from_slice::<SnapshotBundle>(&fs::read(
+                        path.join("bundle.json"),
+                    )?)? == self.manifest),
         )?;
         let db = path.join(&self.manifest.kb_sha256).join("work_kb.db");
-        for file in [&db, &path.join("bindings.db")] {
+        for file in [&db, &self.bindings()] {
             ensure(file.canonicalize()? == *file)?;
             for suffix in ["-wal", "-journal", "-shm"] {
                 let mut name = file.as_os_str().to_owned();
@@ -119,7 +126,7 @@ impl Bundle {
         ))?;
         let cfg = WorkKbConfig {
             identity: self.identity(),
-            bindings: path.join("bindings.db"),
+            bindings: self.bindings(),
             base_socket: PathBuf::new(),
             enhanced_socket: PathBuf::new(),
         };
@@ -180,14 +187,39 @@ fn entity(id: &Identity) -> Result<InstanceRef> {
 fn docs(cp: &Checkpoint) -> Vec<Doc> {
     cp.rows.iter().filter_map(|m| m.public.clone()).collect()
 }
-fn project(kb: &Option<Arc<dyn KbSnapshot>>, d: &mut Doc) -> Result<()> {
+fn verifier(bundle: &Option<Bundle>) -> Result<Option<sealed::Verifier>> {
+    bundle
+        .as_ref()
+        .map(Bundle::verifier)
+        .transpose()
+        .map(Option::flatten)
+}
+fn project(
+    verifier: &Option<sealed::Verifier>,
+    kb: &Option<Arc<dyn KbSnapshot>>,
+    d: &mut Doc,
+) -> Result<()> {
     if let Some(h) = kb {
-        checked(h.lookup(d))?.apply(d)
+        if verifier.is_some() && d.key.kind == Kind::Song {
+            d.instance.clone_from(&d.key.id);
+        }
+        let projection = checked(h.lookup(d))?;
+        if let Some(check) = verifier.as_ref().filter(|_| d.key.kind == Kind::Song) {
+            check.verify(d, &projection)?;
+        }
+        projection.apply(d)
     }
     Ok(())
 }
-fn compare(cp: &Checkpoint, mut rows: Vec<Doc>) -> Result<()> {
+fn compare(cp: &Checkpoint, mut rows: Vec<Doc>, sealed: bool) -> Result<()> {
     let mut expected = docs(cp);
+    if sealed {
+        for row in &mut expected {
+            if row.key.kind == Kind::Song {
+                row.instance.clone_from(&row.key.id);
+            }
+        }
+    }
     expected.sort_by_cached_key(Identity::of);
     rows.sort_by_cached_key(Identity::of);
     ensure(expected == rows)
@@ -251,7 +283,13 @@ impl PublishAuthority {
             Ok(())
         })?
     }
-    fn session(&self, s: &ReadStamp, enhanced: bool, budget: &Budget) -> Result<InProcessSession> {
+    fn session(
+        &self,
+        s: &ReadStamp,
+        enhanced: bool,
+        kb_source: Option<&str>,
+        budget: &Budget,
+    ) -> Result<sync::SnapshotSession> {
         let control = self.control.clone();
         let stamp = s.clone();
         let route = control.snapshot();
@@ -269,9 +307,11 @@ impl PublishAuthority {
                 }
             }),
         };
-        checked(InProcessSession::acquire(
+        checked(sync::SnapshotSession::acquire(
             self.catalog.clone(),
             fence,
+            s,
+            kb_source,
             enhanced,
             budget,
         ))
@@ -280,12 +320,21 @@ impl PublishAuthority {
         &self,
         enhanced: bool,
         budget: &Budget,
-    ) -> Result<ReadLease<'_, InProcessSession>> {
+    ) -> Result<ReadLease<'_, sync::SnapshotSession>> {
         let m = self.active()?.ok_or(Invalid)?;
         let cp = self.checkpoint()?;
         self.control
             .refresh(|r| r.stamp.as_ref() == Some(&m.stamp) && (self.probe)(&cp.proof.scope))?;
-        self.control.acquire(|s| self.session(s, enhanced, budget))
+        let source = self.binding_source(&m)?;
+        self.control.acquire(|s| {
+            ensure(s == &m.stamp)?;
+            self.session(s, enhanced, source.as_deref(), budget)
+        })
+    }
+    pub fn binding_source(&self, manifest: &Manifest) -> Result<Option<String>> {
+        Ok(private(&self.root, manifest)?
+            .bundle
+            .map(|bundle| bundle.manifest.source_instance))
     }
     pub(crate) fn evidence(&self, m: &Manifest) -> Result<Evidence> {
         let disk = checked(self.catalog.readback())?.ok_or(Invalid)?;
@@ -309,9 +358,20 @@ impl PublishAuthority {
                     && b.manifest.owner_fingerprint == s.owner_fingerprint,
             )?;
         }
-        compare(&cp, checked(self.catalog.documents())?)?;
+        compare(
+            &cp,
+            checked(self.catalog.documents())?,
+            src.bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.sealed.is_some()),
+        )?;
         let reader = self
-            .session(&s, disk.kb.is_some(), &Budget::default())?
+            .session(
+                &s,
+                disk.kb.is_some(),
+                disk.kb.as_ref().map(|kb| kb.source_instance.as_str()),
+                &Budget::default(),
+            )?
             .stamp();
         let intent = self.intent(m)?;
         let e = Evidence {
@@ -457,6 +517,21 @@ impl PublishAuthority {
                 from,
                 events,
             } => {
+                let count = events.len();
+                let mut events = events.clone();
+                if src
+                    .bundle
+                    .as_ref()
+                    .is_some_and(|bundle| bundle.sealed.is_some())
+                {
+                    for doc in events
+                        .iter_mut()
+                        .flat_map(|event| event.doc.iter_mut().flatten())
+                        .filter(|doc| doc.key.kind == Kind::Song)
+                    {
+                        doc.instance.clone_from(&doc.key.id);
+                    }
+                }
                 let reply = checked(self.catalog.delta(wire::Delta {
                     v: 1,
                     rid,
@@ -464,11 +539,10 @@ impl PublishAuthority {
                     gen: gen.clone(),
                     rev: *rev,
                     from: *from,
-                    events: events.clone(),
+                    events,
                 }))?;
                 ensure(
-                    reply.applied == events.len() as u64
-                        && reply.visible == p.target.stamp.visible_seq.0,
+                    reply.applied == count as u64 && reply.visible == p.target.stamp.visible_seq.0,
                 )?;
             }
         }

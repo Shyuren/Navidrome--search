@@ -140,7 +140,36 @@ impl Upstream {
             *count = scalar(&format!("SELECT count(*) FROM {table}"))? as usize;
             let mut cursor = String::new();
             let mut seen = 0;
-            let mut query=db.prepare(&format!("SELECT id,{name},{library},updated_at FROM {table} WHERE id>? ORDER BY id LIMIT 1000")).map_err(storage)?;
+            let columns = db
+                .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
+                .map_err(storage)?
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let fields = [
+                "missing",
+                "album_id",
+                "artist_id",
+                "album_artist_id",
+                "featured_artist_ids",
+                "writer_ids",
+                "year",
+                "subtitle",
+                "duration",
+                "duration_ms",
+                "genre",
+                "recording_mbid",
+                "release_group_mbid",
+                "mbid",
+                "isrc",
+            ]
+            .into_iter()
+            .filter(|field| columns.iter().any(|name| name == field))
+            .map(|field| format!("'{field}',{field}"))
+            .collect::<Vec<_>>()
+            .join(",");
+            let mut query=db.prepare(&format!("SELECT id,{name},{library},updated_at,json_object({fields}) FROM {table} WHERE id>? ORDER BY id LIMIT 1000")).map_err(storage)?;
             while seen < *count {
                 self.cancel.check()?;
                 let page = query
@@ -150,6 +179,7 @@ impl Upstream {
                             row.get::<_, String>(1)?,
                             row.get::<_, Option<i32>>(2)?,
                             row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
                         ))
                     })
                     .map_err(storage)?
@@ -159,11 +189,20 @@ impl Upstream {
                     return Err(Error::Inventory);
                 }
                 seen += page.len();
-                for (id, title, library, stamp) in page {
+                for (id, title, library, stamp, extra) in page {
                     self.cancel.check()?;
                     cursor = id;
                     let updated = sync::timestamp(&stamp)?;
                     if lower.is_some_and(|min| updated < min) {
+                        continue;
+                    }
+                    let data: serde_json::Value =
+                        serde_json::from_str(&extra).map_err(|_| Error::Invalid)?;
+                    if super::missing(&data)? {
+                        self.missing.insert((
+                            if kind == Kind::Song { "song" } else { table }.to_owned(),
+                            cursor.clone(),
+                        ));
                         continue;
                     }
                     let libraries = if kind == Kind::Artist && linked {
@@ -182,6 +221,7 @@ impl Upstream {
                             &title,
                             &library.to_string(),
                             updated,
+                            &data,
                         )?);
                     }
                     if lower.is_some() && rows.len() > sync::MAX_CLOSURE {

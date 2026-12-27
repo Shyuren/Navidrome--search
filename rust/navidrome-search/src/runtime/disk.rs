@@ -3,7 +3,7 @@ use crate::config::SyncConfig;
 use search_runtime::{
     isolation::Policy,
     journal::{self, hash},
-    publish::PublishAuthority,
+    publish::{PublishAuthority, SealedBindings},
     sync::{self, InventoryPair, OnlineReader, Scope},
 };
 use std::{
@@ -18,6 +18,7 @@ mod upstream;
 struct View {
     stamp: ReadStamp,
     libraries: Vec<i32>,
+    kb_source: Option<String>,
     rows: HashMap<(Kind, String), Option<InstanceRef>>,
 }
 #[derive(Default)]
@@ -25,6 +26,7 @@ struct Activity {
     poll: &'static str,
     publish: &'static str,
     errors: u64,
+    diagnostic: serde_json::Value,
 }
 struct Disk {
     cancel: sync::Cancellation,
@@ -70,6 +72,7 @@ impl Disk {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| journal::Failure::Invalid)?;
         *self.view.write().unwrap() = Some(View {
+            kb_source: writer.binding_source(&manifest)?,
             stamp: manifest.stamp,
             rows,
             libraries,
@@ -92,11 +95,19 @@ impl SessionFactory for Disk {
             .as_ref()
             .is_some_and(|view| route.stamp.as_ref() == Some(&view.stamp))
     }
-    fn open(&self, fence: SessionFence, budget: &Budget) -> Result<InProcessSession, SearchError> {
-        if !self.probe(&self.control().snapshot()) {
-            return Err(SearchError::Stale);
-        }
-        self.reader.open(fence, budget)
+    fn open(&self, fence: SessionFence, budget: &Budget) -> Result<SnapshotSession, SearchError> {
+        let (stamp, _) = (fence.current)();
+        let source = {
+            let view = self.view.read().unwrap();
+            let view = view.as_ref().ok_or(SearchError::Stale)?;
+            let mut expected = view.stamp.clone();
+            expected.alias_version.clone_from(&stamp.alias_version);
+            if expected != stamp {
+                return Err(SearchError::Stale);
+            }
+            view.kb_source.clone()
+        };
+        self.reader.open(fence, &stamp, source.as_deref(), budget)
     }
     fn resolve(&self, stamp: &ReadStamp, key: &EntityRef) -> Option<InstanceRef> {
         let locked = self.view.read().ok()?;
@@ -115,6 +126,9 @@ impl SessionFactory for Disk {
             .as_ref()
             .map(|view| view.libraries.clone())
     }
+    fn diagnostic(&self) -> serde_json::Value {
+        self.activity.read().unwrap().diagnostic.clone()
+    }
     fn activity(&self) -> (&'static str, &'static str, &'static str, u64) {
         let state = self.activity.read().unwrap();
         (self.mode, state.poll, state.publish, state.errors)
@@ -122,6 +136,7 @@ impl SessionFactory for Disk {
 }
 struct Worker {
     writer: PublishAuthority,
+    bindings: Option<SealedBindings>,
     disk: Arc<Disk>,
     upstream: upstream::Upstream,
 }
@@ -136,8 +151,18 @@ impl Worker {
             ..Default::default()
         };
         self.upstream.failed = false;
+        self.upstream.diag = Default::default();
+        self.upstream.diag.stage("poll");
         let prior = self.writer.active()?;
-        if prior.is_some() && self.writer.checkpoint().is_ok() {
+        if prior.is_some()
+            && self
+                .bindings
+                .as_ref()
+                .map(|kb| self.writer.configured(kb))
+                .transpose()?
+                .unwrap_or(true)
+            && self.writer.checkpoint().is_ok()
+        {
             self.disk.check_running()?;
             if let Ok(checkpoint) = self.writer.poll(&mut self.upstream, &policy, now) {
                 self.disk.check_running()?;
@@ -153,14 +178,23 @@ impl Worker {
                 return Err(journal::Failure::Invalid);
             }
         }
-        let pair = InventoryPair::read(&mut self.upstream, &policy)
-            .map_err(|_| journal::Failure::Invalid)?;
+        let pair = InventoryPair::read(&mut self.upstream, &policy).map_err(|error| {
+            self.upstream.diag.error(&error);
+            journal::Failure::Invalid
+        })?;
+        self.upstream.diag.stage("stage");
         self.disk.check_running()?;
         let candidate = self
             .writer
             .stage(format!("g{}", time.as_nanos()), &pair, &policy, now)?;
         self.disk.check_running()?;
-        self.writer.publish_full(candidate, None)?;
+        self.upstream.diag.stage("publish");
+        if let Some(bindings) = &self.bindings {
+            self.upstream.diag.stage("bindings");
+            self.writer.publish_sealed(candidate, bindings)?;
+        } else {
+            self.writer.publish_full(candidate, None)?;
+        }
         self.disk.check_running()?;
         self.disk.install(&self.writer)?;
         Ok(true)
@@ -191,7 +225,8 @@ impl Worker {
                         state.poll = "failed";
                         state.errors += 1;
                         state.publish = "unavailable";
-                        eprintln!("Synchronization failed, retry scheduled");
+                        state.diagnostic = self.upstream.diag.fields();
+                        eprintln!("{}", state.diagnostic);
                     }
                 }
             }
@@ -229,7 +264,7 @@ pub(super) fn start(
     } else {
         settings.mode
     };
-    eprintln!("source={mode} state={} db_access=read-only", root.display());
+    eprintln!("source={mode} db_access=read-only");
     let url = config
         .http
         .upstream
@@ -260,6 +295,26 @@ pub(super) fn start(
         index: index.to_str().ok_or(io::ErrorKind::InvalidInput)?,
     };
     check()?;
+    let bindings = config
+        .bindings
+        .as_ref()
+        .map(|path| {
+            let snapshot = config
+                .aliases
+                .work_root
+                .as_ref()
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let version = config
+                .aliases
+                .kb_version
+                .clone()
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let instance = std::env::var("WORK_KB_SOURCE_INSTANCE")
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            SealedBindings::open(snapshot, path, instance, version)
+                .map_err(|_| io::ErrorKind::InvalidData)
+        })
+        .transpose()?;
     let writer = PublishAuthority::open(
         &root,
         source,
@@ -292,12 +347,19 @@ pub(super) fn start(
             poll: "idle",
             publish: "none",
             errors: 0,
+            diagnostic: Default::default(),
         }),
     });
-    if writer
-        .active()
+    if bindings
+        .as_ref()
+        .map(|kb| writer.configured(kb))
+        .transpose()
         .map_err(|_| io::ErrorKind::InvalidData)?
-        .is_some()
+        .unwrap_or(true)
+        && writer
+            .active()
+            .map_err(|_| io::ErrorKind::InvalidData)?
+            .is_some()
     {
         check()?;
         if let Ok(checkpoint) = writer.checkpoint() {
@@ -316,6 +378,7 @@ pub(super) fn start(
         stop.clone(),
     );
     let worker = Worker {
+        bindings,
         writer,
         disk: disk.clone(),
         upstream,

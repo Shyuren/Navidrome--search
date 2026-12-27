@@ -13,11 +13,20 @@ impl Api for Pages {
         self.now += d
     }
     fn probe(&mut self, _: Instant) -> Result<(Scope, String)> {
-        Ok((scope(), "raw".into()))
+        Ok((
+            scope(),
+            if self.fault == "different" && self.calls > 0 {
+                "other"
+            } else {
+                "raw"
+            }
+            .into(),
+        ))
     }
     fn descending(&mut self, k: Kind, start: usize, end: usize, _: Instant) -> Result<Response> {
         self.calls += 1;
         match self.fault {
+            "expired" | "different" if self.calls == 2 => return Err(Error::Unauthorized),
             "401" => return Err(Error::Unauthorized),
             "403" => return Err(Error::Forbidden),
             "429" if self.calls == 1 => return Ok(Response::RetryAfter(Duration::from_secs(3))),
@@ -57,14 +66,23 @@ fn api_pages_and_deadline() {
     assert_eq!(s.scan(Some(1000 * SECOND)).unwrap().rows.len(), 502);
     assert_eq!(s.api.calls, 9);
     assert!(s.api.now - t >= Duration::from_secs(12));
+    let mut full = pages("");
+    let start = full.api.now;
+    InventoryPair::read(&mut full, &policy()).unwrap();
+    assert_eq!(full.api.calls, 10);
+    assert!(full.api.now - start < Duration::from_secs(1));
+    let mut expired = pages("expired");
+    assert_eq!(expired.scan(None).unwrap().rows.len(), 502);
+    assert_eq!(expired.api.calls, 7);
+    assert!(matches!(pages("different").scan(None), Err(Error::Scope)));
     let mut s = pages("drift");
-    assert!(matches!(s.scan(None), Err(Error::Drift)));
+    assert!(matches!(s.scan(Some(0)), Err(Error::Drift)));
     let mut s = pages("");
     s.api.rows[250] = s.api.rows[249].clone();
     assert!(matches!(s.scan(None), Err(Error::Drift)));
     let mut s = pages("");
     s.api.rows[251].updated_at += 1;
-    assert!(matches!(s.scan(None), Err(Error::Drift)));
+    assert!(matches!(s.scan(Some(0)), Err(Error::Drift)));
     assert!(matches!(pages("timeout").scan(None), Err(Error::Deadline)));
     for fault in ["401", "403"] {
         let p = policy();

@@ -137,16 +137,6 @@ pub(super) fn verify(
     let key = &hit.key;
     let kind = key.kind;
     require(row.get("id").and_then(V::string) == Some(&key.id))?;
-    let instance = match row.get("instance").or_else(|| row.get("instanceId")) {
-        Some(v) => v.string().filter(|x| valid(x)).ok_or(Unsafe)?,
-        None => &key.id,
-    };
-    require(
-        ["instance", "instanceId"]
-            .iter()
-            .all(|k| row.get(*k).is_none_or(|v| v.string() == Some(instance)))
-            && runtime.instance(stamp, &hit.library, key, instance),
-    )?;
     check_libraries(&row, &hit.library)?;
     if let Some(v) = row.get("isDir") {
         require(v.text() == Some(if kind == Song { "false" } else { "true" }))?
@@ -154,6 +144,18 @@ pub(super) fn verify(
     let field_name = if kind == Song { "title" } else { "name" };
     let raw = row.get(field_name).and_then(V::string).ok_or(Unsafe)?;
     require(row.contains_key("musicFolderId") || infer && !raw.contains('\x10'))?;
+    let mut instance = None;
+    for field in ["instance", "instanceId"] {
+        if let Some(value) = row.get(field) {
+            let value = value
+                .string()
+                .filter(|value| valid(value) && !value.trim().is_empty())
+                .ok_or(Unsafe)?;
+            require(instance.is_none_or(|previous| previous == value))?;
+            instance = Some(value);
+        }
+    }
+    require(runtime.instance(stamp, &hit.library, key, instance))?;
     let a = runtime.approval(stamp, &hit.library, key);
     let display = project(raw, kind, &s.query, a.as_ref())?;
     let repaired = raw != display;

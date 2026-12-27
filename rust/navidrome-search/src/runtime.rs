@@ -1,4 +1,7 @@
 mod disk;
+fn entity_instance(kind: search_runtime::Kind, library: &str, id: &str) -> String {
+    search_runtime::journal::hash(format!("{kind:?}/{library}/{id}").as_bytes())
+}
 mod transport;
 use crate::{
     config::{InvalidConfig, Mode, RuntimeConfig},
@@ -16,7 +19,8 @@ use search_runtime::{
     control::{CoordinatorControl, ReadLease, RouteSnapshot, REFRESH},
     fence::InstanceRef,
     knowledge::aliases::{AliasSnapshot, QueryExpander},
-    session::{InProcessSession, SessionFence},
+    session::SessionFence,
+    sync::SnapshotSession,
     AuthEpoch, Budget, DeletionEpoch, EntityRef, Kind, LogicalRevision, PhysicalRevision,
     ReadStamp, RoutingEpoch, SearchError, SearchSession, VisibleSeq,
 };
@@ -29,6 +33,9 @@ use tokio::net::TcpListener;
 use transport::Peer;
 
 pub trait SessionFactory: Send + Sync + 'static {
+    fn diagnostic(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
     fn activity(&self) -> (&'static str, &'static str, &'static str, u64) {
         ("external", "idle", "none", 0)
     }
@@ -37,7 +44,7 @@ pub trait SessionFactory: Send + Sync + 'static {
     }
     fn control(&self) -> &CoordinatorControl;
     fn probe(&self, route: &RouteSnapshot) -> bool;
-    fn open(&self, fence: SessionFence, budget: &Budget) -> Result<InProcessSession, SearchError>;
+    fn open(&self, fence: SessionFence, budget: &Budget) -> Result<SnapshotSession, SearchError>;
     fn resolve(&self, stamp: &ReadStamp, key: &EntityRef) -> Option<InstanceRef>;
     fn approvals(&self, _stamp: &ReadStamp) -> Result<Arc<[native::Approval]>, SearchError> {
         Ok(Arc::default())
@@ -75,11 +82,7 @@ impl Source {
         }
         (stamp, route.routing_epoch)
     }
-    fn session(
-        &self,
-        budget: &Budget,
-        live_aliases: bool,
-    ) -> Result<InProcessSession, SearchError> {
+    fn session(&self, budget: &Budget, live_aliases: bool) -> Result<SnapshotSession, SearchError> {
         let source = self.clone();
         self.factory.open(
             SessionFence {
@@ -89,7 +92,7 @@ impl Source {
             budget,
         )
     }
-    fn lease(&self) -> search_runtime::journal::Result<ReadLease<'_, InProcessSession>> {
+    fn lease(&self) -> search_runtime::journal::Result<ReadLease<'_, SnapshotSession>> {
         self.factory.control().acquire(|_| {
             self.session(&Budget::default(), false)
                 .map_err(|_| search_runtime::journal::Failure::Invalid)
@@ -99,7 +102,7 @@ impl Source {
         &self,
         stamp: &ReadStamp,
         refs: &[EntityRef],
-    ) -> Result<InProcessSession, SearchError> {
+    ) -> Result<SnapshotSession, SearchError> {
         let session = self.session(&Budget::default(), true)?;
         if session.stamp() != *stamp {
             return Err(SearchError::Stale);
@@ -114,8 +117,8 @@ impl Source {
     }
 }
 impl native::Backend for Source {
-    type Session = InProcessSession;
-    type CommitGuard<'guard> = InProcessSession;
+    type Session = SnapshotSession;
+    type CommitGuard<'guard> = SnapshotSession;
     fn libraries(&self) -> Option<Vec<i32>> {
         self.factory.libraries()
     }
@@ -144,17 +147,27 @@ impl native::Backend for Source {
     }
 }
 impl subsonic::Runtime for Source {
-    type Session = InProcessSession;
-    type Guard = InProcessSession;
+    type Session = SnapshotSession;
+    type Guard = SnapshotSession;
     fn current(&self) -> (ReadStamp, RoutingEpoch) {
         self.current(true)
     }
     fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError> {
         self.session(budget, true)
     }
-    fn instance(&self, stamp: &ReadStamp, library: &str, key: &EntityRef, id: &str) -> bool {
+    fn instance(
+        &self,
+        stamp: &ReadStamp,
+        library: &str,
+        key: &EntityRef,
+        id: Option<&str>,
+    ) -> bool {
         self.resolve(stamp, key).is_some_and(|entity| {
-            entity.library.to_string() == library && entity.entity_instance == id
+            entity.library.to_string() == library
+                && id.map_or_else(
+                    || entity.entity_instance == entity_instance(key.kind, library, &key.id),
+                    |id| entity.entity_instance == id,
+                )
         })
     }
     fn guard(
@@ -179,7 +192,7 @@ impl subsonic::Runtime for Source {
             &record.stamp == stamp
                 && record.key == *key
                 && record.library == library
-                && self.instance(stamp, library, key, &record.instance)
+                && self.instance(stamp, library, key, Some(&record.instance))
         });
         let record = matches.next()?;
         matches.next().is_none().then(|| subsonic::Approval {
@@ -358,6 +371,10 @@ fn status_response(
     let (mode, poll, publish, errors) = status
         .as_ref()
         .map_or(("off", "idle", "none", 0), |factory| factory.activity());
+    let diagnostics = status
+        .as_ref()
+        .map(|factory| factory.diagnostic())
+        .unwrap_or_default();
     let ready = status.is_some_and(|factory| {
         let source = Source {
             factory,
@@ -369,7 +386,7 @@ fn status_response(
                 .is_some_and(|saved| Arc::ptr_eq(saved, &source.route()))
     });
     let stamp = stamp.filter(|_| ready);
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "ready": ready,
         "source_mode": mode,
         "generation": stamp.map(|value|&value.generation),
@@ -381,6 +398,12 @@ fn status_response(
         "last_publish": publish,
         "errors": errors
     });
+    for key in [
+        "stage", "kind", "pass", "entity", "offset", "status", "total",
+    ] {
+        let field = format!("last_error_{key}");
+        body[&field] = diagnostics[&field].clone();
+    }
     (
         [
             ("content-type", "application/json"),
