@@ -268,6 +268,10 @@ async fn bytes(response: hyper::Response<Incoming>) -> Bytes {
 }
 struct Counter(Arc<AtomicUsize>);
 impl SearchHook for Counter {
+    fn ready(&self) -> bool {
+        true
+    }
+
     async fn handle(&self, search: Search, _request: Request, _pool: Pool) -> Response {
         self.0.fetch_add(1, SeqCst);
         (
@@ -1088,4 +1092,96 @@ async fn chunked_and_timeouts() {
     drop(origin);
     let edge = Server::start(router(config, Forward).unwrap()).await;
     assert_eq!(edge.get("/unreachable").await.status(), 502);
+}
+
+#[tokio::test]
+async fn standalone_readiness_requires_explicit_ready() {
+    let cold = Server::start(router(Config::default(), Forward).unwrap()).await;
+    let warm = Server::start(router(Config::default(), Counter(Arc::default())).unwrap()).await;
+    for path in ["/readyz", "/readyz/"] {
+        let response = cold.get(path).await;
+        assert_eq!(response.status(), 503);
+        assert_eq!(bytes(response).await, r#"{"ready":false}"#);
+        let response = warm.get(path).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(bytes(response).await, r#"{"ready":true}"#);
+    }
+}
+
+#[tokio::test]
+async fn native_lists_keep_encoding_without_search() {
+    let origin = Server::start(Router::new().fallback(|headers: HeaderMap| async move {
+        headers["accept-encoding"].to_str().unwrap().to_owned()
+    }))
+    .await;
+    for native in [Mode::Ids, Mode::Legacy] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let edge = Server::start(
+            router(
+                Config {
+                    native,
+                    ..origin.config()
+                },
+                Counter(count.clone()),
+            )
+            .unwrap(),
+        )
+        .await;
+        for path in [
+            "/api/song?_start=0&_end=10",
+            "/api/song?q=",
+            "/api/album",
+            "/api/artist?name=%22+%22",
+            "/api/song?_filters=%7B%22title%22%3A%22%22%7D",
+        ] {
+            let response = edge
+                .send(
+                    edge.req("GET", path)
+                        .header("accept-encoding", "gzip")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), 200, "{path}");
+            assert_eq!(bytes(response).await, "gzip");
+            assert_eq!(count.load(SeqCst), 0);
+        }
+        assert_eq!(
+            edge.get("/api/song?_filters=%7B%22title%22%3A%22test%22%7D")
+                .await
+                .status(),
+            202
+        );
+        assert_eq!(count.load(SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_jsonp_formats_bypass_in_both_orders() {
+    let origin = Server::start(Router::new().fallback(echo)).await;
+    for subsonic in [Mode::Ids, Mode::Legacy] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let edge = Server::start(
+            router(
+                Config {
+                    subsonic,
+                    ..origin.config()
+                },
+                Counter(count.clone()),
+            )
+            .unwrap(),
+        )
+        .await;
+        for query in [
+            "f=jsonp&f=json",
+            "f=json&f=jsonp",
+            "f=JsOnP&f=json",
+            "callback=fn&callback=",
+            "jsonp=fn&jsonp=",
+        ] {
+            let response = edge.get(&format!("/rest/search3?query=test&{query}")).await;
+            assert_eq!(response.status(), 200, "{query}");
+        }
+        assert_eq!(count.load(SeqCst), 0);
+    }
 }

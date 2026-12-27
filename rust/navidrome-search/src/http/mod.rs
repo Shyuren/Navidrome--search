@@ -30,6 +30,10 @@ pub struct Search {
     pub deadline: Instant,
 }
 pub trait SearchHook: Send + Sync + 'static {
+    fn ready(&self) -> bool {
+        false
+    }
+
     fn handle(
         &self,
         search: Search,
@@ -130,18 +134,24 @@ fn build(
             {
                 return json(true, "{\"status\":\"ok\"}");
             }
+            if trimmed == "/readyz"
+                && (control.is_some()
+                    || (matches!(path.as_str(), "/readyz" | "/readyz/")
+                        && request.method() == Method::GET))
+            {
+                let ready = control
+                    .as_ref()
+                    .map_or_else(|| hook.ready(), |control| control.acquire().is_some());
+                return json(
+                    ready,
+                    if ready {
+                        "{\"ready\":true}"
+                    } else {
+                        "{\"ready\":false}"
+                    },
+                );
+            }
             if let Some(control) = control {
-                if trimmed == "/readyz" {
-                    let ready = control.acquire().is_some();
-                    return json(
-                        ready,
-                        if ready {
-                            "{\"ready\":true}"
-                        } else {
-                            "{\"ready\":false}"
-                        },
-                    );
-                }
                 if trimmed.starts_with("/rest/search") || native(trimmed).is_some() {
                     let Some(lease) = control.acquire() else {
                         return failure(503);
@@ -156,10 +166,6 @@ fn build(
                     }
                     return response;
                 }
-            } else if matches!(path.as_str(), "/readyz" | "/readyz/")
-                && request.method() == Method::GET
-            {
-                return json(true, "{\"status\":\"ready\"}");
             }
             dispatch(request, &path, pool, &*hook).await
         }
@@ -177,10 +183,10 @@ async fn dispatch(
     let search = if let Some(endpoint) = native(path.strip_suffix('/').unwrap_or(path))
         .filter(|_| request.method() == Method::GET && config.native != Mode::Passthrough)
     {
-        classify::native_params(&request).map(|params| Search {
+        classify::native_params(&request, endpoint, config.native).map(|(params, term)| Search {
             endpoint,
             mode: config.native,
-            term: String::new(),
+            term,
             params,
             form: vec![],
             libraries: vec![],

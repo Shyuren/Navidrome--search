@@ -34,15 +34,29 @@ pub(super) fn path(raw: &str) -> String {
 }
 type Pairs = Vec<(String, String)>;
 
-pub(super) fn native_params(request: &Request) -> Option<Pairs> {
+mod native;
+
+fn jsonp_format(params: &Pairs) -> bool {
+    params
+        .iter()
+        .any(|(key, value)| key == "f" && value.eq_ignore_ascii_case("jsonp"))
+}
+
+pub(super) fn native_params(
+    request: &Request,
+    endpoint: Endpoint,
+    mode: Mode,
+) -> Option<(Pairs, String)> {
     let params = pairs(request.uri().query().unwrap_or_default(), None).ok()?;
-    if params.iter().any(|(key, value)| {
-        matches!(key.as_str(), "callback" | "jsonp")
-            || key == "f" && value.eq_ignore_ascii_case("jsonp")
-    }) {
+    if jsonp_format(&params)
+        || params
+            .iter()
+            .any(|(key, _)| matches!(key.as_str(), "callback" | "jsonp"))
+    {
         return None;
     }
-    Some(params)
+    let term = native::term(&params, endpoint, mode)?;
+    Some((params, term))
 }
 fn pairs(raw: &str, limit: Option<usize>) -> Result<Pairs, u16> {
     let mut result = vec![];
@@ -89,13 +103,14 @@ fn merge<'a>(
     params: &'a Pairs,
     fields: &'a Pairs,
     strict: bool,
+    jsonp: bool,
 ) -> Result<HashMap<&'a str, &'a str>, u16> {
     let mut values = HashMap::new();
     for location in [params, fields] {
         let mut local = HashMap::new();
         for (key, value) in location {
             let key = key.as_str();
-            if key == "musicFolderId" {
+            if matches!(key, "musicFolderId" | "callback" | "jsonp") || jsonp && key == "f" {
                 continue;
             }
             let value = value.as_str();
@@ -209,16 +224,20 @@ pub(super) async fn classify(
         Err(_) if !strict => return Ok(None),
         other => other?,
     };
-    let values = merge(&params, &fields, strict)?;
+    let jsonp = jsonp_format(&params) || jsonp_format(&fields);
+    let callback = params
+        .iter()
+        .chain(&fields)
+        .any(|(key, _)| matches!(key.as_str(), "callback" | "jsonp"));
+    let values = merge(&params, &fields, strict, jsonp)?;
     if !matches!(*request.method(), Method::GET | Method::POST)
         || post && !(form || empty_allowed && body.is_empty())
-        || values.contains_key("callback")
-        || values.contains_key("jsonp")
+        || callback
     {
         return Ok(None);
     }
     let format = values.get("f").copied().unwrap_or("xml");
-    if format.eq_ignore_ascii_case("jsonp")
+    if jsonp
         || strict && !format.eq_ignore_ascii_case("xml") && !format.eq_ignore_ascii_case("json")
     {
         return Ok(None);
