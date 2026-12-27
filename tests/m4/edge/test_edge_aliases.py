@@ -529,3 +529,13 @@ def test_t33_english_parent_and_derived_collision(tmp_path, snapshot):
     expander = QueryExpander(SimpleNamespace(work_kb_snapshot_dir=tmp_path), None, None)
     assert expander.index.lookup("Cloud Journey") == "Cloud Journey"
     assert expander.plan("高达 seed", ("song",))[0] == (title, "song")
+
+
+def test_t33_invoke_not_bound_to_seed_catalog(tmp_path):
+    with closing(TantivySidecarBackend(make_settings(tmp_path, FakeSidecar(tmp_path)))) as backend:
+        session = Session(backend, "stage", "tx")
+        session.upsert_songs([SongProjection("s1", "INVOKE", album_id="a", library_id=1)])
+        session.reconcile()
+        with backend.db() as db:
+            doc = json.loads(db.execute("SELECT data FROM docs").fetchone()[0])
+            assert "高达SEED" not in doc["aliases"]

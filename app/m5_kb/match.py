@@ -78,7 +78,9 @@ def _artist_names(raw):
     reading = re.search(r"\s*\([一-鿿ぁ-ゖァ-ヺa-z][一-鿿ぁ-ゖァ-ヺー・a-z. '-]*\)\s*$", lead)
     if reading:
         primary = norm(lead[:reading.start()])
-        if not primary or primary in _UNKNOWN_ARTISTS:
+        if sum(c.isalnum() for c in primary) < 2:
+            return [norm(raw)]
+        if primary in _UNKNOWN_ARTISTS:
             return []
         names.add(primary)
         name = primary
@@ -168,6 +170,7 @@ _NOTE = re.compile(r"\s*\((?:[一-鿿]{2,}|from\s+[^()]+)\)$")
 _NOTE_VARIANT = re.compile(
     r"版|器[乐樂楽]|不插[电電]|重[录錄]|再録|再收[录錄]|再収録|管[弦絃]|交[响響]|"
     r"編曲|编曲|改[编編]|演奏|独奏|獨奏|合奏|重制|重製|再発|再发行|再發行|"
+    r"デモ|リメイク|ロング|オルゴール|オーケストラ|アンプラグド|メドレー|ヴォーカル|ボーカル|"
     r"アレンジ|テレビ|リマスター|ミックス|エディット|ヴァージョン|バージョン|"
     r"(?<![a-z])mix(?![a-z])|(?<![a-z])(?:ver(?:sion)?|edit(?:ion)?|arr(?:ange(?:ment)?)?|"
     r"orchestral?|symphonic|unplugged|remaster(?:ed)?|re[ -]?record(?:ed|ing)?|"

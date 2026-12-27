@@ -1,5 +1,5 @@
 {
-  "query_only": {"高达SEED": ["Realize"]},
+  "query_only": {"高达SEED": ["INVOKE", "あんなに一緒だったのに", "Realize"]},
   "song_queries": {
     "未闻花名": ["secret base", "青い栞"],
     "我们仍未知道那天所看见的花的名字": ["secret base", "青い栞"],
@@ -36,7 +36,6 @@
     "凉宫春日": ["God knows", "ハレ晴レユカイ"],
     "凉宫春日的忧郁": ["God knows", "ハレ晴レユカイ"],
     "机动战士高达": ["INVOKE", "あんなに一緒だったのに", "ETERNAL WIND"],
-    "高达SEED": ["INVOKE", "あんなに一緒だったのに"],
     "钢之炼金术师": ["again", "ホログラム", "嘘"],
     "夏目友人帐": ["一斉の声", "夏夕空"],
     "犬夜叉": ["Dearest", "Every Heart", "時代を越える想い"],

@@ -188,3 +188,26 @@ def test_foreign_rebuild_cli(tmp_path, monkeypatch):
         rids = {match(db, Song("晓之车", name)).rid
                 for name in ("南里侑香", "Yuuka Nanri", "FictionJunction YUUKA")}
         assert len(rids) == 1 and None not in rids
+
+
+def test_katakana_editions_are_not_readings(snapshot):
+    db = snapshot(single("Meteor"))
+    for marker in (
+        "デモ", "リメイク", "リミックス", "アコースティック", "インスト", "インストゥルメンタル",
+        "カラオケ", "ライブ", "ライヴ", "カバー", "カヴァー", "リアレンジ", "アレンジ",
+        "バージョン", "ヴァージョン", "エディット", "ショート", "ロング", "ピアノ", "オルゴール",
+        "オーケストラ", "アンプラグド", "メドレー", "オフボーカル", "ヴォーカル", "ボーカル",
+    ):
+        assert not match(db, Song(f"Meteor -{marker}-", "EGOIST")).rid, marker
+
+
+@pytest.mark.parametrize("artist,local,expected", [
+    ("王", "王 (王小明)", False),
+    ("A", "A. (Alice)", False),
+    ("王 (王小明)", "王 (王小明)", True),
+    ("田中理恵", "田中理恵 (たなか りえ)", True),
+    ("玉置成实", "玉置成实 (たまき なみ)", True),
+])
+def test_artist_reading_minimum_length(snapshot, artist, local, expected):
+    db = snapshot(single("Meteor", artist))
+    assert bool(match(db, Song("Meteor", local)).rid) is expected
