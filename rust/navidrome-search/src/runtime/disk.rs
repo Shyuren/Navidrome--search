@@ -208,6 +208,9 @@ pub(super) fn start(
     pool: Pool,
     stop: watch::Receiver<sync::Cancellation>,
 ) -> io::Result<(Arc<dyn SessionFactory>, tokio::task::JoinHandle<()>)> {
+    let cancel = stop.borrow().clone();
+    let check = || cancel.check().map_err(|_| io::ErrorKind::Interrupted);
+    check()?;
     let root = config.state.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(root)?;
     let root = root.canonicalize()?;
@@ -256,6 +259,7 @@ pub(super) fn start(
         user: settings.user.as_deref().unwrap_or("local"),
         index: index.to_str().ok_or(io::ErrorKind::InvalidInput)?,
     };
+    check()?;
     let writer = PublishAuthority::open(
         &root,
         source,
@@ -278,8 +282,9 @@ pub(super) fn start(
         },
     )
     .map_err(|_| io::ErrorKind::InvalidData)?;
+    check()?;
     let disk = Arc::new(Disk {
-        cancel: stop.borrow().clone(),
+        cancel: cancel.clone(),
         reader: writer.online_reader(),
         mode,
         view: Default::default(),
@@ -293,12 +298,16 @@ pub(super) fn start(
         .active()
         .map_err(|_| io::ErrorKind::InvalidData)?
         .is_some()
-        && writer.checkpoint().is_ok()
     {
-        disk.install(&writer)
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        disk.activity.write().unwrap().publish = "recovered";
+        check()?;
+        if let Ok(checkpoint) = writer.checkpoint() {
+            check()?;
+            disk.install_checkpoint(&writer, checkpoint)
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+            disk.activity.write().unwrap().publish = "recovered";
+        }
     }
+    check()?;
     let upstream = upstream::Upstream::new(
         settings,
         writer.binding().map_err(|_| io::ErrorKind::InvalidData)?,

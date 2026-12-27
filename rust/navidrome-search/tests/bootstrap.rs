@@ -396,3 +396,71 @@ async fn wal_shutdown_during_large_bootstrap_recovers_on_restart() {
     edge.wait("last_publish", json!("ok")).await;
     edge.shutdown().await;
 }
+
+#[tokio::test]
+async fn wal_sigterm_during_published_generation_recovery() {
+    let root = Temp::new("wal-recovery-stop");
+    let (url, _, server) = origin(&root, false).await;
+    let db = Connection::open(root.0.join("music.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE property(key,value);
+         INSERT INTO property VALUES('InstanceUUID','fixture'),('IDGeneration','1');
+         CREATE TABLE library(id INTEGER PRIMARY KEY);
+         INSERT INTO library VALUES(1);
+         CREATE TABLE media_file(id TEXT PRIMARY KEY,title,library_id,updated_at);
+         CREATE TABLE artist(id TEXT PRIMARY KEY,name,library_id,updated_at);
+         CREATE TABLE album(id TEXT PRIMARY KEY,name,library_id,updated_at);
+         WITH RECURSIVE songs(number) AS (
+             VALUES(1) UNION ALL SELECT number+1 FROM songs WHERE number<10000
+         ) INSERT INTO media_file
+           SELECT 'song'||number,'Background '||number,1,'2026-12-27T10:00:00Z' FROM songs;
+         INSERT INTO media_file VALUES('first','Aurora',1,'2026-12-27T10:00:00Z');",
+    )
+    .unwrap();
+    let source = || ["music.db", "music.db-wal"].map(|name| fs::read(root.0.join(name)).unwrap());
+    let before = source();
+    let edge = Edge::launch(&root, &url, true, false).await;
+    timeout(Duration::from_secs(120), async {
+        while !edge.get("/readyz").await.starts_with("HTTP/1.1 200 ") {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let generation = edge.status().await["generation"].clone();
+    assert!(generation.is_string());
+    edge.shutdown().await;
+
+    let edge = Edge::launch(&root, &url, true, false).await;
+    sleep(Duration::from_millis(180)).await;
+    let stop = std::time::Instant::now();
+    timeout(Duration::from_secs(2), edge.shutdown())
+        .await
+        .unwrap();
+    let elapsed = stop.elapsed();
+    eprintln!("Published WAL recovery SIGTERM at 180ms elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2));
+
+    let edge = Edge::launch(&root, &url, true, false).await;
+    let mut response = String::new();
+    timeout(
+        Duration::from_secs(120),
+        edge.request("/readyz").await.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let status = edge.status().await;
+    assert_eq!(status["generation"], generation);
+    assert_eq!(status["last_publish"], "recovered");
+    let search = edge.get("/api/song?q=Aurora").await;
+    assert!(
+        search.starts_with("HTTP/1.1 200 ") && search.contains("Aurora"),
+        "{search}"
+    );
+    edge.shutdown().await;
+    assert!(source() == before);
+    server.abort();
+}

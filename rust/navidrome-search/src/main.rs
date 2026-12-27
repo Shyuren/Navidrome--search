@@ -35,6 +35,9 @@ async fn shutdown() {
 }
 
 fn main() -> ExitCode {
+    if !signals() {
+        return ExitCode::FAILURE;
+    }
     let executor = tokio::runtime::Runtime::new().expect("start Tokio runtime");
     let status = executor.block_on(run());
     executor.shutdown_background();
@@ -54,9 +57,6 @@ async fn run() -> ExitCode {
                 eprintln!("Invalid configuration. NAVIDROME_URL requires HTTP or HTTPS without userinfo or query. See --help.");
                 return ExitCode::from(2);
             };
-            if !signals() {
-                return ExitCode::FAILURE;
-            }
             let Ok(listener) = TcpListener::bind(config.http.listen).await else {
                 eprintln!("Cannot bind listener");
                 return ExitCode::FAILURE;

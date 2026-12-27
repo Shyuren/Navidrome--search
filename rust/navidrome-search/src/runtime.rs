@@ -399,14 +399,36 @@ pub async fn serve(
     let mut config = config;
     let pool = Pool::new(config.http.clone()).map_err(|_| io::ErrorKind::InvalidInput)?;
     let (stop, signal) = tokio::sync::watch::channel(search_runtime::sync::Cancellation::default());
-    let (factory, background) = if factory.is_none() && config.state.is_some() {
-        let (disk, worker) = disk::start(&mut config, pool.clone(), signal)?;
-        (Some(disk), Some(worker))
+    let shutdown_timeout = config.http.shutdown_timeout;
+    let shutdown = async move {
+        shutdown.await;
+        stop.send_modify(|signal| signal.cancel());
+    };
+    tokio::pin!(shutdown);
+    let (mut config, factory, background) = if factory.is_none() && config.state.is_some() {
+        let disk_pool = pool.clone();
+        let startup = async move {
+            tokio::task::spawn_blocking(move || {
+                let (disk, worker) = disk::start(&mut config, disk_pool, signal)?;
+                Ok::<_, io::Error>((config, Some(disk), Some(worker)))
+            })
+            .await
+            .map_err(io::Error::other)?
+        };
+        tokio::pin!(startup);
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                drop(listener);
+                let _ = tokio::time::timeout(shutdown_timeout, &mut startup).await;
+                return Ok(());
+            }
+            result = &mut startup => result?,
+        }
     } else {
-        (factory, None)
+        (config, factory, None)
     };
     let monitor = factory.as_ref().map(Arc::downgrade);
-    let shutdown_timeout = config.http.shutdown_timeout;
     let status = factory.clone();
     let aliases = Arc::new(QueryExpander::new(std::mem::take(&mut config.aliases)));
     let app = application(aliases.clone(), pool, config, factory)
@@ -460,16 +482,7 @@ pub async fn serve(
             }
         });
     }
-    let deadline = transport::serve(
-        listener,
-        app,
-        async move {
-            shutdown.await;
-            stop.send_modify(|signal| signal.cancel());
-        },
-        shutdown_timeout,
-    )
-    .await;
+    let deadline = transport::serve(listener, app, shutdown, shutdown_timeout).await;
     workers.abort_all();
     if let Some(mut task) = background {
         match tokio::time::timeout_at(deadline, &mut task).await {
