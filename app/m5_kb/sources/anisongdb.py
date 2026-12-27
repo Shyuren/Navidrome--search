@@ -113,19 +113,13 @@ def distinctive(name):
     return JAPANESE.search(name) or len(name.split()) > 1
 
 
-def solo_names(artist):
+def solo_member(artist):
     members = artist.get("members")
     count = artist.get("member_count")
     if (artist.get("type") == "group" and isinstance(members, list) and len(members) == 1
             and (count is None or (type(count) is int and count == 1))
             and isinstance(members[0], dict) and isinstance(members[0].get("names"), list)):
-        names = members[0]["names"]
-        return [
-            name for name in names if usable(name) and (
-                distinctive(name) or (len(names) == 1 and len(name.strip()) >= 6)
-            )
-        ]
-    return []
+        return members[0]
 
 
 def load(cache):
@@ -134,6 +128,7 @@ def load(cache):
     ids = sorted(map(int, index))
     anime, people = {}, defaultdict(list)
     solo_members = defaultdict(list)
+    member_people = {}
     for start in range(0, len(ids), 500):
         batch = ids[start : start + 500]
         rows = cache.get_json(
@@ -152,21 +147,36 @@ def load(cache):
             for group, role in ROLES.items():
                 for artist in row.get(group) or []:
                     pid = artist["id"]
-                    if group == "artists":
-                        for name in solo_names(artist):
-                            if name not in solo_members[pid]:
-                                solo_members[pid].append(name)
                     for name in artist["names"]:
                         if usable(name) and name not in people[pid]:
                             people[pid].append(name)
                     if people[pid] and pid not in credits[role]:
                         credits[role].append(pid)
+                    if group == "artists" and (member := solo_member(artist)):
+                        names = [n for n in member["names"] if usable(n)]
+                        aliases = [n for n in names if distinctive(n) or (
+                            len(member["names"]) == 1 and len(n.strip()) >= 6
+                        )]
+                        for name in aliases:
+                            if name not in solo_members[pid]:
+                                solo_members[pid].append(name)
+                        mid = member.get("id")
+                        if names and type(mid) is int and mid > 0 and mid != pid:
+                            member_people.setdefault(mid, (pid, aliases or names[:1]))
+                            if mid not in credits[role]:
+                                credits[role].append(mid)
             if credits["performer"]:
                 anime[ann].tracks.append(Track(row["annSongId"], row["songName"], rel, credits))
-    return Catalog(
-        anime, people, wikidata.works(cache, index), wikidata.musicians(cache, people),
-        solo_members, wikidata.musicians(cache, solo_members),
-    )
+    # Keep the two cached Wikidata batch sequences stable before adding member-only people.
+    works = wikidata.works(cache, index)
+    musicians = wikidata.musicians(cache, people)
+    solo_bridges = wikidata.musicians(cache, solo_members)
+    for mid, (pid, names) in member_people.items():
+        if not people[mid]:
+            people[mid] = names
+            if pid in solo_bridges:
+                musicians[mid] = solo_bridges[pid]
+    return Catalog(anime, people, works, musicians, solo_members, solo_bridges)
 
 
 def locale(name):
@@ -397,7 +407,10 @@ class Importer:
             return self.people[number]
         names = self.catalog.people[number]
         bridge = self.catalog.musicians.get(number)
-        keys = _artist_keys(self.names(number))
+        lookup = self.names(number)
+        if any(distinctive(name) for name in lookup):
+            lookup = [name for name in lookup if not re.fullmatch("[a-z]+", norm(name))]
+        keys = _artist_keys(lookup)
         matches = {pid for key in keys for pid in self.artists.get(key, ())}
         if bridge and bridge.qid in self.by_qid:
             matches.add(self.by_qid[bridge.qid])
