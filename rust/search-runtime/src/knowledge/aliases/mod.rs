@@ -1,0 +1,280 @@
+//! Query-only aliases. Pin a snapshot for the request, and check its version
+//! again at the caller's final read fence. No catalog writes or engine leases.
+mod dictionary;
+mod series;
+mod sqlite;
+#[cfg(test)]
+mod tests;
+mod text;
+mod work;
+use crate::{
+    Kind::{self, *},
+    ReadStamp, SearchError,
+};
+use arc_swap::ArcSwap;
+pub use dictionary::{ForeignAliases, QueryAliases};
+pub use series::{distinctive, short_names, work_queries};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    env, fs,
+    io::ErrorKind,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+pub use text::{foreign_key, key, normalize, safe, strip_query_quotes};
+pub use work::WorkIndex;
+
+pub type Candidate = (String, Kind);
+#[derive(Default, Clone)]
+pub struct AliasSnapshot {
+    aliases: Arc<QueryAliases>,
+    foreign: Arc<ForeignAliases>,
+    index: Arc<WorkIndex>,
+    query_digest: String,
+    foreign_digest: String,
+    pub alias_version: String,
+}
+impl AliasSnapshot {
+    pub fn expand(
+        &self,
+        query: &str,
+        kinds: &[Kind],
+        stamp: &ReadStamp,
+    ) -> Result<Vec<Candidate>, SearchError> {
+        if stamp.alias_version != self.alias_version {
+            return Err(SearchError::Stale);
+        }
+        Ok(self.plan(query, kinds))
+    }
+    pub fn plan(&self, query: &str, kinds: &[Kind]) -> Vec<Candidate> {
+        let term = strip_query_quotes(query);
+        if !safe(term) {
+            return vec![];
+        }
+        let groups = self.aliases.expand_by_kind(term, None, 5);
+        let (normal, bare) = self.foreign.lookup(term);
+        let song = kinds.contains(&Song);
+        let title = if song { self.index.lookup(term) } else { None };
+        let mut choices = Vec::new();
+        if let Some(name) = title {
+            choices.push((name.to_owned(), Song))
+        }
+        choices.extend(normal.iter().filter(|(_, k)| kinds.contains(k)).cloned());
+        for kind in [Song, Album, Artist] {
+            if kinds.contains(&kind) && !(kind == Song && title.is_some()) {
+                choices.extend(groups[&kind].iter().map(|name| (name.clone(), kind)));
+            }
+        }
+        if song {
+            choices.extend(work_queries(term).into_iter().map(|name| (name, Song)));
+            if title.is_none() && !bare.is_empty() {
+                let mut deferred: HashSet<_> =
+                    bare.iter().map(|(name, _)| foreign_key(name)).collect();
+                deferred.insert(foreign_key(term));
+                choices.retain(|(name, k)| *k != Song || !deferred.contains(&foreign_key(name)));
+                choices.extend_from_slice(bare);
+            }
+        }
+        let original = key(term);
+        let mut seen = HashSet::new();
+        choices
+            .into_iter()
+            .filter(|(name, k)| {
+                let candidate = key(name);
+                name.chars().count() <= 256
+                    && candidate != original
+                    && safe(name)
+                    && seen.insert((candidate, *k))
+            })
+            .take(4)
+            .collect()
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct AliasConfig {
+    /// Directory containing all three deployed JSON files. None uses embedded defaults.
+    pub directory: Option<PathBuf>,
+    pub custom: Option<PathBuf>,
+    pub work_root: Option<PathBuf>,
+    pub kb_version: Option<String>,
+}
+impl AliasConfig {
+    pub fn with_env(mut self) -> Self {
+        let get = |k: &str| env::var(k).ok().filter(|v| !v.is_empty());
+        self.custom = self.custom.or_else(|| {
+            get("CUSTOM_ALIASES_PATH")
+                .or_else(|| get("QUERY_ALIASES_PATH"))
+                .map(Into::into)
+        });
+        self.work_root = self
+            .work_root
+            .or_else(|| get("WORK_KB_SNAPSHOT_DIR").map(Into::into));
+        self.kb_version = self.kb_version.or_else(|| get("WORK_KB_VERSION"));
+        self
+    }
+    fn paths(&self) -> [Option<PathBuf>; 5] {
+        let file = |name: &str| self.directory.as_ref().map(|dir| dir.join(name));
+        [
+            file("aliases.json"),
+            file("work_aliases.json"),
+            self.custom.clone(),
+            file("foreign_aliases.json"),
+            self.work_root.as_ref().map(|p| p.join("CURRENT")),
+        ]
+    }
+}
+type Identity = (u64, i64, i64, u64);
+fn identity(m: &fs::Metadata) -> Identity {
+    (m.ino(), m.mtime(), m.mtime_nsec(), m.len())
+}
+type Fingerprints = [Option<Result<Identity, ErrorKind>>; 5];
+fn fingerprint(paths: &[Option<PathBuf>; 5]) -> Fingerprints {
+    paths.each_ref().map(|p| {
+        p.as_ref()
+            .map(|p| fs::metadata(p).map(|m| identity(&m)).map_err(|e| e.kind()))
+    })
+}
+fn read(path: Option<&Path>, builtin: &[u8]) -> Option<Vec<u8>> {
+    match path {
+        Some(p) => fs::read(p).ok(),
+        None => Some(builtin.to_vec()),
+    }
+}
+fn digest(parts: &[&[u8]]) -> String {
+    let mut state = Sha256::new();
+    for part in parts {
+        state.update((part.len() as u64).to_be_bytes());
+        state.update(part)
+    }
+    format!("{:x}", state.finalize())
+}
+pub struct QueryExpander {
+    config: AliasConfig,
+    current: ArcSwap<AliasSnapshot>,
+    previous: Mutex<Option<Fingerprints>>,
+}
+impl QueryExpander {
+    pub fn new(config: AliasConfig) -> Self {
+        let planner = Self {
+            config,
+            current: ArcSwap::from_pointee(AliasSnapshot::default()),
+            previous: Mutex::new(None),
+        };
+        planner.refresh();
+        planner
+    }
+    pub fn snapshot(&self) -> Arc<AliasSnapshot> {
+        self.current.load_full()
+    }
+    pub fn is_current(&self, snapshot: &AliasSnapshot) -> bool {
+        self.current.load().alias_version == snapshot.alias_version
+    }
+    pub fn plan(&self, query: &str, kinds: &[Kind]) -> Vec<Candidate> {
+        self.current.load().plan(query, kinds)
+    }
+    fn publish(&self, mut snapshot: AliasSnapshot) {
+        snapshot.alias_version = digest(&[
+            snapshot.query_digest.as_bytes(),
+            snapshot.foreign_digest.as_bytes(),
+            snapshot.index.digest.as_bytes(),
+        ]);
+        self.current.store(Arc::new(snapshot))
+    }
+    /// Also suitable for a SIGHUP handler's worker. Readers never wait for SQLite.
+    pub fn refresh(&self) {
+        self.refresh_with(|| {})
+    }
+    fn refresh_with(&self, after_load: impl FnOnce()) {
+        let mut previous = self.previous.lock().unwrap();
+        let paths = self.config.paths();
+        let stamp = fingerprint(&paths);
+        if previous.as_ref() == Some(&stamp) {
+            return;
+        }
+        let mut next = (*self.snapshot()).clone();
+        let changed = |i: usize| previous.as_ref().is_none_or(|old| old[i] != stamp[i]);
+        if changed(4) && !next.index.digest.is_empty() {
+            next.index = Arc::default();
+            self.publish(next.clone());
+        }
+        if (0..3).any(changed) {
+            if let (Some(a), Some(w)) = (
+                read(
+                    paths[0].as_deref(),
+                    include_bytes!("../../../../../app/aliases.json"),
+                ),
+                read(
+                    paths[1].as_deref(),
+                    include_bytes!("../../../../../app/work_aliases.json"),
+                ),
+            ) {
+                let load = |custom: Option<&[u8]>| {
+                    let aliases = QueryAliases::load(&a, &w, custom)?;
+                    Some((
+                        Arc::new(aliases),
+                        digest(&[&a, &w, custom.unwrap_or_default()]),
+                    ))
+                };
+                let candidate = match &paths[2] {
+                    Some(p) => fs::read(p).ok().and_then(|b| load(Some(&b))).or_else(|| {
+                        if previous.is_none() {
+                            load(None)
+                        } else {
+                            None
+                        }
+                    }),
+                    None => load(None),
+                };
+                if let Some((aliases, hash)) = candidate {
+                    next.aliases = aliases;
+                    next.query_digest = hash
+                }
+            }
+        }
+        if changed(3) {
+            if stamp[3] == Some(Err(ErrorKind::NotFound)) {
+                next.foreign = Arc::default();
+                next.foreign_digest.clear();
+            } else if let Some(bytes) = read(
+                paths[3].as_deref(),
+                include_bytes!("../../../../../app/foreign_aliases.json"),
+            ) {
+                if let Some(table) = ForeignAliases::load(&bytes) {
+                    next.foreign = Arc::new(table);
+                    next.foreign_digest = digest(&[&bytes]);
+                }
+            }
+        }
+        if changed(4) {
+            next.index = Arc::new(
+                self.config
+                    .work_root
+                    .as_ref()
+                    .and_then(|root| WorkIndex::load(root, self.config.kb_version.as_deref()))
+                    .unwrap_or_default(),
+            );
+        }
+        after_load();
+        if fingerprint(&paths) == stamp {
+            self.publish(next);
+            *previous = Some(stamp);
+        } else if let Some(old) = previous.as_mut() {
+            // Retry even if CURRENT was restored after immediate invalidation.
+            old[4] = None;
+        }
+    }
+    /// One weakly held worker per registration, exits after the owner is dropped.
+    pub fn start_polling(self: &Arc<Self>) -> thread::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(2));
+            let Some(planner) = weak.upgrade() else { break };
+            planner.refresh();
+        })
+    }
+}
