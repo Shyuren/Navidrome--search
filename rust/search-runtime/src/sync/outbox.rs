@@ -1,0 +1,359 @@
+use super::*;
+use sqlite::Db;
+use std::path::Path;
+
+pub struct Outbox {
+    db: Db,
+}
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub position: Position,
+    pub applied: u64,
+    pub visible: WireSeq,
+    pub digest: String,
+}
+/// The coordinator holds the publishing lease. verify must re-probe source,
+/// journal owner and binding, and on readback check reader lease, shadow and
+/// deletion edges against the supplied checkpoint.
+pub trait Coordinator {
+    fn recover(&mut self, stage: &StagedDelta) -> Result<Position>;
+    fn verify(&mut self, checkpoint: &Checkpoint, readback: bool) -> Result<()>;
+    fn apply(&mut self, canonical_frame: &[u8], digest: &str) -> Result<Receipt>;
+}
+fn json(t: &impl Serialize) -> Result<String> {
+    String::from_utf8(encode(t)?).map_err(|_| Error::Invalid)
+}
+fn parse<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
+    serde_json::from_str(s).map_err(|_| Error::Storage)
+}
+impl Outbox {
+    /// The path is reserved for a single owner and source, never the media DB.
+    pub fn open(path: &Path, baseline: &Checkpoint) -> Result<Self> {
+        let db = Db::open(path, false)?;
+        db.query("PRAGMA synchronous=FULL", &[])?;
+        let store = Self { db };
+        const SCHEMA: [&str; 4] = [
+            "CREATE TABLE IF NOT EXISTS checkpoint(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), body BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS outbox(
+                digest TEXT PRIMARY KEY, expected BLOB, candidate BLOB,
+                events BLOB, albums BLOB, state TEXT, receipt BLOB, frame BLOB, removed BLOB)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS one_pending ON outbox(state) WHERE state='pending'",
+            "CREATE TABLE IF NOT EXISTS fences(identity TEXT PRIMARY KEY,reason TEXT NOT NULL)",
+        ];
+        store.db.transaction(|| {
+            for sql in SCHEMA {
+                store.db.query(sql, &[])?;
+            }
+            store.db.query(
+                "INSERT OR IGNORE INTO checkpoint VALUES(1,?)",
+                &[&json(baseline)?],
+            )?;
+            if store.current()?.proof.scope != baseline.proof.scope {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        })?;
+        Ok(store)
+    }
+    pub fn current(&self) -> Result<Checkpoint> {
+        parse(
+            &self
+                .db
+                .one("SELECT body FROM checkpoint WHERE singleton=1")?,
+        )
+    }
+    pub fn fences(&self) -> Result<BTreeSet<Identity>> {
+        self.db
+            .query("SELECT identity FROM fences", &[])?
+            .iter()
+            .map(|r| parse(&r[0]))
+            .collect()
+    }
+    pub fn fenced(&self, identity: &Identity) -> Result<bool> {
+        Ok(!self
+            .db
+            .query(
+                "SELECT identity FROM fences WHERE identity=?",
+                &[&json(identity)?],
+            )?
+            .is_empty())
+    }
+    pub fn fence_count(&self) -> Result<usize> {
+        self.db
+            .one("SELECT count(*) FROM fences")?
+            .parse()
+            .map_err(|_| Error::Storage)
+    }
+    fn guard(&self, old: &Checkpoint) -> Result<()> {
+        if self.current()? != *old || old.frozen || old.disabled {
+            return Err(Error::Conflict);
+        }
+        if self
+            .db
+            .one("SELECT count(*) FROM outbox WHERE state='pending'")?
+            != "0"
+        {
+            return Err(Error::Pending);
+        }
+        Ok(())
+    }
+    fn fence(&self, id: &Identity, reason: &str) -> Result<()> {
+        self.db.query(
+            "INSERT OR IGNORE INTO fences VALUES(?,?)",
+            &[&json(id)?, reason],
+        )?;
+        Ok(())
+    }
+    fn freeze(
+        &self,
+        old: &Checkpoint,
+        reason: &str,
+        disabled: bool,
+        removed: &BTreeSet<Identity>,
+    ) -> Result<()> {
+        self.db.transaction(|| {
+            self.guard(old)?;
+            let mut cp = old.clone();
+            cp.frozen = true;
+            cp.disabled = disabled;
+            cp.reason = reason.into();
+            // Conservatively close the whole generation (including incoming and
+            // outgoing neighbours) before exposing a rebuild request.
+            if disabled && reason != "partial_library" {
+                for r in &old.rows {
+                    self.fence(&r.identity, reason)?
+                }
+            }
+            for id in removed {
+                self.fence(id, "removed")?
+            }
+            self.db
+                .query("UPDATE checkpoint SET body=?", &[&json(&cp)?])?;
+            Ok(())
+        })
+    }
+    pub fn poll(
+        &self,
+        old: &Checkpoint,
+        source: &mut impl Source,
+        policy: &Policy,
+        now: i64,
+    ) -> Result<StagedDelta> {
+        self.guard(old)?;
+        if !now
+            .checked_sub(old.last_full_inventory_at)
+            .is_some_and(|age| (0..INVENTORY_SECONDS).contains(&age))
+        {
+            return Err(Error::InventoryDue);
+        }
+        self.stage(old, policy, |scan, _| {
+            let s = source.scan(Some(old.lower()?))?;
+            *scan = s.scan.clone();
+            old.incremental(s, policy)
+        })
+    }
+    /// This independent entry always performs two full enumerations. The full
+    /// rows themselves cover every surviving upsert, including late arrivals.
+    pub fn inventory(
+        &self,
+        old: &Checkpoint,
+        source: &mut impl Source,
+        policy: &Policy,
+        now: i64,
+        approved: BTreeSet<Identity>,
+    ) -> Result<StagedDelta> {
+        self.guard(old)?;
+        self.stage(old, policy, |scan, removed| {
+            let pair = InventoryPair::read(source, policy)?;
+            *scan = pair.first.proof.scan.clone();
+            // Never fence caller-supplied IDs on a failed or oversized scan.
+            *removed = pair.removed(old)?;
+            if *removed != approved {
+                return Err(Error::Inventory);
+            }
+            old.full(pair, removed, now)
+        })
+    }
+    fn stage(
+        &self,
+        old: &Checkpoint,
+        policy: &Policy,
+        read: impl FnOnce(&mut String, &mut BTreeSet<Identity>) -> Result<Checkpoint>,
+    ) -> Result<StagedDelta> {
+        let mut removed = BTreeSet::new();
+        let mut scan = old.proof.scan.clone();
+        let mut albums = old
+            .rows
+            .iter()
+            .filter(|r| r.identity.kind == "album")
+            .map(|r| r.identity.id.clone())
+            .collect();
+        let result = (|| {
+            if old.policy_digest != digest(policy)? {
+                return Err(Error::Name);
+            }
+            let mut new = read(&mut scan, &mut removed)?;
+            let existing: BTreeSet<_> = old.rows.iter().map(|r| &r.identity).collect();
+            for r in &new.rows {
+                if !existing.contains(&r.identity) && self.fenced(&r.identity)? {
+                    return Err(Error::Conflict);
+                }
+            }
+            new.index()?;
+            let changed = old
+                .signatures
+                .keys()
+                .chain(new.signatures.keys())
+                .filter(|k| old.signatures.get(*k) != new.signatures.get(*k))
+                .cloned()
+                .collect();
+            albums = delta::affected(old, &new, &changed);
+            StagedDelta::build(old, new, removed.clone())
+        })();
+        let stage = match result {
+            Ok(s) => s,
+            Err(e) => {
+                let reason = match e {
+                    Error::Name => "isolation",
+                    Error::Scope => "scope",
+                    Error::Unauthorized => {
+                        self.freeze(old, "authorization", false, &BTreeSet::new())?;
+                        return Err(e);
+                    }
+                    Error::Forbidden => {
+                        self.freeze(old, "forbidden", true, &BTreeSet::new())?;
+                        return Err(e);
+                    }
+                    Error::Limit(reason) => reason,
+                    _ => return Err(e),
+                };
+                let disabled = matches!(reason, "isolation" | "scope" | "partial_library")
+                    || !removed.is_empty();
+                self.freeze(old, reason, disabled, &removed)?;
+                return Err(Error::CandidateRequired(Box::new(CandidateRequired {
+                    reason,
+                    scan,
+                    affected_albums: albums,
+                    disabled,
+                })));
+            }
+        };
+        self.db.transaction(|| {
+            self.guard(old)?;
+            for id in &stage.removed {
+                self.fence(id, "removed")?
+            }
+            self.db.query(
+                "INSERT OR REPLACE INTO outbox VALUES(?,?,?,?,?,'pending',NULL,?,?)",
+                &[
+                    &stage.digest,
+                    &json(old)?,
+                    &json(&stage.checkpoint)?,
+                    &json(&stage.events)?,
+                    &json(&stage.affected_albums)?,
+                    &stage.frame,
+                    &json(&stage.removed)?,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(stage)
+    }
+    pub fn pending(&self) -> Result<Option<StagedDelta>> {
+        let rows = self.db.query(
+            "SELECT digest, expected, candidate, events, albums, frame, removed
+             FROM outbox WHERE state='pending'",
+            &[],
+        )?;
+        let Some(r) = rows.first() else {
+            return Ok(None);
+        };
+        let old = self.current()?;
+        if r[1] != json(&old)? || old.disabled || old.frozen {
+            return Err(Error::Conflict);
+        }
+        let mut cp: Checkpoint = parse(&r[2])?;
+        cp.position = old.position.clone();
+        cp.index()?;
+        let mut s = StagedDelta::build(&old, cp, parse(&r[6])?)?;
+        let ids: BTreeSet<_> = s.checkpoint.rows.iter().map(|r| &r.identity).collect();
+        let removed: BTreeSet<_> = old
+            .rows
+            .iter()
+            .filter(|r| !ids.contains(&r.identity))
+            .map(|r| r.identity.clone())
+            .collect();
+        for id in &removed {
+            if !self.fenced(id)? {
+                return Err(Error::Conflict);
+            }
+        }
+        if removed != s.removed
+            || r[0] != s.digest
+            || r[2] != json(&s.checkpoint)?
+            || r[3] != json(&s.events)?
+            || r[4] != json(&s.affected_albums)?
+            || r[5] != s.frame
+        {
+            return Err(Error::Conflict);
+        }
+        // Replay the actual durable bytes, after comparing them with the rebuilt frame.
+        s.frame.clone_from(&r[5]);
+        Ok(Some(s))
+    }
+    pub fn dispatch(&self, coordinator: &mut impl Coordinator) -> Result<Checkpoint> {
+        self.db.transaction(|| {
+            let s = self.pending()?.ok_or(Error::Conflict)?;
+            match self.apply(coordinator, &s) {
+                Err(
+                    e @ (Error::Binding | Error::Scope | Error::Forbidden | Error::Unauthorized),
+                ) => {
+                    let mut cp = s.expected.clone();
+                    cp.frozen = true;
+                    cp.disabled = true;
+                    let reason = if e == Error::Binding {
+                        "binding"
+                    } else {
+                        "authorization"
+                    };
+                    cp.reason = reason.into();
+                    self.db
+                        .query("UPDATE checkpoint SET body=?", &[&json(&cp)?])?;
+                    Ok(Err(Error::CandidateRequired(Box::new(CandidateRequired {
+                        reason,
+                        scan: s.checkpoint.proof.scan,
+                        affected_albums: s.affected_albums,
+                        disabled: true,
+                    }))))
+                }
+                Ok(cp) => Ok(Ok(cp)),
+                Err(e) => Err(e),
+            }
+        })?
+    }
+    fn apply(&self, coordinator: &mut impl Coordinator, s: &StagedDelta) -> Result<Checkpoint> {
+        let current = coordinator.recover(s)?;
+        if current != s.expected.position && current != s.checkpoint.position {
+            return Err(Error::Conflict);
+        }
+        coordinator.verify(&s.expected, false)?;
+        let expected = Receipt {
+            position: s.checkpoint.position.clone(),
+            applied: s.events.len() as u64,
+            visible: s.checkpoint.position.wire()?,
+            digest: s.digest.clone(),
+        };
+        if !s.events.is_empty() && coordinator.apply(s.frame.as_bytes(), &s.digest)? != expected {
+            return Err(Error::Receipt);
+        }
+        coordinator.verify(&s.checkpoint, true)?;
+        self.db.query(
+            "UPDATE outbox SET state='done',receipt=? WHERE digest=? AND state='pending'",
+            &[&json(&expected)?, &s.digest],
+        )?;
+        self.db
+            .query("UPDATE checkpoint SET body=?", &[&json(&s.checkpoint)?])?;
+        Ok(s.checkpoint.clone())
+    }
+}

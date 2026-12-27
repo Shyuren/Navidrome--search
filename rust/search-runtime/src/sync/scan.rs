@@ -1,0 +1,439 @@
+use super::*;
+use sqlite::Db;
+use std::{
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[derive(PartialEq, Eq, Clone)]
+pub struct Page {
+    pub total: usize,
+    pub rows: Vec<Record>,
+}
+pub enum Response {
+    Page(Page),
+    RetryAfter(Duration),
+}
+/// Transport authenticates if needed, checks the instance and parses folders
+/// and X-Total-Count strictly. 401/403 map to Unauthorized/Forbidden.
+pub trait Api {
+    fn probe(&mut self, deadline: Instant) -> Result<(Scope, String)>;
+    /// GET kind?_sort=updated_at&_order=DESC&_start=start&_end=end
+    fn descending(
+        &mut self,
+        kind: Kind,
+        start: usize,
+        end: usize,
+        deadline: Instant,
+    ) -> Result<Response>;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d)
+    }
+}
+pub struct ApiSource<A> {
+    pub api: A,
+    pub page_size: usize,
+}
+struct Requests<'a, A> {
+    api: &'a mut A,
+    next: Instant,
+    deadline: Instant,
+    pages: usize,
+}
+impl<A: Api> Requests<'_, A> {
+    fn wait(&mut self) -> Result<()> {
+        if self.next >= self.deadline {
+            return Err(Error::Deadline);
+        }
+        self.api
+            .sleep(self.next.saturating_duration_since(self.api.now()));
+        let now = self.api.now();
+        if now >= self.deadline {
+            return Err(Error::Deadline);
+        }
+        self.next = now + Duration::from_secs(1);
+        Ok(())
+    }
+    fn page(&mut self, k: Kind, start: usize, size: usize) -> Result<Page> {
+        loop {
+            self.pages += 1;
+            if self.pages > 20 {
+                return Err(Error::Deadline);
+            }
+            self.wait()?;
+            let reply = self.api.descending(k, start, start + size, self.deadline)?;
+            if self.api.now() >= self.deadline {
+                return Err(Error::Deadline);
+            }
+            match reply {
+                Response::Page(p) => return Ok(p),
+                Response::RetryAfter(d) => {
+                    if d >= self.deadline.saturating_duration_since(self.api.now()) {
+                        return Err(Error::Deadline);
+                    }
+                    self.next = self.next.max(self.api.now() + d)
+                }
+            }
+        }
+    }
+}
+impl<A: Api> Source for ApiSource<A> {
+    fn scan(&mut self, lower: Option<i64>) -> Result<Scan> {
+        let size = self.page_size;
+        if !(250..=500).contains(&size) {
+            return Err(Error::Invalid);
+        }
+        let next = self.api.now();
+        let deadline = next + Duration::from_secs(60);
+        let mut req = Requests {
+            api: &mut self.api,
+            next,
+            deadline,
+            pages: 0,
+        };
+        req.wait()?;
+        let (before, scan) = req.api.probe(deadline)?;
+        if before.source_kind != SourceKind::Api {
+            return Err(Error::Drift);
+        }
+        before.validate()?;
+        let mut rows = vec![];
+        let mut counts = Counts::default();
+        for (k, count) in [
+            (Kind::Song, &mut counts.song),
+            (Kind::Album, &mut counts.album),
+            (Kind::Artist, &mut counts.artist),
+        ] {
+            let mut pages = vec![];
+            let mut seen = BTreeSet::new();
+            let mut previous = i64::MAX;
+            loop {
+                let start = pages.len() * size;
+                let p = req.page(k, start, size)?;
+                if start == 0 {
+                    *count = p.total
+                }
+                if *count != p.total || p.rows.len() != size.min(p.total.saturating_sub(start)) {
+                    return Err(Error::Drift);
+                }
+                for r in &p.rows {
+                    if r.doc.key.kind != k
+                        || r.doc.key.id.is_empty()
+                        || !before.libraries.contains(&r.doc.library)
+                        || !seen.insert(r.doc.key.id.clone())
+                        || r.updated_at > previous
+                    {
+                        return Err(Error::Drift);
+                    }
+                    previous = r.updated_at;
+                    if lower.is_none_or(|lo| previous >= lo) {
+                        rows.push(r.clone())
+                    }
+                }
+                pages.push(p);
+                if start + size >= *count || lower.is_some_and(|lo| previous < lo) {
+                    break;
+                }
+            }
+            if pages.len() > 1 {
+                for (i, p) in pages.into_iter().enumerate() {
+                    if req.page(k, i * size, size)? != p {
+                        return Err(Error::Drift);
+                    }
+                }
+            }
+        }
+        req.wait()?;
+        let (after, end) = req.api.probe(deadline)?;
+        if req.api.now() >= deadline {
+            return Err(Error::Deadline);
+        }
+        if before != after {
+            return Err(Error::Scope);
+        }
+        if end != scan {
+            return Err(Error::Drift);
+        }
+        Ok(Scan {
+            before,
+            after,
+            scan,
+            rows,
+            complete: true,
+            stable: true,
+            authoritative_counts: counts,
+        })
+    }
+}
+
+// Gregorian civil date to days relative to 1970-01-01 (March-based years).
+fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    365 * y + y.div_euclid(4) - y.div_euclid(100)
+        + y.div_euclid(400)
+        + (153 * ((m + 9) % 12) + 2) / 5
+        + d
+        - 719469
+}
+fn number(s: &str) -> Result<i64> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Invalid);
+    }
+    s.parse().map_err(|_| Error::Invalid)
+}
+pub fn timestamp(s: &str) -> Result<i64> {
+    if !s.is_ascii()
+        || s.len() < 19
+        || &s[4..5] != "-"
+        || &s[7..8] != "-"
+        || !matches!(&s[10..11], "T" | " ")
+        || &s[13..14] != ":"
+        || &s[16..17] != ":"
+    {
+        return Err(Error::Invalid);
+    }
+    let (y, m, d, h, min, sec) = (
+        number(&s[..4])?,
+        number(&s[5..7])?,
+        number(&s[8..10])?,
+        number(&s[11..13])?,
+        number(&s[14..16])?,
+        number(&s[17..19])?,
+    );
+    if !(1..=12).contains(&m)
+        || d == 0
+        || days(y, m, d) >= days(y + m / 12, m % 12 + 1, 1)
+        || h >= 24
+        || min >= 60
+        || sec >= 60
+    {
+        return Err(Error::Invalid);
+    }
+    let mut tail = &s[19..];
+    let mut ns = 0;
+    if let Some(frac) = tail.strip_prefix('.') {
+        let n = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&n) {
+            return Err(Error::Invalid);
+        }
+        ns = number(&frac[..n])? * 10i64.pow(9 - n as u32);
+        tail = &frac[n..];
+    }
+    let offset = match tail {
+        "" | "Z" => 0,
+        v if v.len() == 6 && v.starts_with(['+', '-']) && &v[3..4] == ":" => {
+            let (h, m) = (number(&v[1..3])?, number(&v[4..])?);
+            if h > 23 || m > 59 {
+                return Err(Error::Invalid);
+            }
+            (h * 3600 + m * 60) * if v.starts_with('-') { -1 } else { 1 }
+        }
+        _ => return Err(Error::Invalid),
+    };
+    (days(y, m, d) * 86400 + h * 3600 + min * 60 + sec - offset)
+        .checked_mul(SECOND)
+        .and_then(|n| n.checked_add(ns))
+        .ok_or(Error::Invalid)
+}
+fn lower_text(ns: i64, sep: char) -> String {
+    let t = ns.div_euclid(SECOND);
+    let date = t.div_euclid(86400);
+    let mut y = 1970 + date.div_euclid(365);
+    while days(y, 1, 1) > date {
+        y -= 1
+    }
+    while days(y + 1, 1, 1) <= date {
+        y += 1
+    }
+    let m = (1..=12).rev().find(|m| days(y, *m, 1) <= date).unwrap_or(1);
+    format!(
+        "{y:04}-{m:02}-{:02}{sep}{:02}:{:02}:{:02}",
+        date - days(y, m, 1) + 1,
+        t.div_euclid(3600).rem_euclid(24),
+        t.div_euclid(60).rem_euclid(60),
+        t.rem_euclid(60)
+    )
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+struct Marker(Vec<(u64, u64, u64, i64, i64)>);
+fn marker(path: &Path) -> Result<Marker> {
+    let mut marks = vec![];
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let m = std::fs::symlink_metadata(p).map_err(|_| Error::Drift)?;
+        if !m.is_file() {
+            return Err(Error::Drift);
+        }
+        // SQLite readers can update SHM read marks.
+        marks.push(if suffix == "-shm" {
+            (m.dev(), m.ino(), 0, 0, 0)
+        } else {
+            (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+        });
+    }
+    Ok(Marker(marks))
+}
+/// Read-only metadata projection supplied by the deployment. Each physical
+/// ID must resolve to all of its independently verified library memberships.
+pub trait WalProjection {
+    fn probe(&mut self) -> Result<Scope>;
+    fn records(&mut self, kind: Kind, id: &str, updated_at: i64) -> Result<Vec<Record>>;
+}
+pub struct WalSource<P> {
+    pub path: PathBuf,
+    pub projection: P,
+    pub page_size: usize,
+}
+fn check_index(db: &Db, table: &str) -> Result<()> {
+    for index in db.query(&format!("PRAGMA index_list({table})"), &[])? {
+        if index[4] != "0" {
+            continue;
+        }
+        let name = index[1].replace('"', "\"\"");
+        let cols = db.query(&format!("PRAGMA index_info(\"{name}\")"), &[])?;
+        if cols.len() >= 2 && cols[0][2] == "updated_at" && cols[1][2] == "id" {
+            return Ok(());
+        }
+    }
+    Err(Error::Invalid)
+}
+impl<P: WalProjection> Source for WalSource<P> {
+    fn scan(&mut self, lower: Option<i64>) -> Result<Scan> {
+        if !(500..=2000).contains(&self.page_size) {
+            return Err(Error::Invalid);
+        }
+        let path = self.path.canonicalize().map_err(|_| Error::Storage)?;
+        let mark = marker(&path)?;
+        let db = Db::open(&path, true)?;
+        let version = db.one("PRAGMA data_version")?;
+        let check = || {
+            if marker(&path)? != mark || db.one("PRAGMA data_version")? != version {
+                return Err(Error::Drift);
+            }
+            Ok(())
+        };
+        let mut before = self.projection.probe()?;
+        let file_id = Some((mark.0[0].0, mark.0[0].1));
+        before.db_identity = file_id;
+        before.validate()?;
+        let props = db.query(
+            "SELECT key,value FROM property
+             WHERE key IN ('InstanceUUID','IDGeneration') ORDER BY key",
+            &[],
+        )?;
+        let libs = db
+            .query("SELECT id FROM library ORDER BY id", &[])?
+            .into_iter()
+            .map(|mut r| r.remove(0))
+            .collect::<BTreeSet<_>>();
+        if before.source_kind != SourceKind::Db
+            || before.db_file.as_deref() != path.to_str()
+            || libs != before.libraries
+            || props.len() != 2
+            || props[0][1] != before.id_generation
+            || props[1][1] != before.instance_uuid
+        {
+            return Err(Error::Scope);
+        }
+        let mut counts = Counts::default();
+        let mut rows = vec![];
+        for (table, k, count) in [
+            ("media_file", Kind::Song, &mut counts.song),
+            ("album", Kind::Album, &mut counts.album),
+            ("artist", Kind::Artist, &mut counts.artist),
+        ] {
+            check_index(&db, table)?;
+            *count = db
+                .one(&format!("SELECT count(*) FROM {table}"))?
+                .parse()
+                .map_err(|_| Error::Storage)?;
+            if *count == 0 {
+                continue;
+            }
+            let missing = format!(
+                "SELECT 1 FROM {table}
+                WHERE updated_at IS NULL OR id IS NULL OR id='' LIMIT 1"
+            );
+            if !db.query(&missing, &[])?.is_empty() {
+                return Err(Error::Invalid);
+            }
+            let bounds = db.query(
+                &format!("SELECT min(updated_at),max(updated_at) FROM {table}"),
+                &[],
+            )?;
+            let upper = &bounds[0][1];
+            timestamp(upper)?;
+            let sep = upper.as_bytes()[10];
+            let first = &bounds[0][0];
+            timestamp(first)?;
+            if first.as_bytes()[10] != sep {
+                return Err(Error::Invalid);
+            }
+            let mut cursor = lower
+                .map(|lo| lower_text(lo, sep as char))
+                .unwrap_or_default();
+            let mut id = String::new();
+            let mut seen = BTreeSet::new();
+            let sql = format!(
+                "SELECT updated_at,id FROM {table}
+                WHERE (updated_at,id)>(?,?) AND updated_at<=? ORDER BY updated_at,id LIMIT ?"
+            );
+            let size = self.page_size.to_string();
+            loop {
+                let page = db.query(&sql, &[&cursor, &id, upper, &size])?;
+                check()?;
+                for r in &page {
+                    cursor.clone_from(&r[0]);
+                    id.clone_from(&r[1]);
+                    let stamp = timestamp(&cursor)?;
+                    if cursor.as_bytes()[10] != sep || !seen.insert(id.clone()) {
+                        return Err(Error::Drift);
+                    }
+                    if lower.is_some_and(|lo| stamp < lo) {
+                        continue;
+                    }
+                    let records = self.projection.records(k, &id, stamp)?;
+                    if records.is_empty()
+                        || records.iter().any(|r| {
+                            r.updated_at != stamp || r.doc.key.kind != k || r.doc.key.id != id
+                        })
+                    {
+                        return Err(Error::Drift);
+                    }
+                    rows.extend(records);
+                    if lower.is_some() && rows.len() > MAX_CLOSURE {
+                        return Err(Error::Limit("closure"));
+                    }
+                }
+                check()?;
+                if page.len() < self.page_size {
+                    break;
+                }
+            }
+            if lower.is_none() && seen.len() != *count {
+                return Err(Error::Inventory);
+            }
+        }
+        let mut after = self.projection.probe()?;
+        after.db_identity = file_id;
+        check()?;
+        if after != before {
+            return Err(Error::Scope);
+        }
+        Ok(Scan {
+            before,
+            after,
+            complete: true,
+            stable: true,
+            authoritative_counts: counts,
+            scan: digest(&mark)?,
+            rows,
+        })
+    }
+}

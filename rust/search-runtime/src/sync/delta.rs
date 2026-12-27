@@ -1,0 +1,263 @@
+use super::*;
+use wire::{Delta, Event, Message, Op};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedDelta {
+    pub expected: Checkpoint,
+    pub checkpoint: Checkpoint,
+    /// Local sequence numbers. frame contains their checked v1 conversion.
+    pub events: Vec<Event>,
+    pub affected_albums: BTreeSet<String>,
+    pub digest: String,
+    pub frame: String,
+    pub removed: BTreeSet<Identity>,
+}
+fn grouped(rows: &[Member]) -> BTreeMap<String, Vec<Doc>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for row in rows {
+        if let Some(d) = &row.public {
+            groups
+                .entry(row.identity.key())
+                .or_default()
+                .push(d.clone())
+        }
+    }
+    groups
+}
+impl Checkpoint {
+    pub(super) fn index(&mut self) -> Result<()> {
+        self.signatures.clear();
+        self.dependencies.clear();
+        for (k, docs) in grouped(&self.rows) {
+            let links = docs
+                .iter()
+                .flat_map(|d| &d.edges)
+                .map(|e| format!("{}:{}", isolation::kind(e.to.kind), e.to.id))
+                .collect();
+            self.dependencies.insert(k.clone(), links);
+            self.signatures.insert(k, digest(&docs)?);
+        }
+        Ok(())
+    }
+    pub(super) fn incremental(&self, s: Scan, policy: &Policy) -> Result<Self> {
+        s.verify()?;
+        if s.before != self.proof.scope {
+            return Err(Error::Scope);
+        }
+        if s.rows.len() > MAX_CLOSURE {
+            return Err(Error::Limit("closure"));
+        }
+        let mut merged: BTreeMap<_, _> = self
+            .rows
+            .iter()
+            .map(|r| (r.identity.slot(), r.clone()))
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut new = self.clone();
+        for row in s.rows {
+            if row.updated_at < self.lower()? {
+                continue;
+            }
+            new.updated_at = new.updated_at.max(row.updated_at);
+            let r = policy.member(&s.before.source_key, row)?;
+            let slot = r.identity.slot();
+            if !seen.insert(slot.clone()) {
+                return Err(Error::Drift);
+            }
+            if let Some(old) = merged.get(&slot) {
+                if old.identity != r.identity || old.state != r.state || old.manual != r.manual {
+                    return Err(Error::Name);
+                }
+                if old.updated_at > r.updated_at {
+                    return Err(Error::Drift);
+                }
+            } else if r.state != isolation::State::V {
+                return Err(Error::Name);
+            }
+            merged.insert(slot, r);
+        }
+        new.rows = merged.into_values().collect();
+        new.rows.sort_by(|a, b| a.identity.cmp(&b.identity));
+        isolation::project(&mut new.rows, policy, true)?;
+        new.proof = proof(s.before, s.authoritative_counts, s.scan, &new.rows)?;
+        Ok(new)
+    }
+    pub(super) fn lower(&self) -> Result<i64> {
+        self.updated_at
+            .checked_sub(LOOKBACK_SECONDS * SECOND)
+            .ok_or(Error::Invalid)
+    }
+    pub(super) fn full(
+        &self,
+        pair: InventoryPair,
+        approved: &BTreeSet<Identity>,
+        now: i64,
+    ) -> Result<Self> {
+        let inv = pair.first;
+        let old: BTreeMap<_, _> = self.rows.iter().map(|r| (r.identity.slot(), r)).collect();
+        let removed_keys: BTreeSet<_> = approved.iter().map(Identity::key).collect();
+        for r in &inv.rows {
+            if removed_keys.contains(&r.identity.key()) {
+                return Err(Error::Limit("partial_library"));
+            }
+            if let Some(prev) = old.get(&r.identity.slot()) {
+                if r.state != prev.state || r.manual != prev.manual || r.identity != prev.identity {
+                    return Err(Error::Name);
+                }
+            } else if r.state != isolation::State::V {
+                return Err(Error::Name);
+            }
+        }
+        let mut new = self.clone();
+        new.rows = inv.rows;
+        new.proof = inv.proof;
+        new.last_full_inventory_at = now;
+        new.updated_at = self.updated_at.max(
+            new.rows
+                .iter()
+                .map(|r| r.updated_at)
+                .max()
+                .unwrap_or(self.updated_at),
+        );
+        if !approved.is_empty() {
+            new.deletion_epoch =
+                DeletionEpoch(self.deletion_epoch.0.checked_add(1).ok_or(Error::Invalid)?)
+        }
+        Ok(new)
+    }
+}
+
+pub(super) fn affected(
+    old: &Checkpoint,
+    new: &Checkpoint,
+    changed: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut albums = BTreeSet::new();
+    for graph in [&old.dependencies, &new.dependencies] {
+        for (k, links) in graph {
+            if changed.contains(k) || !links.is_disjoint(changed) {
+                for key in std::iter::once(k).chain(links) {
+                    if let Some(id) = key.strip_prefix("album:") {
+                        albums.insert(id.into());
+                    }
+                }
+            }
+        }
+    }
+    albums
+}
+
+#[derive(Serialize)]
+struct Body<'a> {
+    gen: &'a str,
+    rev: u64,
+    from: u64,
+    events: &'a [Event],
+}
+fn limit(n: usize, max: usize, reason: &'static str) -> Result<()> {
+    if n > max {
+        return Err(Error::Limit(reason));
+    }
+    Ok(())
+}
+fn frame(old: &Position, events: &[Event], digest: &str) -> Result<String> {
+    if events.is_empty() {
+        return Ok(String::new());
+    }
+    limit(events.len(), MAX_EVENTS, "events")?;
+    limit(encode(&events)?.len(), MAX_FRAME - 2048, "event_bytes")?;
+    let mut events = events.to_vec();
+    for e in &mut events {
+        e.seq = e.seq.checked_add(1).ok_or(Error::Invalid)?
+    }
+    let from = events[0].seq;
+    let rev = old.physical_rev.0;
+    limit(
+        encode(&Body {
+            gen: &old.generation,
+            rev,
+            from,
+            events: &events,
+        })?
+        .len(),
+        MAX_FRAME - 256,
+        "body_bytes",
+    )?;
+    let msg = Message::Delta(Delta {
+        v: 1,
+        rid: digest[..32].into(),
+        budget_ms: 5000,
+        gen: old.generation.clone(),
+        rev,
+        from,
+        events,
+    });
+    let raw = msg.encode().map_err(|_| Error::Invalid)?;
+    limit(raw.len(), MAX_FRAME, "frame_bytes")?;
+    String::from_utf8(raw).map_err(|_| Error::Invalid)
+}
+impl StagedDelta {
+    pub(super) fn build(
+        old: &Checkpoint,
+        mut new: Checkpoint,
+        removed: BTreeSet<Identity>,
+    ) -> Result<Self> {
+        let changed: BTreeSet<_> = old
+            .signatures
+            .keys()
+            .chain(new.signatures.keys())
+            .filter(|k| old.signatures.get(*k) != new.signatures.get(*k))
+            .cloned()
+            .collect();
+        let affected_albums = affected(old, &new, &changed);
+        let mut groups = grouped(&new.rows);
+        let mut previous = grouped(&old.rows);
+        let mut events = vec![];
+        let pos = &mut new.position;
+        for k in changed {
+            let (key, op, doc) = if let Some(docs) = groups.remove(&k) {
+                limit(docs.len(), MAX_DOCS, "key_docs")?;
+                (docs[0].key.clone(), Op::Put, Some(docs))
+            } else {
+                let docs = previous.remove(&k).ok_or(Error::Invalid)?;
+                if docs.iter().any(|d| !removed.contains(&Identity::of(d))) {
+                    return Err(Error::Inventory);
+                }
+                (docs[0].key.clone(), Op::Delete, None)
+            };
+            pos.seq = pos.seq.checked_add(1).ok_or(Error::Invalid)?;
+            pos.wire()?;
+            events.push(Event {
+                seq: pos.seq as u64,
+                key,
+                op,
+                doc,
+            });
+        }
+        if !events.is_empty() {
+            pos.logical_rev =
+                LogicalRevision(pos.logical_rev.0.checked_add(1).ok_or(Error::Invalid)?);
+            pos.physical_rev =
+                PhysicalRevision(pos.physical_rev.0.checked_add(1).ok_or(Error::Invalid)?);
+        }
+        let digest = digest(&(old, &new, &events, &affected_albums))?;
+        let frame = frame(&old.position, &events, &digest)?;
+        Ok(Self {
+            expected: old.clone(),
+            checkpoint: new,
+            events,
+            affected_albums,
+            digest,
+            frame,
+            removed,
+        })
+    }
+}
+
+#[test]
+fn byte_reserves() {
+    for cap in [MAX_FRAME - 2048, MAX_FRAME - 256, MAX_FRAME] {
+        assert!(limit(cap, cap, "bytes").is_ok());
+        assert_eq!(limit(cap + 1, cap, "bytes"), Err(Error::Limit("bytes")));
+    }
+}

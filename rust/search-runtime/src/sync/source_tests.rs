@@ -1,0 +1,223 @@
+use super::*;
+pub(super) struct Pages {
+    now: Instant,
+    rows: Vec<Record>,
+    calls: usize,
+    fault: &'static str,
+}
+impl Api for Pages {
+    fn now(&self) -> Instant {
+        self.now
+    }
+    fn sleep(&mut self, d: Duration) {
+        self.now += d
+    }
+    fn probe(&mut self, _: Instant) -> Result<(Scope, String)> {
+        Ok((scope(), "raw".into()))
+    }
+    fn descending(&mut self, k: Kind, start: usize, end: usize, _: Instant) -> Result<Response> {
+        self.calls += 1;
+        match self.fault {
+            "401" => return Err(Error::Unauthorized),
+            "403" => return Err(Error::Forbidden),
+            "429" if self.calls == 1 => return Ok(Response::RetryAfter(Duration::from_secs(3))),
+            "timeout" => return Ok(Response::RetryAfter(Duration::from_secs(60))),
+            _ => (),
+        }
+        let all = if k == Kind::Song {
+            self.rows.as_slice()
+        } else {
+            &[]
+        };
+        let mut rows = all[start..end.min(all.len())].to_vec();
+        if self.calls == 4 && self.fault == "drift" {
+            rows[0].copies.push("changed".into())
+        }
+        Ok(Response::Page(Page {
+            total: all.len(),
+            rows,
+        }))
+    }
+}
+pub(super) fn pages(fault: &'static str) -> ApiSource<Pages> {
+    ApiSource {
+        api: Pages {
+            now: Instant::now(),
+            rows: (0..502).map(|i| row(Kind::Song, &i.to_string())).collect(),
+            calls: 0,
+            fault,
+        },
+        page_size: 250,
+    }
+}
+#[test]
+fn api_pages_and_deadline() {
+    let mut s = pages("429");
+    let t = s.api.now;
+    assert_eq!(s.scan(Some(1000 * SECOND)).unwrap().rows.len(), 502);
+    assert_eq!(s.api.calls, 9);
+    assert!(s.api.now - t >= Duration::from_secs(12));
+    let mut s = pages("drift");
+    assert!(matches!(s.scan(None), Err(Error::Drift)));
+    let mut s = pages("");
+    s.api.rows[250] = s.api.rows[249].clone();
+    assert!(matches!(s.scan(None), Err(Error::Drift)));
+    let mut s = pages("");
+    s.api.rows[251].updated_at += 1;
+    assert!(matches!(s.scan(None), Err(Error::Drift)));
+    assert!(matches!(pages("timeout").scan(None), Err(Error::Deadline)));
+    for fault in ["401", "403"] {
+        let p = policy();
+        let (cp, db) = setup(&mut Fake(vec![row(Kind::Song, "s")]), &p);
+        assert!(db.poll(&cp, &mut pages(fault), &p, 0).is_err());
+        let current = db.current().unwrap();
+        assert!(current.frozen);
+        assert_eq!(current.disabled, fault == "403");
+    }
+}
+struct Change(Fake, Fake);
+impl Source for Change {
+    fn scan(&mut self, lo: Option<i64>) -> Result<Scan> {
+        std::mem::swap(&mut self.0, &mut self.1);
+        self.0.scan(lo)
+    }
+}
+#[test]
+fn inventories_require_exact_scope_and_ids() {
+    let p = policy();
+    let a = row(Kind::Song, "a");
+    let b = row(Kind::Song, "b");
+    let mut src = Fake(vec![a.clone(), b.clone()]);
+    let (cp, db) = setup(&mut src, &p);
+    for t in [-1, INVENTORY_SECONDS] {
+        assert_eq!(db.poll(&cp, &mut src, &p, t), Err(Error::InventoryDue))
+    }
+    let mut change = Change(Fake(vec![a.clone()]), Fake(vec![b.clone()]));
+    let approved = BTreeSet::from([Identity::of(&a.doc)]);
+    assert_eq!(
+        db.inventory(&cp, &mut change, &p, 10, approved.clone()),
+        Err(Error::Inventory)
+    );
+    src.0.pop();
+    assert_eq!(
+        db.inventory(&cp, &mut src, &p, 10, approved),
+        Err(Error::Inventory)
+    );
+    assert_eq!(db.current().unwrap(), cp);
+    assert!(db.fences().unwrap().is_empty());
+    let mut other = a.clone();
+    other.doc.library = "2".into();
+    let mut z = b.clone();
+    z.doc.library = "2".into();
+    let mut src = Fake(vec![a.clone(), other, b, z]);
+    let (cp, db) = setup(&mut src, &p);
+    src.0.remove(0);
+    assert!(
+        matches!(db.inventory(&cp,&mut src,&p,10,BTreeSet::from([Identity::of(&a.doc)])),Err(Error::CandidateRequired(c)) if c.reason=="partial_library")
+    );
+    assert!(db.pending().unwrap().is_none())
+}
+#[test]
+fn dangling_and_hidden() {
+    let p = policy();
+    let mut a = row(Kind::Song, "s");
+    a.doc.edges.push(edge(Kind::Album, "a"));
+    let b = row(Kind::Album, "a");
+    let mut src = Fake(vec![a, b.clone()]);
+    let (cp, db) = setup(&mut src, &p);
+    src.0.pop();
+    assert_eq!(
+        db.inventory(&cp, &mut src, &p, 1, BTreeSet::from([Identity::of(&b.doc)])),
+        Err(Error::Closure)
+    );
+    src.0.push(b);
+    src.0[0].doc.name = "X\u{92}Y".into();
+    assert!(matches!(db.poll(&cp,&mut src,&p,1),Err(Error::CandidateRequired(c)) if c.disabled));
+    assert_eq!(db.fences().unwrap().len(), 2);
+    let (cp, db) = setup(&mut src, &p);
+    let hidden = Identity::of(&src.0.remove(0).doc);
+    let stage = db
+        .inventory(&cp, &mut src, &p, 1, BTreeSet::from([hidden.clone()]))
+        .unwrap();
+    assert!(stage.events.is_empty());
+    assert_eq!(stage.checkpoint.position, cp.position);
+    assert!(db.fences().unwrap().contains(&hidden));
+}
+#[test]
+fn nanos_and_offsets() {
+    assert_eq!(timestamp("1970-01-01T00:00:00Z"), Ok(0));
+    assert_eq!(
+        timestamp("1970-01-01 01:00:00.123456789+01:00"),
+        Ok(123456789)
+    );
+    assert_eq!(timestamp("2000-02-29 00:00:00"), Ok(951782400 * SECOND));
+    for s in ["2001-02-29 00:00:00", "1970-01-01T00:00:00.1234567890Z", ""] {
+        assert_eq!(timestamp(s), Err(Error::Invalid))
+    }
+}
+
+#[test]
+fn rejected_name_shapes_and_policy_drift() {
+    let mut track = row(Kind::Song, "s");
+    let mut p = policy();
+    let mut source = Fake(vec![track.clone()]);
+    let (cp, db) = setup(&mut source, &p);
+    p.version = "next".into();
+    assert!(matches!(db.poll(&cp,&mut source,&p,1),Err(Error::CandidateRequired(c)) if c.disabled));
+    for invalid in [
+        "\u{92} title",
+        "A\u{92}\u{92}B",
+        "A\u{8d}B",
+        "A\x10\x10B",
+        "A \u{90}B",
+        "\u{92}",
+    ] {
+        track.doc.name = invalid.into();
+        assert_eq!(p.member("api", track.clone()), Err(Error::Name));
+    }
+}
+
+#[test]
+fn m6_requires_exact_manual_and_native_sets() {
+    let mut tracks = vec![
+        row(Kind::Artist, "ar"),
+        row(Kind::Song, "a"),
+        row(Kind::Song, "b"),
+    ];
+    tracks[0].doc.name = " ".into();
+    tracks[1].doc.name = "Example secret:abcdef".into();
+    tracks[2].doc.name = "Example secret:ghijkl".into();
+    let mut m = isolation::M6 {
+        decision: "A_modified_offline_only".into(),
+        songs: BTreeMap::new(),
+        artists: BTreeMap::new(),
+        native_d_keys: BTreeSet::new(),
+    };
+    for r in &tracks {
+        let id = Identity::of(&r.doc);
+        let key = format!("api|1|{}|{}", id.kind, id.id);
+        let map = if id.kind == "song" {
+            &mut m.songs
+        } else {
+            &mut m.artists
+        };
+        map.insert(
+            hash(key.as_bytes()),
+            hash(format!("{key}|{}", r.doc.name).as_bytes()),
+        );
+    }
+    for i in 0..5 {
+        let mut d = row(Kind::Song, &i.to_string());
+        d.doc.name = "\u{92}Hidden".into();
+        m.native_d_keys.insert(Identity::of(&d.doc));
+        tracks.push(d);
+    }
+    tracks.push(row(Kind::Song, "normal"));
+    let mut p = policy();
+    p.m6 = Some(m);
+    let mut src = Fake(tracks);
+    let (cp, db) = setup(&mut src, &p);
+    assert_eq!(cp.signatures.len(), 1);
+    src.0[1].doc.name = "Example secret:mnopqr".into();
+    assert!(matches!(db.poll(&cp,&mut src,&p,1),Err(Error::CandidateRequired(c)) if c.disabled));
+}

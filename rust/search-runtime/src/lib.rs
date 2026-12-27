@@ -184,3 +184,6 @@ mod tests {
 
 pub mod knowledge;
 pub mod session;
+
+pub mod isolation;
+pub mod sync;
