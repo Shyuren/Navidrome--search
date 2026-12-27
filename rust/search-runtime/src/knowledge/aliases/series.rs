@@ -12,6 +12,14 @@ static SERIES: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
     }
     map
 });
+// Python str.isalnum uses letters and numbers. Rust also admits some marks.
+// Generate alternating inclusive starts and exclusive ends with Python 3.11:
+// print([i for i in range(1, 0x110000) if chr(i).isalnum() != chr(i-1).isalnum()])
+fn python_alnum(c: char) -> bool {
+    static BOUNDS: LazyLock<Vec<u32>> =
+        LazyLock::new(|| serde_json::from_str(include_str!("isalnum.json")).unwrap());
+    BOUNDS.partition_point(|&bound| bound <= c as u32) % 2 == 1
+}
 pub fn work_queries(query: &str) -> Vec<String> {
     let k = key(query);
     let mut names = SERIES.get(&k).cloned().unwrap_or_default();
@@ -27,7 +35,7 @@ pub fn work_queries(query: &str) -> Vec<String> {
                 rest.trim_start()
             };
             if (2..=80).contains(&suffix.chars().count())
-                && suffix.chars().all(|c| c == ' ' || c.is_alphanumeric())
+                && suffix.chars().all(|c| c == ' ' || python_alnum(c))
             {
                 let upper = suffix.to_uppercase();
                 names.extend(

@@ -21,7 +21,10 @@ use std::{
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -34,6 +37,7 @@ pub struct AliasSnapshot {
     aliases: Arc<QueryAliases>,
     foreign: Arc<ForeignAliases>,
     index: Arc<WorkIndex>,
+    work_stamp: Option<Result<Identity, ErrorKind>>,
     query_digest: String,
     foreign_digest: String,
     pub alias_version: String,
@@ -133,11 +137,13 @@ fn identity(m: &fs::Metadata) -> Identity {
     (m.ino(), m.mtime(), m.mtime_nsec(), m.len())
 }
 type Fingerprints = [Option<Result<Identity, ErrorKind>>; 5];
+fn file_stamp(path: &Path) -> Result<Identity, ErrorKind> {
+    fs::metadata(path)
+        .map(|m| identity(&m))
+        .map_err(|e| e.kind())
+}
 fn fingerprint(paths: &[Option<PathBuf>; 5]) -> Fingerprints {
-    paths.each_ref().map(|p| {
-        p.as_ref()
-            .map(|p| fs::metadata(p).map(|m| identity(&m)).map_err(|e| e.kind()))
-    })
+    paths.each_ref().map(|p| p.as_deref().map(file_stamp))
 }
 fn read(path: Option<&Path>, builtin: &[u8]) -> Option<Vec<u8>> {
     match path {
@@ -155,35 +161,69 @@ fn digest(parts: &[&[u8]]) -> String {
 }
 pub struct QueryExpander {
     config: AliasConfig,
-    current: ArcSwap<AliasSnapshot>,
-    previous: Mutex<Option<Fingerprints>>,
+    current: Arc<ArcSwap<AliasSnapshot>>,
+    previous: Arc<Mutex<Option<Fingerprints>>>,
+    pending: Arc<AtomicBool>,
 }
 impl QueryExpander {
     pub fn new(config: AliasConfig) -> Self {
         let planner = Self {
             config,
-            current: ArcSwap::from_pointee(AliasSnapshot::default()),
-            previous: Mutex::new(None),
+            current: Arc::new(ArcSwap::from_pointee(AliasSnapshot::default())),
+            previous: Arc::default(),
+            pending: Arc::default(),
         };
         planner.refresh();
         planner
     }
     pub fn snapshot(&self) -> Arc<AliasSnapshot> {
-        self.current.load_full()
+        let pinned = self.current.load_full();
+        let Some(root) = &self.config.work_root else {
+            return pinned;
+        };
+        let stamp = file_stamp(&root.join("CURRENT"));
+        if pinned.work_stamp == Some(stamp) {
+            return pinned;
+        }
+
+        // Pin the miss before scheduling a reload, even if the worker finishes
+        // immediately. Never wait for the writer or mutate an in-flight plan.
+        let mut empty = (*pinned).clone();
+        empty.index = Arc::default();
+        empty.work_stamp = Some(stamp);
+        let miss = Self::versioned(empty);
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let worker = Self {
+                config: self.config.clone(),
+                current: self.current.clone(),
+                previous: self.previous.clone(),
+                pending: self.pending.clone(),
+            };
+            if thread::Builder::new()
+                .spawn(move || {
+                    worker.refresh();
+                    worker.pending.store(false, Ordering::Release);
+                })
+                .is_err()
+            {
+                self.pending.store(false, Ordering::Release);
+            }
+        }
+        miss
     }
     pub fn is_current(&self, snapshot: &AliasSnapshot) -> bool {
-        self.current.load().alias_version == snapshot.alias_version
+        self.snapshot().alias_version == snapshot.alias_version
     }
     pub fn plan(&self, query: &str, kinds: &[Kind]) -> Vec<Candidate> {
-        self.current.load().plan(query, kinds)
+        self.snapshot().plan(query, kinds)
     }
-    fn publish(&self, mut snapshot: AliasSnapshot) {
+    fn versioned(mut snapshot: AliasSnapshot) -> Arc<AliasSnapshot> {
         snapshot.alias_version = digest(&[
             snapshot.query_digest.as_bytes(),
             snapshot.foreign_digest.as_bytes(),
             snapshot.index.digest.as_bytes(),
         ]);
-        self.current.store(Arc::new(snapshot))
+        Arc::new(snapshot)
     }
     /// Also suitable for a SIGHUP handler's worker. Readers never wait for SQLite.
     pub fn refresh(&self) {
@@ -196,11 +236,13 @@ impl QueryExpander {
         if previous.as_ref() == Some(&stamp) {
             return;
         }
-        let mut next = (*self.snapshot()).clone();
+        let mut next = (**self.current.load()).clone();
         let changed = |i: usize| previous.as_ref().is_none_or(|old| old[i] != stamp[i]);
         if changed(4) && !next.index.digest.is_empty() {
             next.index = Arc::default();
-            self.publish(next.clone());
+            // A discarded load must never leave a seemingly fresh empty index.
+            next.work_stamp = None;
+            self.current.store(Self::versioned(next.clone()));
         }
         if (0..3).any(changed) {
             if let (Some(a), Some(w)) = (
@@ -255,13 +297,15 @@ impl QueryExpander {
                 self.config
                     .work_root
                     .as_ref()
+                    .filter(|_| matches!(stamp[4], Some(Ok(_))))
                     .and_then(|root| WorkIndex::load(root, self.config.kb_version.as_deref()))
                     .unwrap_or_default(),
             );
         }
         after_load();
         if fingerprint(&paths) == stamp {
-            self.publish(next);
+            next.work_stamp = stamp[4];
+            self.current.store(Self::versioned(next));
             *previous = Some(stamp);
         } else if let Some(old) = previous.as_mut() {
             // Retry even if CURRENT was restored after immediate invalidation.

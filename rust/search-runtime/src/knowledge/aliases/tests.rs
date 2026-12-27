@@ -320,3 +320,54 @@ fn collision_order_and_deferred_translation() {
     assert!(ForeignAliases::load(b"[]").is_none());
     assert!(QueryAliases::load(b"{}", br#"{"song_queries":{}}"#, Some(b"[]")).is_none());
 }
+
+#[test]
+fn r2_deleted_current_invalidates_new_requests_only() {
+    let d = Temp::new();
+    d.kb(
+        "A",
+        "INSERT INTO work VALUES('1','Canonical');
+         INSERT INTO alias VALUES('1','work','norm','ExampleAlias');",
+    );
+    let planner = d.planner();
+    let pinned = planner.snapshot();
+    let expected = vec![("Canonical".to_owned(), Song)];
+    assert_eq!(pinned.plan("ExampleAlias", &[Song]), expected);
+
+    fs::remove_file(d.0.join("CURRENT")).unwrap();
+    assert!(planner.plan("ExampleAlias", &[Song]).is_empty());
+    assert!(!planner.is_current(&pinned));
+    assert_eq!(planner.snapshot().index.lookup("ExampleAlias"), None);
+    assert_eq!(pinned.plan("ExampleAlias", &[Song]), expected);
+}
+
+#[test]
+fn r2_gundam_suffix_matches_python_isalnum() {
+    assert_eq!(work_queries("高达AⅢ").len(), 3);
+    assert_eq!(work_queries("高达A四").len(), 3);
+    assert!(work_queries("高达A½").is_empty());
+    for mark in ['\u{05b0}', '\u{093e}', '\u{20dd}'] {
+        let query = format!("高达A{mark}");
+        assert!(work_queries(&query).is_empty(), "{query:?}");
+    }
+}
+
+#[test]
+fn r2_replaced_current_triggers_refresh_without_polling() {
+    let d = Temp::new();
+    d.kb("A", "INSERT INTO work VALUES('1','Alpha')");
+    let planner = d.planner();
+    let pinned = planner.snapshot();
+    d.kb("B", "INSERT INTO work VALUES('2','Bravo')");
+    let pending = planner.snapshot();
+    assert_eq!(pending.index.lookup("Alpha"), None);
+    assert_eq!(pending.index.lookup("Bravo"), None);
+    let start = std::time::Instant::now();
+    while planner.current.load().index.lookup("Bravo").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pinned.index.lookup("Alpha"), Some("Alpha"));
+    assert_eq!(pending.index.lookup("Bravo"), None);
+    assert_eq!(planner.snapshot().index.lookup("Bravo"), Some("Bravo"));
+}
