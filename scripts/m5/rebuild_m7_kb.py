@@ -26,7 +26,6 @@ from app.m5_kb.build import build, checksum, offline, open_kb
 from app.m5_kb.m6_album import validate_publish
 from app.m5_kb.m6_series import add_reviewed_series
 from app.m5_kb.match import _artist_names, versions
-from app.m5_kb.normalize import norm
 from app.m5_kb.schema import immutable
 from app.m5_kb.sources import anisongdb, cache
 
@@ -66,7 +65,7 @@ def public_titles(parts):
                 artist = artists.get((row.get("library"), edge["to"]["id"]))
                 if artist:
                     singers.update(_artist_names(artist))
-        titles[anisongdb.title_key(title)].append((norm(title), singers))
+        titles[anisongdb.title_key(title)].append((title, singers))
     cache.check(titles)
     return titles
 
@@ -137,7 +136,7 @@ def _verify(old, db):
     )
 
 
-def build_kb(source, base_cache, old_db, parts, output, overrides):
+def build_kb(source, base_cache, old_db, parts, output, overrides, foreign_aliases=None):
     started = time.monotonic()
     if Path(str(old_db) + "-wal").exists():
         raise ValueError("old_db must be a sealed snapshot")
@@ -151,14 +150,27 @@ def build_kb(source, base_cache, old_db, parts, output, overrides):
     ):
         catalog = anisongdb.load(cache.PublicRequests(source))
         importer = anisongdb.Importer(old, catalog)
-        stats = importer.ingest(public_titles(parts))
+        titles = public_titles(parts)
+        if foreign_aliases:
+            from app.m5_kb.build import foreign_groups
+
+            equivalents = defaultdict(set)
+            for group in foreign_groups(foreign_aliases):
+                names = {key for raw in group for key in _artist_names(raw)}
+                for name in names:
+                    equivalents[name].update(names)
+            for entries in titles.values():
+                for _, singers in entries:
+                    singers.update(*(equivalents.get(name, ()) for name in tuple(singers)))
+        stats = importer.ingest(titles)
         stage = Path(temp) / "cache"
         shutil.copytree(base_cache, stage)
         append_pages(stage, inherited_pages(old))
         add_reviewed_series(stage)
         append_pages(stage, importer.pages())
         candidate = Path(temp) / "candidate"
-        build(stage, candidate, overrides, strict=True)
+        build(stage, candidate, overrides, strict=True, foreign_aliases=foreign_aliases,
+              aggregate_series=True)
         with closing(open_kb(candidate)) as db:
             report = _verify(old, db)
         # Do not move CURRENT until both the strict gate and the old proof comparison pass.
@@ -192,12 +204,14 @@ def main(argv=None):
     offline_build.add_argument(
         "--overrides", type=Path, default=Path(__file__).with_name("curated_overrides.yaml")
     )
+    offline_build.add_argument("--foreign-aliases", type=Path)
     args = parser.parse_args(argv)
     if args.command == "fetch":
         result = fetch(args.cache, args.user_agent)
     else:
         result = build_kb(
-            args.cache, args.base_cache, args.old_db, args.parts, args.output, args.overrides
+            args.cache, args.base_cache, args.old_db, args.parts, args.output, args.overrides,
+            args.foreign_aliases,
         )
     print(cache.canonical(result).decode())
 

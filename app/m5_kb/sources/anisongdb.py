@@ -4,7 +4,9 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from ..match import _aligned_title, _artist_names, _main_title, versions
+from ..match import (
+    _aligned_title, _artist_names, _main_title, _title_parts, _titles_match, title_stem, versions,
+)
 from ..normalize import JAPANESE, norm, romaji_keys
 from . import wikidata
 from .cache import check
@@ -104,6 +106,16 @@ def _anime(entry, row):
     return Anime(names, int(year[0]) if year else None, media)
 
 
+def solo_names(artist):
+    members = artist.get("members")
+    count = artist.get("member_count")
+    if (artist.get("type") == "group" and isinstance(members, list) and len(members) == 1
+            and (count is None or (type(count) is int and count == 1))
+            and isinstance(members[0], dict) and isinstance(members[0].get("names"), list)):
+        return members[0]["names"]
+    return []
+
+
 def load(cache):
     """Same deterministic traversal for online resume and strictly offline replay."""
     index = cache.get_json(API + "annid_linked_ids", _index)
@@ -127,7 +139,8 @@ def load(cache):
             for group, role in ROLES.items():
                 for artist in row.get(group) or []:
                     pid = artist["id"]
-                    for name in artist["names"]:
+                    extra = solo_names(artist) if group == "artists" else []
+                    for name in artist["names"] + extra:
                         if usable(name) and name not in people[pid]:
                             people[pid].append(name)
                     if people[pid] and pid not in credits[role]:
@@ -150,7 +163,7 @@ def _work_key(name):
 
 
 def title_key(name):
-    return romaji_keys(_main_title(norm(name))[0])[1]
+    return romaji_keys(_main_title(title_stem(name))[0])[1]
 
 
 def _compatible(wid, media):
@@ -333,7 +346,7 @@ class Importer:
         for track in anime.tracks:
             candidates = titles.get(title_key(track.name), ())
             for name, singers in candidates:
-                if _aligned_title(name, norm(track.name)) and (
+                if _titles_match(_title_parts(name), track.name) and (
                     not singers
                     or any(
                         singers & _artist_keys(self.names(num))
