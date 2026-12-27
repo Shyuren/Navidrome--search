@@ -56,6 +56,16 @@ impl Outbox {
         })?;
         Ok(store)
     }
+    pub(crate) fn activate_baseline(&self, held: &Checkpoint, baseline: &Checkpoint) -> Result<()> {
+        self.db.transaction(|| {
+            if self.current()? != *held || self.pending()?.is_some() {
+                return Err(Error::Conflict);
+            }
+            self.db
+                .query("UPDATE checkpoint SET body=?", &[&json(baseline)?])?;
+            Ok(())
+        })
+    }
     pub fn current(&self) -> Result<Checkpoint> {
         parse(
             &self

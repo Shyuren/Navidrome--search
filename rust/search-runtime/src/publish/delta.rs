@@ -14,12 +14,19 @@ impl PublishAuthority {
         Ok(out)
     }
     pub fn checkpoint(&self) -> Result<Checkpoint> {
+        let live = self.rebuild_checkpoint()?;
+        ensure(!live.disabled && !live.frozen)?;
+        Ok(live)
+    }
+    // A frozen generation remains evidence for deletion catch-up only.
+    pub(super) fn rebuild_checkpoint(&self) -> Result<Checkpoint> {
         let m = self.active()?.ok_or(Invalid)?;
         let cp = self.shadow(&m)?;
         let out = self.outbox(&cp, false)?;
         ensure(checked(out.pending())?.is_none())?;
         let live = checked(out.current())?;
-        self.validate(&live)?;
+        ensure(!live.disabled || live.frozen)?;
+        self.validate_scope_and_rows(&live)?;
         ensure(
             stamp(&live)? == m.stamp
                 && docs(&live) == docs(&cp)
@@ -74,9 +81,23 @@ impl PublishAuthority {
             if checked(out.pending())?.is_some() {
                 self.dispatch(&out)?;
             }
-            self.checkpoint()?;
+            if checked(out.current())?.reason == REBUILD {
+                self.activate_baseline(&cp, &out)?;
+            }
+            self.rebuild_checkpoint()?;
         }
         Ok(())
+    }
+    pub(super) fn activate_baseline(&self, cp: &Checkpoint, out: &Outbox) -> Result<()> {
+        let m = self.active()?.ok_or(Invalid)?;
+        let p = self.intent(&m)?;
+        ensure(
+            matches!(p.body, Body::Publish { .. })
+                && self.shadow(&m)? == *cp
+                && self.control.inspect(|l| l.receipt(&p))?? == Some(p.receipt()),
+        )?;
+        self.validate(cp)?;
+        checked(out.activate_baseline(&Self::held(cp), cp))
     }
     pub(super) fn dispatch(&self, out: &Outbox) -> Result<Checkpoint> {
         let cp = checked(out.dispatch(&mut Adapter(self, None)))?;

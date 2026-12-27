@@ -40,7 +40,13 @@ impl PublishAuthority {
         let raw = bytes(&(&cp, &base))?;
         let sealed = hash(&raw);
         self.save(&sealed, &raw, false)?;
-        Ok(Candidate { cp, base, sealed })
+        let staged_frozen = base.is_some() && self.rebuild_checkpoint()?.frozen;
+        Ok(Candidate {
+            cp,
+            base,
+            sealed,
+            staged_frozen,
+        })
     }
     pub fn publish_full(
         &mut self,
@@ -113,6 +119,13 @@ impl PublishAuthority {
         hit(Cut::Switched);
         Ok(r)
     }
+    pub(super) fn held(cp: &Checkpoint) -> Checkpoint {
+        let mut held = cp.clone();
+        held.frozen = true;
+        held.disabled = true;
+        held.reason = REBUILD.into();
+        held
+    }
     pub(super) fn full(
         &self,
         c: Candidate,
@@ -124,11 +137,14 @@ impl PublishAuthority {
         let active = self.active()?;
         let mut cp = c.cp;
         let gen = cp.position.generation.clone();
+        let mut rebuilding = false;
         let mut removed = BTreeSet::new();
         let parent = active.as_ref().map(|m| m.stamp.generation.clone());
         ensure(parent == c.base.as_ref().map(|m| m.stamp.generation.clone()))?;
         if let Some(m) = &active {
-            let old = self.checkpoint()?;
+            let old = self.rebuild_checkpoint()?;
+            rebuilding = old.frozen;
+            ensure(!rebuilding || (c.staged_frozen && c.base == active))?;
             ensure(old.proof.scope == cp.proof.scope && gen != m.stamp.generation)?;
             if c.base != active {
                 // The live shadow already contains the full-key replay, including
@@ -221,8 +237,11 @@ impl PublishAuthority {
             counts,
             digest: chain.clone(),
         };
-        self.outbox(&cp, true)?;
-        self.publish(
+        // Never clear the parent. A crash leaves even the candidate fenced
+        // until recovery can prove the active manifest and its receipt.
+        let held = rebuilding.then(|| Self::held(&cp));
+        let out = self.outbox(held.as_ref().unwrap_or(&cp), true)?;
+        let receipt = self.publish(
             &cp,
             Private {
                 scope: cp.proof.clone(),
@@ -232,6 +251,10 @@ impl PublishAuthority {
             body,
             chain,
             removed,
-        )
+        )?;
+        if rebuilding {
+            self.activate_baseline(&cp, &out)?;
+        }
+        Ok(receipt)
     }
 }

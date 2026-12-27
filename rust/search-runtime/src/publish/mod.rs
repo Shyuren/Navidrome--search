@@ -193,6 +193,7 @@ fn compare(cp: &Checkpoint, mut rows: Vec<Doc>) -> Result<()> {
     ensure(expected == rows)
 }
 pub struct Candidate {
+    staged_frozen: bool,
     sealed: String,
     cp: Checkpoint,
     base: Option<Manifest>,
@@ -223,12 +224,14 @@ impl PublishAuthority {
         self.control.inspect(|l| l.active.clone())
     }
     fn validate(&self, cp: &Checkpoint) -> Result<()> {
+        ensure(!cp.disabled && !cp.frozen)?;
+        self.validate_scope_and_rows(cp)
+    }
+    fn validate_scope_and_rows(&self, cp: &Checkpoint) -> Result<()> {
         let s = &cp.proof.scope;
         let b = self.binding()?;
         ensure(
-            !cp.disabled
-                && !cp.frozen
-                && (self.probe)(s)
+            (self.probe)(s)
                 && s.source_key == b.source_key
                 && s.owner_fingerprint == b.owner_fingerprint
                 && s.source_instance == b.source_instance
@@ -478,4 +481,5 @@ impl PublishAuthority {
         )?)?)
     }
 }
+const REBUILD: &str = "awaiting_full_receipt";
 mod full;

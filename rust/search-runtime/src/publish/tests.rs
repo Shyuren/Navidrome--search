@@ -718,3 +718,69 @@ fn refuse_identity_drift_and_corrupt_shadow() {
     )
     .is_err());
 }
+
+#[test]
+fn isolation_freeze_requires_receipted_full_before_delta() {
+    for (i, cut) in [
+        None,
+        Some(Cut::Synced),
+        Some(Cut::Receipt),
+        Some(Cut::Received),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = Temp::new(80000 + i);
+        let mut w = dir.open(true);
+        let mut src = Source::new(&w, i);
+        src.full(&mut w, "parent");
+        let old = w.checkpoint().unwrap();
+        let stale = src.stage(&w, "stale");
+        let out = w.outbox(&old, false).unwrap();
+        let mut changed = policy();
+        changed.version = "p2".into();
+        assert!(w.poll(&mut src, &changed, 1).is_err());
+        let frozen = out.current().unwrap();
+        assert!(frozen.frozen && frozen.disabled);
+        assert_eq!(frozen.reason, "isolation");
+        assert!(w.publish_full(stale, None).is_err());
+        assert!(w.poll(&mut src, &policy(), 2).is_err());
+        assert!(w.acquire(false, &Budget::default()).is_err());
+        if cut.is_none() {
+            drop(w);
+            w = dir.open(false);
+            assert!(w.poll(&mut src, &changed, 2).is_err());
+            assert!(w.acquire(false, &Budget::default()).is_err());
+        }
+        src.1.pop().unwrap();
+        let pair = sync::InventoryPair::read(&mut src, &changed).unwrap();
+        let candidate = w.stage("child".into(), &pair, &changed, 3).unwrap();
+        if let Some(point) = cut {
+            let probe = candidate.cp.clone();
+            runtime(point, || {
+                w.publish_full(candidate, None).unwrap();
+            });
+            assert_eq!(out.current().unwrap(), frozen);
+            assert!(w.outbox(&probe, false).unwrap().current().unwrap().frozen);
+            drop(w);
+            w = dir.open(false);
+            if point == Cut::Synced {
+                assert!(w.checkpoint().is_err());
+                let retry = w.stage("child".into(), &pair, &changed, 3).unwrap();
+                w.publish_full(retry, None).unwrap();
+            }
+        } else {
+            w.publish_full(candidate, None).unwrap();
+        }
+        assert_eq!(out.current().unwrap(), frozen);
+        let cp = w.checkpoint().unwrap();
+        assert!(!cp.frozen && !cp.disabled);
+        assert_eq!(cp.policy_version, changed.version);
+        verify(&w, "child", 2, 0, 0, 1);
+        src.1[0].doc.year = Some(2001);
+        src.1[0].updated_at += 1;
+        w.poll(&mut src, &changed, 4).unwrap();
+        drop(w);
+        verify(&dir.open(false), "child", 3, 1, 1, 1);
+    }
+}
