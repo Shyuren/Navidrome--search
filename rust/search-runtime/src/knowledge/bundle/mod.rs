@@ -18,6 +18,10 @@ pub use verifier::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("offline queue full")]
+    QueueFull,
+    #[error("offline queue busy")]
+    QueueBusy,
     #[error("invalid task or bundle")]
     Invalid,
     #[error("stale task")]

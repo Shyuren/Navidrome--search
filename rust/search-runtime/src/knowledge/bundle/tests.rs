@@ -354,6 +354,18 @@ fn rejection_matrix() {
         album_proof: &proof,
     };
     let verify = || verifier.verify(id, &shard);
+    for directory in [&candidate, &kb] {
+        let extra = directory.join("extra.txt");
+        fs::write(&extra, "unexpected").unwrap();
+        assert!(matches!(verify(), Err(Error::Invalid)));
+        fs::remove_file(&extra).unwrap();
+        fs::create_dir(&extra).unwrap();
+        assert!(matches!(verify(), Err(Error::Invalid)));
+        fs::remove_dir(&extra).unwrap();
+        symlink(&bundle, &extra).unwrap();
+        assert!(matches!(verify(), Err(Error::Invalid)));
+        fs::remove_file(&extra).unwrap();
+    }
     let checked = verify().unwrap();
     assert_eq!(checked.receipt.results[0].status, Status::EvaluatedEmpty);
     for field in serde_json::to_value(&identity)
@@ -571,4 +583,88 @@ fn python_interop() {
             assert!(Shard::new(identity.clone(), vec![cross]).is_err());
         }
     }
+}
+
+#[test]
+fn worker_offline_for_24_hours() {
+    let temp = Temp::new();
+    let path = temp.0.join("queue");
+    let queue = TaskQueue::with_limits(&path, 8, 2).unwrap();
+    let mut live = identity();
+    let tasks = vec![task(1)];
+    for minute in 0..24 * 60 {
+        live.base_visible_seq = VisibleSeq(120 + minute);
+        let result = queue.enqueue(live.clone(), tasks.clone());
+        if minute < 8 {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(Error::QueueFull)));
+        }
+        assert_eq!(queue.pending().unwrap().len(), (minute as usize + 1).min(8));
+    }
+    assert_eq!(queue.rejected(), 24 * 60 - 8);
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 8);
+    let first = queue.enqueue(identity(), tasks.clone()).unwrap();
+    assert_eq!(queue.rejected(), 24 * 60 - 8);
+    let worker = fs::File::open(&path).unwrap();
+    worker.try_lock().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        sender.send(queue.enqueue(live, tasks)).unwrap();
+    });
+    assert!(matches!(
+        receiver.recv_timeout(std::time::Duration::from_secs(2)),
+        Ok(Err(Error::QueueBusy))
+    ));
+    writer.join().unwrap();
+    let reader = TaskQueue::open(&path).unwrap();
+    assert_eq!(reader.load(&first.envelope.task_digest).unwrap(), first);
+    use search_sidecar::{recall::Engine, Retrieval};
+    let doc = first.tasks[0].members()[0].doc.clone();
+    let engine = Engine::memory(vec![doc.clone()]).unwrap();
+    let reply = engine
+        .search(wire::Search {
+            v: 1,
+            rid: "0".repeat(32),
+            budget_ms: 100,
+            lease: "lease".into(),
+            gen: "g".into(),
+            min_seq: 0,
+            libraries: vec![doc.library],
+            kinds: vec![Kind::Song],
+            q: doc.name,
+            filters: wire::Filter {
+                ids: vec![],
+                genres: vec![],
+                year_min: None,
+                year_max: None,
+            },
+            limit: 10,
+            semantic_mode: wire::SemanticMode::Off,
+        })
+        .unwrap();
+    assert_eq!(reply.hits[0].key, doc.key);
+}
+
+#[test]
+fn retries_survive_restart_and_release_capacity() {
+    let temp = Temp::new();
+    let path = temp.0.join("queue");
+    let open = || TaskQueue::with_limits(&path, 1, 2).unwrap();
+    let first = open().enqueue(identity(), vec![task(1)]).unwrap();
+    let id = &first.envelope.task_digest;
+    for _ in 0..2 {
+        assert!(open().record_failure(id).unwrap());
+        assert_eq!(open().enqueue(identity(), vec![task(1)]).unwrap(), first);
+    }
+    let queue = open();
+    assert!(!queue.record_failure(id).unwrap());
+    assert_eq!(queue.exhausted(), 1);
+    assert!(queue.record_failure(id).is_err());
+    assert!(open().pending().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    let next = queue.enqueue(identity(), vec![task(2)]).unwrap();
+    assert!(queue.record_failure(&next.envelope.task_digest).unwrap());
+    queue.acknowledge(&next.envelope.task_digest).unwrap();
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
 }

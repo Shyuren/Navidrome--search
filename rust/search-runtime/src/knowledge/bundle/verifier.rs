@@ -74,6 +74,14 @@ impl Files {
         }
         Ok(())
     }
+    fn check_directory(&self, directory: &Path) -> Result<()> {
+        for item in fs::read_dir(directory)? {
+            let entry = item?;
+            let path = entry.path();
+            require(!entry.file_type()?.is_symlink() && self.0.iter().any(|file| file.0 == path))?;
+        }
+        Ok(())
+    }
 }
 fn snapshot(path: &Path, expected: &str) -> Result<Connection> {
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -180,6 +188,8 @@ impl CandidateVerifier<'_> {
         let public = files.track(root.join(&manifest.kb_sha256), true)?;
         let kb_path = files.track(public.join("work_kb.db"), false)?;
         let private = files.track(root.join("bindings.db"), false)?;
+        files.check_directory(&root)?;
+        files.check_directory(&public)?;
         require(
             receipt.bundle_sha256 == sha(raw)
                 && current.sha256 == manifest.kb_sha256
