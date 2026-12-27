@@ -479,9 +479,8 @@ pub(crate) fn build_stream(
             io(keys.write_all(&strings.intern(value)?.to_le_bytes()))?;
         }
         let rid = match row.recording_rid.as_deref() {
-            None => u32::MAX,
             Some(id) if valid_recording(id) => strings.intern(id)?,
-            _ => return Err(Error::Invalid),
+            _ => u32::MAX,
         };
         io(rids.write_all(&rid.to_le_bytes()))?;
         let mut unique = BTreeSet::new();
@@ -669,7 +668,7 @@ fn sort_unique(out: &mut Vec<Candidate>) {
     out.retain(|_| keep.next().unwrap());
 }
 
-fn valid_recording(id: &str) -> bool {
+pub(crate) fn valid_recording(id: &str) -> bool {
     let mut parts = id.rsplit(':');
     parts
         .next()

@@ -573,3 +573,70 @@ fn ordinary_fixed_clock_control_parity() {
     }
     assert_eq!(engine.active_contexts().unwrap(), 0);
 }
+
+#[test]
+fn invalid_recordings_stay_independent_in_first_pass() {
+    let temp = test_dir::TestDir::new();
+    let identity = Identity {
+        generation: "g".into(),
+        revision: 0,
+        sequence: 0,
+        instance: "i".into(),
+        kb_version: "a".repeat(64),
+        dictionary_version: "b".repeat(64),
+    };
+
+    let ani = "anisongdb:recording:5414";
+    let mb = "mb:recording:f3f2c5ae-10de-4c6f-b56d-0e4c716ec014";
+    let mut ids = vec![Some(ani), Some(ani), Some(mb), Some(mb), None, None];
+    for invalid in ["0", "bad id", "a::b", "", "\0", " "] {
+        ids.extend([Some(invalid); 2]);
+    }
+    let rows = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| BindingRow {
+            recording_rid: id.map(str::to_owned),
+            key: Key {
+                kind: Kind::Song,
+                id: format!("{i:02}"),
+            },
+            library: "one".into(),
+            instance: "i".into(),
+            edges: vec![BindingEdge {
+                entity_id: "person:1".into(),
+                role: Some(CreditRole::Composer),
+                relation: None,
+                confidence: 1000,
+            }],
+        })
+        .collect::<Vec<_>>();
+    let aliases = ["author"].map(|name| Alias {
+        form: "norm".into(),
+        norm: name.into(),
+        kind: "person".into(),
+        entity_id: "person:1".into(),
+        priority: 0,
+        locale: "zh".into(),
+        raw: name.into(),
+        ambiguous: 0,
+    });
+    build(&temp.index(), &identity, &rows, &aliases).unwrap();
+    let handle = WorkKbHandle::open_readonly(&temp.index(), &identity).unwrap();
+
+    let hits = handle
+        .lookup(
+            "author composer",
+            &["one".into()],
+            &std::sync::atomic::AtomicBool::new(false),
+            || Ok(()),
+        )
+        .unwrap();
+    let expected = [0, 2]
+        .into_iter()
+        .chain(4..rows.len())
+        .chain([1, 3])
+        .map(|i| &rows[i].key)
+        .collect::<Vec<_>>();
+    assert_eq!(hits.iter().map(|h| &h.key).collect::<Vec<_>>(), expected);
+}

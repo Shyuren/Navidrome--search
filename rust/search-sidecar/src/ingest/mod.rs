@@ -218,7 +218,7 @@ impl BindingLookup {
             recording_rid: record
                 .get::<_, Option<String>>(2)
                 .map_err(db)?
-                .filter(|id| !id.trim().is_empty()),
+                .filter(|id| crate::work_kb::valid_recording(id)),
             works: refs.works,
             credits: refs.credits,
             slots: serde_json::from_str(&record.get::<_, String>(1).map_err(db)?).map_err(db)?,
