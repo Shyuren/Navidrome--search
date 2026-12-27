@@ -992,8 +992,8 @@ async fn managed_fence() {
                 "/rest/search3/",
                 "/rest/search3?callback=fn",
                 "/api/song//",
-                "/api/album",
-                "/api/artist",
+                "/api/album?q=test",
+                "/api/artist?q=test",
                 "/metrics",
                 "/readyz/",
             ] {
@@ -1002,7 +1002,7 @@ async fn managed_fence() {
                     "/readyz/" if ready => 200,
                     "/readyz/" => 503,
                     _ if !ready || !commit => 503,
-                    "/api/artist" | "/api/album" => 202,
+                    "/api/artist?q=test" | "/api/album?q=test" => 202,
                     _ => 200,
                 };
                 assert_eq!(edge.get(path).await.status(), expected)
