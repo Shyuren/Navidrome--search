@@ -133,3 +133,31 @@ def test_native_first_and_rpc_count(tmp_path, term, extra):
         backend.release(result)
         assert list(peer.used.values()) == ([extra, term] if extra else [term])
         peer.assert_closed()
+
+
+def test_same_title_different_artists_share_long_alias(tmp_path, monkeypatch):
+    alias = "共享长译名"
+    singers = {"Singer A": "歌手甲", "Singer B": "歌手乙"}
+    (tmp_path / "parts.json").write_text(json.dumps([
+        dict(title="Same Song", artist=artist) for artist in singers
+    ]))
+
+    def query(source, sparql):
+        if "P175" in sparql:
+            return [binding("Same Song", alias, artist) for artist in singers]
+        return [binding(artist, name) for artist, name in singers.items()]
+
+    monkeypatch.setattr(miner.wikidata, "_query", query)
+    result = miner.mine(tmp_path, None)
+    assert result["songs"] == {}
+    assert result["ambiguous_songs"] == {
+        alias: [dict(title="Same Song", artist=artist, artist_aliases=[name])
+                for artist, name in singers.items()]
+    }
+
+    path = tmp_path / "foreign.json"
+    path.write_text(json.dumps(result))
+    expander = QueryExpander(None, None, None)
+    expander.foreign = ForeignAliases(path)
+    for artist, name in singers.items():
+        assert expander.plan(f"{alias} {name}", ["song"]) == [(f"Same Song {artist}", "song")]

@@ -132,13 +132,13 @@ def mine(parts, source):
     songs, ambiguous = defaultdict(list), {}
     for alias, hits in sorted(by_alias.items()):
         if (key(alias) in native or len(HAN.findall(alias)) <= 2
-                or len({title for title, _ in hits}) > 1):
+                or len({(key(t), key(a)) for t, a in hits}) > 1):
             ambiguous[alias] = [
                 dict(title=t, artist=a, artist_aliases=artists.get(a, []))
                 for t, a in sorted(hits)
             ]
         else:
-            songs[next(iter(hits))[0]].append(alias)
+            songs[min(hits)[0]].append(alias)
     return dict(artists=artists, songs=dict(songs), ambiguous_songs=ambiguous)
 
 
