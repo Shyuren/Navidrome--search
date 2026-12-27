@@ -172,7 +172,9 @@ def load(cache):
     musicians = wikidata.musicians(cache, people)
     solo_bridges = wikidata.musicians(cache, solo_members)
     for mid, (pid, names) in member_people.items():
-        if not people[mid]:
+        if people[mid]:
+            people[mid].extend(name for name in names if name not in people[mid])
+        else:
             people[mid] = names
             if pid in solo_bridges:
                 musicians[mid] = solo_bridges[pid]
