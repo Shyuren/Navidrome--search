@@ -183,6 +183,10 @@ _COLLAB = re.compile(r"\s*(?:\((?:with|feat\.?|ft\.?)\s+([^\[\]()]+)\)|"
                      r"\[(?:with|feat\.?|ft\.?)\s+([^\[\]()]+)\])$")
 _KATA = re.compile(r"(?=[ァ-ヺー・ ]*[ァ-ヺ])[ァ-ヺー・ ]+")
 _HYPHEN = re.compile(r"(.+?)\s*-([^-]+)-")
+_LETTER_NAMES = dict(zip("abcdefghijklmnopqrstuvwxyz", (
+    "エー ビー シー ディー イー エフ ジー エイチ アイ ジェー ケー エル エム "
+    "エヌ オー ピー キュー アール エス ティー ユー ブイ ダブリュー エックス ワイ ゼット"
+).split(), strict=True))
 
 
 @lru_cache(maxsize=8192)
@@ -199,9 +203,16 @@ def _title_parts(raw):
         subtitle = parts[2].strip()
         main = norm(parts[1])
         if _KATA.fullmatch(subtitle):
+            # norm 会抹去分隔符前的额外标点，先核对原始边界。
+            base = parts[1].rstrip()
+            if not base or not base[-1].isalnum():
+                return norm(raw), None
             kana = subtitle.replace("・", "").replace(" ", "")
+            spelled = re.fullmatch(r"[a-z](?:-[a-z])+", base) and kana == "".join(
+                _LETTER_NAMES[letter] for letter in base.split("-")
+            )
             if (_NOTE_VARIANT.search(kana) or versions(kana, "unknown")
-                    or not kana_reading_matches(main, kana)):
+                    or not (spelled or kana_reading_matches(main, kana))):
                 return norm(raw), None
             return main, subtitle
         # 仅供双方都有副标时完整对照，不能用 norm 消掉标点后再判片假名。

@@ -266,3 +266,18 @@ def test_complete_kana_readings(snapshot, title, annotated):
 def test_punctuation_only_subtitle_does_not_collapse(snapshot):
     db = snapshot(single("Meteor", "See-Saw"))
     assert match(db, Song("Meteor -!?-", "See-Saw")).rid is None
+
+
+@pytest.mark.parametrize("title", [
+    "Meteor -!-ミーティア-", "Meteor --ミーティア-", "Meteor -? -ミーティア-",
+])
+def test_rejects_extra_punctuation_before_kana(snapshot, title):
+    db = snapshot(single("Meteor", "See-Saw"))
+    assert match(db, Song(title, "See-Saw")).rid is None
+    assert anisongdb.title_key(title) != anisongdb.title_key("Meteor")
+
+
+def test_hyphenated_initials_with_kana(snapshot):
+    db = snapshot(single("X-Y", "See-Saw"))
+    assert match(db, Song("X-Y -エックスワイ-", "See-Saw")).rid == RID
+    assert match(db, Song("X-Y -エックスゼット-", "See-Saw")).rid is None
