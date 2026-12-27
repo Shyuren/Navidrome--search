@@ -249,10 +249,10 @@ impl CoordinatorControl {
         })
     }
     fn resolve(s: &mut State, observed: Observation) -> Result<Option<Receipt>> {
-        ensure(!s.log.route.blocked)?;
         let p = s.log.pending.as_ref().ok_or(Invalid)?;
         match observed {
             Observation::Unknown => {
+                ensure(!s.log.route.blocked)?;
                 s.recovery = RecoveryState::Recovering;
                 Ok(None)
             }
@@ -263,6 +263,13 @@ impl CoordinatorControl {
                     _ => return Err(Invalid),
                 }
                 s.log.settle_unwritten()?;
+                if s.log.route.blocked {
+                    // Isolation permits only a durable stale abort, never a retry.
+                    ensure(s.log.pending.is_none())?;
+                    s.recovery = RecoveryState::Blocked;
+                    s.healthy = None;
+                    return Ok(None);
+                }
                 s.recovery = if s.log.pending.is_some() {
                     RecoveryState::Prepared
                 } else {
@@ -276,6 +283,7 @@ impl CoordinatorControl {
                 Ok(None)
             }
             Observation::Applied(e, r) => {
+                ensure(!s.log.route.blocked)?;
                 e.verify(&p.target)?;
                 s.log.finish(r.clone())?;
                 s.activate(&e)?;

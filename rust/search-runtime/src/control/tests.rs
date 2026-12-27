@@ -654,3 +654,39 @@ fn late_success_cannot_override_newer_probe_failure() {
         assert!(c.acquire(reader).is_ok());
     }
 }
+
+#[test]
+fn isolated_revoked_prepare_requires_proof_and_switch() {
+    let d = Temp::new();
+    let c = d.active();
+    let mut p = delta(&c);
+    let mut old = initial(&c).target;
+    c.prepare(p.clone()).unwrap();
+    c.revoke().unwrap();
+    c.isolate().unwrap();
+    drop(c);
+
+    let c = d.open(false);
+    assert_eq!(c.snapshot().recovery, RecoveryState::Blocked);
+    assert!(c.recover(|_| Observation::Unknown).is_err());
+    assert!(c.recover(applied).is_err());
+    assert!(c.recover(|_| Observation::Unwritten(None)).is_err());
+    assert_eq!(c.pending().unwrap(), Some(p.clone()));
+    assert!(c.switch("sqlite", || panic!()).is_err());
+    old.stamp.authorization_epoch = AuthEpoch(1);
+    c.recover(|_| Observation::Unwritten(Some(evidence(&old))))
+        .unwrap();
+    assert!(c.pending().unwrap().is_none());
+    assert_eq!(c.snapshot().recovery, RecoveryState::Blocked);
+    drop(c);
+
+    let c = d.open(false);
+    assert_eq!(c.snapshot().recovery, RecoveryState::Blocked);
+    assert!(c.pending().unwrap().is_none());
+    assert!(c.inspect(|l| l.receipt(&p)).unwrap().unwrap().is_none());
+    p.target.stamp.authorization_epoch = AuthEpoch(1);
+    assert!(c.prepare(p.clone()).is_err());
+    c.switch("sqlite", || Some(*evidence(&old))).unwrap();
+    assert!(c.prepare(p.clone()).unwrap().is_none());
+    assert_eq!(c.publish(applied).unwrap(), Some(p.receipt()));
+}
