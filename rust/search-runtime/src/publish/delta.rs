@@ -56,7 +56,7 @@ impl PublishAuthority {
                 };
                 ensure(hidden(&live) == hidden(&cp))?;
             }
-            ensure(live.matches_evidence(cp) || checked(out.attests(&live))?)?;
+            ensure(checked(out.attests(&live, || live.matches_evidence(cp)))?)?;
             live
         };
         ensure(!live.disabled || live.frozen)?;
@@ -254,12 +254,12 @@ impl sync::Coordinator for Adapter<'_> {
                 checked(shadow.validate_missing())?;
                 // pending() rebuilt the candidate and checked its digest against
                 // the durable stage. Only zero-event readback skips publication.
-                let exclusions_ok = cp.same_exclusions(&shadow)
-                    || if readback {
-                        stage.events.is_empty() && cp == &stage.checkpoint
-                    } else {
-                        checked(self.2.attests(cp))?
-                    };
+                let exclusions_ok = if readback {
+                    cp.same_exclusions(&shadow)
+                        || (stage.events.is_empty() && cp == &stage.checkpoint)
+                } else {
+                    checked(self.2.attests(cp, || cp.same_exclusions(&shadow)))?
+                };
                 ensure(
                     stamp(cp)? == m.stamp
                         && exclusions_ok

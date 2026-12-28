@@ -56,7 +56,7 @@ impl Outbox {
             {
                 let current = store.current()?;
                 if current.proof.scope != baseline.proof.scope
-                    || (!current.same_exclusions(baseline) && !store.attests(&current)?)
+                    || !store.attests(&current, || current.same_exclusions(baseline))?
                     || (exact && current != *baseline)
                 {
                     return Err(Error::Conflict);
@@ -151,21 +151,25 @@ impl Outbox {
     }
     // Zero-event batches can advance private rows and watermarks without a
     // new shadow. Only the last committed candidate can attest that change.
-    pub(crate) fn last_candidate(&self) -> Result<Checkpoint> {
-        parse(
-            &self.db.one(
-                "SELECT candidate FROM outbox WHERE state='done' ORDER BY rowid DESC LIMIT 1",
-            )?,
-        )
-    }
-    pub(crate) fn attests(&self, cp: &Checkpoint) -> Result<bool> {
-        Ok(cp.matches_evidence(self.last_candidate()?))
+    pub(crate) fn attests(&self, cp: &Checkpoint, baseline: impl FnOnce() -> bool) -> Result<bool> {
+        let mut rows = self.db.query(
+            "SELECT candidate FROM outbox WHERE state='done' ORDER BY rowid DESC LIMIT 1",
+            &[],
+        )?;
+        match rows.pop() {
+            Some(row) => Ok(cp.matches_evidence(parse(&row[0])?)),
+            None => Ok(baseline()),
+        }
     }
     pub(crate) fn matches_shadow(&self, id: &str) -> Result<bool> {
         self.idle()?;
         Ok(self.db.baseline_hash()? == id)
     }
     pub(crate) fn reuse(&self, cp: Checkpoint) -> Result<Checkpoint> {
+        // Even an exact shadow hash may be stale after a zero-event batch.
+        if !self.attests(&cp, || true)? {
+            return Err(Error::Conflict);
+        }
         self.apply_overlay(cp)
     }
     pub(crate) fn activate_baseline(&self, held: &Checkpoint, baseline: &Checkpoint) -> Result<()> {

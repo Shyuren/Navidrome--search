@@ -36,6 +36,7 @@ impl PublishAuthority {
             binding,
             DeletionEpoch(0),
             now,
+            base.is_some(),
         ))?;
         self.validate(&cp)?;
         if let Some(m) = &base {

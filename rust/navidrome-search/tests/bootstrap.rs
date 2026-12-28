@@ -1473,3 +1473,100 @@ async fn equal_total_song_replacement_confirms_deletion_and_searches_new_generat
     edge.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn unseen_missing_growth_reconciles_once_then_resumes_idle_polls() {
+    reconcile_tail("missing-growth", 499, true).await;
+}
+
+#[tokio::test]
+async fn unseen_missing_cannot_mask_window_deletion() {
+    reconcile_tail("masked-window-delete", 500, false).await;
+}
+
+#[tokio::test]
+async fn deleting_only_song_publishes_empty_library() {
+    reconcile_tail("empty-replacement", 0, false).await;
+}
+
+async fn reconcile_tail(label: &str, old: usize, keep_recent: bool) {
+    let root = Temp::new(label);
+    let library = Arc::new(Origin::default());
+    let state = library.clone();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counter = polls.clone();
+    let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", sock.local_addr().unwrap());
+    let router=axum::Router::new().fallback(move |req:Request| {
+        let state=state.clone();
+        let counter=counter.clone();
+        async move {
+            let query=req.uri().query().unwrap_or_default();
+            if req.uri().path()!="/api/song" || !query.contains("_sort=") {
+                return state.respond(req).await;
+            }
+            let start=if query.contains("_start=500"){500}else{0};
+            if start==0 {
+                if query.contains("_sort=created_at") {
+                    state.full_requests.fetch_add(1,Ordering::SeqCst);
+                } else {
+                    counter.fetch_add(1,Ordering::SeqCst);
+                }
+            }
+            let changed=state.added.load(Ordering::SeqCst);
+            let recent=usize::from(!changed || keep_recent);
+            let total=recent+old+usize::from(changed && old>0);
+            let rows: Vec<_>=(start..total.min(start+500)).map(|i|{
+                if i<recent {
+                    json!({"id":"first","title":"Aurora","libraryId":1,"updatedAt":"2026-12-27T10:00:00Z"})
+                } else {
+                    let n=i-recent;
+                    json!({"id":format!("old{n:04}"),"title":format!("Old {n}"),"libraryId":1,"updatedAt":"2026-12-27T09:54:57Z","missing":n==old})
+                }
+            }).collect();
+            ([("x-total-count",total.to_string())],Value::Array(rows).to_string()).into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(sock, router).await.unwrap() });
+    let edge = Edge::launch(&root, &url, false, false).await;
+    edge.wait("ready", json!(true)).await;
+    let initial = edge.status().await;
+    assert!(edge.get("/api/song?q=Aurora").await.contains("Aurora"));
+    assert_eq!(library.full_requests.load(Ordering::SeqCst), 2);
+    library.added.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(40), async {
+        let mut settled = None;
+        loop {
+            let status = edge.status().await;
+            assert_eq!(status["errors"], 0, "{status}");
+            if status["ready"] != true {
+                assert_eq!(status["poll_stage"], "publish", "{status}");
+                assert_eq!(status["view_installed"], true);
+            }
+            if status["generation"] != initial["generation"] && status["last_poll"] == "ok" {
+                assert_eq!(status["ready"], true);
+                assert_eq!(
+                    status["publish_expected_docs"],
+                    old + usize::from(keep_recent)
+                );
+                assert_eq!(library.full_requests.load(Ordering::SeqCst), 4);
+                let count = polls.load(Ordering::SeqCst);
+                let (generation, first) =
+                    settled.get_or_insert((status["generation"].clone(), count));
+                assert_eq!(*generation, status["generation"]);
+                if count >= *first + 2 {
+                    assert_eq!(status["scan_mode"], "incremental");
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let response = edge.get("/api/song?q=Aurora").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(response.contains("Aurora"), keep_recent);
+    edge.shutdown().await;
+    server.abort();
+}

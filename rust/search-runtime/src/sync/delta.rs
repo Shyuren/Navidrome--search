@@ -111,10 +111,17 @@ impl Checkpoint {
         // Each touched physical key supplies all its library memberships.
         // A missing slot requires independent proof before it can be fenced.
         let touched: BTreeSet<_> = seen.iter().map(|(_, key)| key).collect();
+        let lower = self.lower()?;
+        let mut absent = false;
         for (slot, old) in &merged {
             cancel.check()?;
-            if touched.contains(&slot.1) && !seen.contains(slot) {
+            if seen.contains(slot) {
+                continue;
+            }
+            if touched.contains(&slot.1) {
                 suspected.insert(old.identity.clone());
+            } else if old.updated_at >= lower {
+                absent = true;
             }
         }
         if !suspected.is_empty() {
@@ -132,16 +139,9 @@ impl Checkpoint {
         isolation::project(&mut new.rows, policy, true)?;
         let present = counts(&new.rows);
         let expected = present.with_missing(missing)?;
-        // A new key can mask deletion of a visible or missing key even
-        // when the physical total is unchanged. Confirm with both passes.
-        if expected.song > total.song
-            || expected.album > total.album
-            || expected.artist > total.artist
-        {
+        // Unseen additions may offset window deletions even at equal totals.
+        if absent || expected != total {
             return Err(Error::InventoryDue);
-        }
-        if expected != total {
-            return Err(Error::Inventory);
         }
         new.proof = proof(s.before, present, s.scan, &new.rows)?;
         new.proof
@@ -427,13 +427,13 @@ impl Window {
             }
         }
         rows.sort_unstable_by(|a, b| a.identity.cmp(&b.identity));
+        let mut groups = Vec::new();
         for group in rows
             .chunk_by(|a, b| a.identity.kind == b.identity.kind && a.identity.id == b.identity.id)
         {
-            if self.groups.binary_search(&group_hash(group)?).is_err() {
-                return Ok(false);
-            }
+            groups.push(group_hash(group)?);
         }
-        Ok(true)
+        groups.sort_unstable();
+        Ok(groups == self.groups)
     }
 }

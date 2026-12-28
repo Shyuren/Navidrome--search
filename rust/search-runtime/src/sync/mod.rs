@@ -502,7 +502,15 @@ impl Checkpoint {
         deletion_epoch: DeletionEpoch,
         now: i64,
     ) -> Result<Self> {
-        Self::consume(pair.clone(), policy, position, binding, deletion_epoch, now)
+        Self::consume(
+            pair.clone(),
+            policy,
+            position,
+            binding,
+            deletion_epoch,
+            now,
+            false,
+        )
     }
     pub(crate) fn consume(
         pair: InventoryPair,
@@ -511,6 +519,7 @@ impl Checkpoint {
         binding: Binding,
         deletion_epoch: DeletionEpoch,
         now: i64,
+        replacing: bool,
     ) -> Result<Self> {
         position.wire()?;
         pair.cancel.check()?;
@@ -523,7 +532,6 @@ impl Checkpoint {
             return Err(Error::Invalid);
         }
         let mut cp = Self {
-            proof: inv.proof,
             position,
             binding,
             deletion_epoch,
@@ -532,7 +540,16 @@ impl Checkpoint {
                 .iter()
                 .map(|r| r.updated_at)
                 .max()
+                .or_else(|| {
+                    // Only a verified empty replacement may start without a watermark.
+                    (replacing
+                        && policy.m6.is_none()
+                        && inv.proof.authoritative_counts == Counts::default()
+                        && inv.proof.missing_counts == Some(Counts::default()))
+                    .then_some(0)
+                })
                 .ok_or(Error::Inventory)?,
+            proof: inv.proof,
             last_full_inventory_at: now,
             policy_version: policy.version.clone(),
             policy_digest: inv.policy_digest.clone(),

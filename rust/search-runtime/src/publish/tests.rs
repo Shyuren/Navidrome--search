@@ -1514,3 +1514,69 @@ fn missing_only_inventory_replays_and_survives_idle_polls() {
         assert_eq!(w.checkpoint().unwrap(), live);
     }
 }
+
+#[test]
+fn same_second_missing_swap_cannot_reuse_stale_shadow() {
+    struct Missing(Source, &'static str);
+    impl sync::Source for Missing {
+        fn scan(&mut self, lower: Option<i64>) -> sync::Result<sync::Scan> {
+            self.0.scan(lower)
+        }
+        fn take_missing_rows(&mut self) -> sync::MissingRows {
+            sync::MissingRows::from([(
+                ("song".into(), self.1.into()),
+                sync::MissingRow {
+                    libraries: vec!["1".into()],
+                    raw: serde_json::json!({"id": self.1,"missing":true}),
+                },
+            )])
+        }
+    }
+    let dir = Temp::new(119000);
+    let mut w = dir.open(true);
+    let mut src = Missing(Source::new(&w, 0), "a");
+    let pair = sync::InventoryPair::read(&mut src, &policy()).unwrap();
+    let candidate = w.stage_owned("r9".into(), pair, &policy(), 1).unwrap();
+    w.publish_full(candidate, None).unwrap();
+    let shadow = w.checkpoint().unwrap();
+    src.1 = "b";
+    let live = w
+        .inventory(&mut src, &policy(), 1, BTreeSet::new())
+        .unwrap();
+    assert_eq!(live.position, shadow.position);
+    drop(w);
+    assert_eq!(dir.open(false).checkpoint().unwrap(), live);
+    let path = dir.0.join(format!("outbox-{}", hash(b"r9")));
+    let db = sync::SealedDb::open(&path, false).unwrap();
+    let original = db
+        .query("SELECT body FROM checkpoint", &[])
+        .unwrap()
+        .remove(0)
+        .remove(0);
+    let body = serde_json::to_string(&shadow).unwrap();
+    assert_eq!(body.len(), original.len());
+    assert_eq!(
+        original
+            .bytes()
+            .zip(body.bytes())
+            .filter(|(a, b)| a != b)
+            .collect::<Vec<_>>(),
+        vec![(b'b', b'a')]
+    );
+    db.query("UPDATE checkpoint SET body=?", &[&body]).unwrap();
+    drop(db);
+    assert!(Outbox::open(&path, &shadow).is_err());
+    assert!(PublishAuthority::open(
+        &dir.0,
+        journal::Source {
+            key: "api",
+            url: "local",
+            user: "test",
+            index: "disk"
+        },
+        &hash(b"schema"),
+        false,
+        |s| s.libraries == BTreeSet::from(["1".into()])
+    )
+    .is_err());
+}
