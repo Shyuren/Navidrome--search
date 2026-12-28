@@ -272,3 +272,34 @@ fn m6_exact_shape_and_fixed_diagnostics() {
         }
     }
 }
+
+#[test]
+fn wal_missing_blank_artist_is_rejected_before_filtering() {
+    let root = Temp::new();
+    let path = root.0.join("media.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE library(id INTEGER PRIMARY KEY);
+         INSERT INTO library VALUES(1);
+         CREATE TABLE property(key,value);
+         INSERT INTO property VALUES('InstanceUUID','fixture'),('IDGeneration','1');
+         CREATE TABLE media_file(id TEXT PRIMARY KEY,title,library_id,updated_at);
+         CREATE TABLE album(id TEXT PRIMARY KEY,name,library_id,updated_at);
+         CREATE TABLE artist(id TEXT PRIMARY KEY,name,library_id,updated_at,missing);
+         INSERT INTO artist VALUES('unbound',' ',1,'2026-12-27T10:00:00Z',1);",
+    )
+    .unwrap();
+    let (mut source, _stop) = upstream(
+        SyncConfig {
+            mode: "db",
+            db: Some(path),
+            ..Default::default()
+        },
+        "http://127.0.0.1:1".into(),
+    );
+    assert!(matches!(
+        source.scan(None),
+        Err(Error::Isolation("member.blank", "artist"))
+    ));
+}

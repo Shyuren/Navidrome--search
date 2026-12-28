@@ -243,6 +243,18 @@ impl Upstream {
                         return Err(Error::Scope);
                     }
                     if super::missing(&data)? {
+                        for library in &libraries {
+                            let row = record(
+                                kind,
+                                &cursor,
+                                &title,
+                                &library.to_string(),
+                                updated,
+                                &data,
+                            )?;
+                            self.policy
+                                .validate_missing(&self.binding.source_key, row)?;
+                        }
                         self.missing.insert(
                             (
                                 if kind == Kind::Song { "song" } else { table }.to_owned(),

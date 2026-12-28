@@ -300,6 +300,15 @@ impl Policy {
         })
     }
     pub(crate) fn detailed(&self, source: &str, row: Record) -> Result<Member> {
+        self.classify_record(source, row, false)
+    }
+
+    /// Apply the same raw-name policy before excluding a native missing row.
+    pub fn validate_missing(&self, source: &str, row: Record) -> Result<()> {
+        self.classify_record(source, row, true).map(drop)
+    }
+
+    fn classify_record(&self, source: &str, row: Record, missing: bool) -> Result<Member> {
         let mut d = row.doc;
         let identity = Identity::of(&d);
         let manual = self.manual(
@@ -308,7 +317,7 @@ impl Policy {
             &identity.id,
             &identity.library,
             &d.name,
-            false,
+            missing,
         )?;
         let entity = kind(d.key.kind);
         let a = self.verified_names.iter().find(|a| a.identity == identity);

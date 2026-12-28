@@ -599,6 +599,7 @@ async fn sigterm_during_large_work_kb_load() {
 
 #[derive(Default)]
 struct M6Origin {
+    missing_case: AtomicUsize,
     calls: AtomicUsize,
     delay: AtomicBool,
     poll: tokio::sync::Notify,
@@ -645,6 +646,16 @@ impl M6Origin {
                     "/api/album" => vec![album],
                     _ => vec![artist, json!({"id":"hidden","name":" "})],
                 };
+                match (path, self.missing_case.load(Ordering::Acquire)) {
+                    ("/api/artist", 1) => {
+                        rows[0] = json!({"id":"unbound","name":" ","missing":true})
+                    }
+                    ("/api/artist", 2) => rows[1]["missing"] = json!(true),
+                    ("/api/song", 3) => {
+                        rows.push(json!({"id":"gone","title":"Aurora Retired","missing":true}))
+                    }
+                    _ => {}
+                }
                 if path == "/api/artist" && self.anomaly.load(Ordering::Acquire) {
                     rows[0]["name"] = json!(" ")
                 }
@@ -679,6 +690,7 @@ impl M6Origin {
     }
 }
 enum Scenario {
+    Missing(usize),
     Blank,
     Revocation,
     Latency,
@@ -700,9 +712,19 @@ async fn m6_edge(
  "artists":[entry("artist","hidden"," ")],"expected_physical":{"song":8,"album":1,"artist":2},
  "expected_visible":{"song":1,"album":1,"artist":1}})
     .to_string();
+    let binding = if matches!(scenario, Scenario::Missing(3)) {
+        let mut data: Value = serde_json::from_str(&binding).unwrap();
+        data["expected_physical"]["song"] = json!(9);
+        data.to_string()
+    } else {
+        binding
+    };
     let file = root.0.join("binding.json");
     fs::write(&file, &binding).unwrap();
     let origin = Arc::new(M6Origin::default());
+    if let Scenario::Missing(case) = scenario {
+        origin.missing_case.store(case, Ordering::Release);
+    }
     let interval = if matches!(scenario, Scenario::Revocation) {
         "1"
     } else {
@@ -858,6 +880,37 @@ async fn m6_loopback_native_and_stock_with_readiness() {
         assert!(samples[37] < Duration::from_millis(45));
     }
     assert_eq!(origin.calls.load(Ordering::SeqCst), 240);
+    edge.shutdown().await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn m6_missing_unbound_blank_and_manual_artist_fail_closed() {
+    for (case, code) in [(1, "member.blank"), (2, "binding.missing")] {
+        let root = Temp::new("missing-artist");
+        let (edge, _, task) = m6_edge(&root, Scenario::Missing(case)).await;
+        edge.wait("last_poll", json!("failed")).await;
+        let status = edge.status().await;
+        assert_eq!(status["ready"], false);
+        assert_eq!(status["last_error_subcode"], code, "{status}");
+        assert!(!status.to_string().contains("unbound"));
+        edge.shutdown().await;
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn m6_missing_valid_song_is_filtered_on_publish() {
+    let root = Temp::new("missing-song");
+    let (edge, _, task) = m6_edge(&root, Scenario::Missing(3)).await;
+    edge.wait("ready", json!(true)).await;
+    let response = edge.get("/api/song?q=Aurora").await;
+    assert!(
+        response.starts_with("HTTP/1.1 200")
+            && response.contains("Aurora")
+            && !response.contains("Retired"),
+        "{response}"
+    );
     edge.shutdown().await;
     task.abort();
 }

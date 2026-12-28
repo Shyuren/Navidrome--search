@@ -542,7 +542,10 @@ impl Api for &mut Upstream {
                         return Err(Error::Isolation("binding.duplicate", endpoint));
                     }
                 }
+                let projected = record(kind, id, raw, &library, updated, row)?;
                 if absent {
+                    self.policy
+                        .validate_missing(&self.binding.source_key, projected.clone())?;
                     self.missing.insert(
                         (endpoint.into(), field("id")?.into()),
                         sync::MissingRow {
@@ -551,7 +554,7 @@ impl Api for &mut Upstream {
                         },
                     );
                 }
-                record(kind, id, raw, &library, updated, row)
+                Ok(projected)
             })
             .collect::<Result<_>>()?;
         Ok(Response::Page(Page { total, rows }))
