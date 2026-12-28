@@ -592,3 +592,40 @@ async fn parity_optional_song_and_relation_safety() {
         }
     }
 }
+
+#[tokio::test]
+async fn song_credential_suffixes_and_music_keys() {
+    for (key, status) in [
+        ("db_password", 503),
+        ("myToken", 503),
+        ("api_key", 503),
+        ("client_secret", 503),
+        ("colorToken", 503),
+        ("userPasswd", 503),
+        ("userSalt", 503),
+        ("myCookie", 503),
+        ("httpAuthorization", 503),
+        ("clientAuth", 503),
+        ("userCredential", 503),
+        ("myAccessKey", 503),
+        ("mySecretKey", 503),
+        ("myPrivateKey", 503),
+        ("mySessionId", 503),
+        ("mySessionToken", 503),
+        ("key", 200),
+        ("initialKey", 200),
+        ("sortKey", 200),
+        ("lyrics", 200),
+    ] {
+        let h = fixture(1).await;
+        let row=serde_json::json!([{"id":"a","title":"test","libraryId":1,"extension":{(key):"ordinary"}}]).to_string();
+        for _ in 0..2 {
+            h.push(reply(200, row.clone()));
+        }
+        let response = h.run(SONG, "q=test").await;
+        assert_eq!(response.status(), status, "{key}");
+        if status == 200 {
+            assert!(body(response).await.contains(key));
+        }
+    }
+}

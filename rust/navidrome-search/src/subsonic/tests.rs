@@ -1601,3 +1601,48 @@ async fn parity_rich_fallback_json_xml() {
  server.abort();
  }
 }
+
+#[tokio::test]
+async fn fallback_credential_suffixes_and_music_keys() {
+    for (key, status) in [
+        ("db_password", 502),
+        ("myToken", 502),
+        ("api_key", 502),
+        ("client_secret", 502),
+        ("key", 200),
+        ("initialKey", 200),
+        ("sortKey", 200),
+        ("lyrics", 200),
+    ] {
+        let song = format!("<song {key}='ordinary'/>");
+        let expected = song.clone();
+        let (config, server) = serve(Router::new().fallback(move |r: Request| { let song=song.clone(); async move {
+            match r.uri().path() {
+                "/rest/getMusicFolders.view" => FOLDERS.to_owned(),
+                "/rest/search3" => format!(r#"<subsonic-response status="ok"><searchResult3>{song}</searchResult3></subsonic-response>"#),
+                _ => panic!("unexpected read"),
+            }
+        }})).await;
+        let mut h = hook(Fixture::default());
+        h.config.stock_version = None;
+        let mut s = search();
+        s.params[0].1 = "xml".into();
+        let response = h
+            .handle(
+                s,
+                Request::get("/rest/search3?p=sentinel")
+                    .body(Body::empty())
+                    .unwrap(),
+                Pool::new(config).unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), status, "{key}");
+        let data = body(response).await;
+        if status == 502 {
+            assert!(data.is_empty());
+        } else {
+            assert!(data.contains(&expected));
+        }
+        server.abort();
+    }
+}

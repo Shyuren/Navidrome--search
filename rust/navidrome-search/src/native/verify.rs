@@ -71,21 +71,16 @@ pub fn public_key(key: &str) -> bool {
         "salt",
         "apikey",
         "sessionid",
+        "session",
+        "auth",
+        "credential",
+        "credentials",
+        "accesskey",
+        "secretkey",
+        "privatekey",
     ];
-    !sensitive.contains(&normalized.as_str())
-        && !matches!(
-            normalized.as_str(),
-            "accesstoken"
-                | "refreshtoken"
-                | "clientsecret"
-                | "authtoken"
-                | "bearertoken"
-                | "auth"
-                | "session"
-                | "p"
-                | "t"
-                | "s"
-        )
+    !sensitive.iter().any(|suffix| normalized.ends_with(suffix))
+        && !matches!(normalized.as_str(), "p" | "t" | "s")
 }
 pub fn echoes(value: &Value, secrets: &[String]) -> bool {
     let contains = |s: &str| {
@@ -99,6 +94,38 @@ pub fn echoes(value: &Value, secrets: &[String]) -> bool {
         Value::Array(a) => a.iter().any(|v| echoes(v, secrets)),
         _ => false,
     }
+}
+// Only the song extension can carry a CSS basic color keyword as colorToken.
+fn song_extension(value: &Value) -> bool {
+    value.object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            if key == "colorToken" {
+                matches!(
+                    value.text(),
+                    Some(
+                        "black"
+                            | "silver"
+                            | "gray"
+                            | "white"
+                            | "maroon"
+                            | "red"
+                            | "purple"
+                            | "fuchsia"
+                            | "green"
+                            | "lime"
+                            | "olive"
+                            | "yellow"
+                            | "navy"
+                            | "blue"
+                            | "teal"
+                            | "aqua"
+                    )
+                )
+            } else {
+                public_key(key) && public(value)
+            }
+        })
+    })
 }
 pub fn public(value: &Value) -> bool {
     match value {
@@ -196,7 +223,7 @@ fn sanitize(
             *detail = Event::native_503_projection_key;
             return None;
         }
-        if public(value) {
+        if public(value) || (kind == Kind::Song && key == "extension" && song_extension(value)) {
             continue;
         }
         if kind == Kind::Album
