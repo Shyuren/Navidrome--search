@@ -42,6 +42,20 @@ fn verify_keys(state: &Path, bindings: &Path, version: &str) {
 }
 
 pub async fn check(root: &Path, url: &str, rows: &[Doc], sub: &str, mock: &Mock) {
+    let mut rows = rows.to_vec();
+    let template = rows
+        .iter()
+        .find(|doc| doc.key.kind == search_runtime::Kind::Song)
+        .unwrap()
+        .clone();
+    for id in ["pin-zero", "pin-absent", "album-null-rid", "album-empty-rid"] {
+        let mut doc = template.clone();
+        doc.key.id = id.into();
+        doc.instance = id.into();
+        doc.name = id.into();
+        rows.push(doc);
+    }
+    let rows = rows.as_slice();
     let snapshot = root.join("sealed");
     fs::create_dir(&snapshot).unwrap();
     let mut oracle = Command::new("python3")

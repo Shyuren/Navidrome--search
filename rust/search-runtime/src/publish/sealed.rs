@@ -90,7 +90,7 @@ impl Projection {
     fn recording(&mut self, db: &Connection, rid: &str, confidence: u64) -> Result<()> {
         ensure(
             !rid.is_empty()
-                && (850..=1000).contains(&confidence)
+                && confidence <= 1000
                 && scalar(db, "SELECT rid FROM recording WHERE rid=?", &[rid])? == rid,
         )?;
         let rules = query::<3>(
