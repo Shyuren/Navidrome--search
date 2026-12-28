@@ -472,3 +472,158 @@ async fn deterministic_648_native_requests() {
     assert_eq!(harness.fake.live.load(SeqCst), 0);
     assert_eq!(harness.fake.checks.load(SeqCst), 1296)
 }
+
+struct SingleIndex;
+impl Backend for SingleIndex {
+    type Session = Self;
+    type CommitGuard<'a> = ();
+    fn libraries(&self) -> Option<Vec<i32>> {
+        Some(vec![1])
+    }
+    fn instance(&self, _: &ReadStamp, library: &str, key: &EntityRef, _: Option<&str>) -> bool {
+        library == "1" && key.id == "a"
+    }
+    fn ready(&self) -> bool {
+        true
+    }
+    fn acquire(&self, _: &Budget) -> Result<Self, SearchError> {
+        Ok(Self)
+    }
+    fn aliases(&self) -> Arc<AliasSnapshot> {
+        Arc::default()
+    }
+    fn approvals(&self, _: &ReadStamp) -> Result<Arc<[Approval]>, SearchError> {
+        Ok(Arc::default())
+    }
+    fn commit_guard(
+        &self,
+        _: &ReadStamp,
+        _: &[EntityRef],
+        _: &[Approval],
+    ) -> Result<(), SearchError> {
+        Ok(())
+    }
+}
+impl SearchSession for SingleIndex {
+    fn stamp(&self) -> ReadStamp {
+        stamp()
+    }
+    fn search(&self, p: SearchPlan, _: &Budget) -> Result<CandidateSet, SearchError> {
+        assert_eq!(p.libraries, ["1"]);
+        let mut set = CandidateSet {
+            stamp: stamp(),
+            hits: vec![],
+            cut: vec![],
+        };
+        if p.q != "gundamAB" {
+            set.hits.push(Hit {
+                key: EntityRef {
+                    kind: p.kinds[0],
+                    id: "a".into(),
+                },
+                library: "1".into(),
+                score: 1,
+                mask: 0,
+                evidence: serde_json::from_str(
+                    r#"[{"lane":"literal","role":"title","start":0,"end":1,"confidence":1}]"#,
+                )
+                .unwrap(),
+            });
+            if p.q != "test" {
+                set.cut.push(Cut::Soft)
+            }
+        }
+        Ok(set)
+    }
+    fn rank(&self, v: VerifiedHits, _: &Budget) -> Result<RankedSet, SearchError> {
+        Ok(RankedSet {
+            order: v.accepted.iter().map(|a| a.hit).collect(),
+            folded: vec![],
+        })
+    }
+    fn check(&self, _: &[EntityRef]) -> Result<(), SearchError> {
+        Ok(())
+    }
+}
+async fn single_index_request(
+    h: &Harness,
+    libraries: Vec<i32>,
+    caller: Vec<i32>,
+    kind: Kind,
+    raw: &str,
+) -> Response {
+    let hook = NativeHook::new(
+        Arc::new(SingleIndex),
+        &h.config,
+        libraries,
+        vec![kind],
+        false,
+    );
+    let (path, endpoint) = if kind == Kind::Song {
+        ("/api/song", Endpoint::Song)
+    } else {
+        ("/api/album", Endpoint::Album)
+    };
+    let search = Search {
+        endpoint,
+        mode: Mode::Ids,
+        term: parse(path, raw).unwrap().term,
+        params: params(raw),
+        form: vec![],
+        libraries: caller,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+    };
+    hook.handle(
+        search,
+        Request::get(format!("{path}?{raw}"))
+            .body(Body::empty())
+            .unwrap(),
+        h.pool.clone(),
+    )
+    .await
+}
+#[tokio::test]
+async fn missing_library_requires_matching_single_authorization() {
+    for (kind, row) in [
+        (Kind::Song, r#"[{"id":"a","title":"test"}]"#),
+        (Kind::Album, r#"[{"id":"a","name":"test"}]"#),
+    ] {
+        for (libraries, caller, status) in [
+            (vec![1, 2], vec![], 503),
+            (vec![1], vec![1, 2], 503),
+            (vec![1], vec![2], 503),
+            (vec![1], vec![1], 200),
+            (vec![1], vec![], 200),
+        ] {
+            let h = Harness::new(Fake::default(), vec![1]).await;
+            for _ in 0..2 {
+                h.push(reply(200, row))
+            }
+            let response = single_index_request(&h, libraries, caller, kind, "q=test").await;
+            assert_eq!(response.status(), status);
+            assert_eq!(body(response).await.contains("test"), status == 200);
+        }
+    }
+}
+#[tokio::test]
+async fn soft_extension_short_page_uses_native_fallback() {
+    let h = Harness::new(Fake::default(), vec![1]).await;
+    for _ in 0..2 {
+        h.push(reply(
+            200,
+            r#"[{"id":"a","title":"gundamAB","libraryId":1}]"#,
+        ))
+    }
+    h.push(reply(200, r#"[{"id":"fallback","title":"gundamAB"}]"#));
+    let response = single_index_request(
+        &h,
+        vec![1],
+        vec![],
+        Kind::Song,
+        "q=gundamAB&_start=1&_end=2",
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert!(body(response).await.contains("fallback"));
+    assert_eq!(h.seen.lock().unwrap().len(), 3);
+}

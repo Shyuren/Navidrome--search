@@ -179,6 +179,7 @@ impl<Source: Backend> NativeHook<Source> {
         }
         crate::http::diagnostics::recall(&set);
         parts.retain(|part| part.stamp == set.stamp);
+        let truncated = !set.cut.is_empty() || parts.iter().any(|part| !part.cut.is_empty());
         let hits = set
             .hits
             .into_iter()
@@ -192,7 +193,7 @@ impl<Source: Backend> NativeHook<Source> {
             session: Arc::new(session),
             stamp: set.stamp,
             hits: merge(hits, parts),
-            truncated: !set.cut.is_empty(),
+            truncated,
             aliases,
         })
     }

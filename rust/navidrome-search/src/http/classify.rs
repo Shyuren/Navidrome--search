@@ -46,17 +46,33 @@ pub(super) fn native_params(
     request: &Request,
     endpoint: Endpoint,
     mode: Mode,
-) -> Option<(Pairs, String)> {
-    let params = pairs(request.uri().query().unwrap_or_default(), None).ok()?;
+) -> Result<Option<(Pairs, String)>, u16> {
+    let Ok(mut params) = pairs(request.uri().query().unwrap_or_default(), None) else {
+        return Ok(None);
+    };
+    if mode == Mode::Ids {
+        // Collapse equivalent aliases before classifying a single text source.
+        let mut aliases = params
+            .iter()
+            .filter(|(key, _)| matches!(key.as_str(), "q" | "query"));
+        if let Some((_, first)) = aliases.next() {
+            if aliases.any(|(_, value)| value != first) {
+                return Err(400);
+            }
+            let mut seen = false;
+            params.retain(|(key, _)| {
+                !matches!(key.as_str(), "q" | "query") || !std::mem::replace(&mut seen, true)
+            });
+        }
+    }
     if jsonp_format(&params)
         || params
             .iter()
             .any(|(key, _)| matches!(key.as_str(), "callback" | "jsonp"))
     {
-        return None;
+        return Ok(None);
     }
-    let term = native::term(&params, endpoint, mode)?;
-    Some((params, term))
+    Ok(native::term(&params, endpoint, mode).map(|term| (params, term)))
 }
 fn pairs(raw: &str, limit: Option<usize>) -> Result<Pairs, u16> {
     let mut result = vec![];

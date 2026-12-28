@@ -205,7 +205,11 @@ async fn dispatch(
     let search = if let Some(endpoint) = native(path.strip_suffix('/').unwrap_or(path))
         .filter(|_| request.method() == Method::GET && config.native != Mode::Passthrough)
     {
-        classify::native_params(&request, endpoint, config.native).map(|(params, term)| Search {
+        match classify::native_params(&request, endpoint, config.native) {
+            Ok(input) => input,
+            Err(code) => return failure(code),
+        }
+        .map(|(params, term)| Search {
             endpoint,
             mode: config.native,
             term,

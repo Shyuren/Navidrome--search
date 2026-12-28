@@ -444,10 +444,13 @@ impl<R: Runtime> Hook<R> {
         plan.complete(&verified)?;
         let ranked = catalog.rank(verified)?;
         plan.complete(&ranked)?;
-        // With no reads, the last scope proof itself starts the empty commit.
-        let empty_commit = (!wide && plan.items.is_empty()).then(|| catalog.commit_budget());
+        // Local-only empty searches retain the primary deadline. WAN scope
+        // checks run under the request deadline, outside the commit stage.
         c.recheck(&scope).await?;
-        let commit = empty_commit.unwrap_or_else(|| catalog.commit_budget());
+        if !self.config.wan && plan.items.is_empty() {
+            catalog.check_primary()?;
+        }
+        let commit = catalog.commit_budget();
         commit.check(Instant::now()).map_err(|_| Stale)?;
         let _guard = self
             .runtime

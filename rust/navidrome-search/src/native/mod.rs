@@ -131,6 +131,7 @@ impl<Source: Backend> NativeHook<Source> {
         &self,
         spec: &NativeSpec,
         caller: Caller<'_>,
+        caller_libraries: &[i32],
         committing: &mut bool,
         stage: &mut Event,
     ) -> Result<Response, Stop> {
@@ -143,7 +144,10 @@ impl<Source: Backend> NativeHook<Source> {
         let mut libraries = spec.libraries(allowed).ok_or(Stop::Fallback)?;
         libraries.sort();
         libraries.dedup();
-        let single = allowed.len() == 1 && libraries == [allowed[0].to_string()];
+        let single = allowed.len() == 1
+            && self.libraries == allowed
+            && (caller_libraries.is_empty() || caller_libraries == allowed)
+            && libraries == [allowed[0].to_string()];
         let control = recall::Cancel(Budget::default().stage(caller.end.into_std(), Budget::HARD));
         let budget = &control.0;
         let recall::Recall {
@@ -306,7 +310,13 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
         let mut stage = Event::native_503_recall;
         match tokio::time::timeout_at(
             end,
-            self.enhance(&spec, caller, &mut committing, &mut stage),
+            self.enhance(
+                &spec,
+                caller,
+                &search.libraries,
+                &mut committing,
+                &mut stage,
+            ),
         )
         .await
         {

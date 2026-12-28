@@ -29,6 +29,7 @@ pub(super) struct Catalog<S> {
     end: Instant,
     items: Vec<Candidate>,
     strict: bool,
+    truncated: HashSet<Kind>,
 }
 fn engine(e: SearchError) -> Stop {
     match e {
@@ -158,6 +159,7 @@ impl<R: Runtime> Hook<R> {
             );
         let optional_budget = Budget::default().stage(until, Budget::SOFT);
         let mut extra = vec![];
+        let mut truncated = HashSet::new();
         for (q, k) in aliases.expand(&s.query, &kinds, &stamp).map_err(engine)? {
             if until
                 .min(optional_budget.hard_deadline())
@@ -171,6 +173,9 @@ impl<R: Runtime> Hook<R> {
                     && Instant::now() < until
                     && lease.check(&[]).is_ok()
                 {
+                    if !set.hits.is_empty() && !set.cut.is_empty() {
+                        truncated.insert(k);
+                    }
                     extra.extend(set.hits)
                 }
             }
@@ -239,6 +244,14 @@ impl<R: Runtime> Hook<R> {
                 return Err(Stale);
             }
             strict = false;
+            // Each split has its own limit. A full album/artist window
+            // must not consume the extension slots of the song search.
+            if !extra.is_empty() {
+                let (songs, others) = items.into_iter().partition(|c| c.hit.key.kind == Song);
+                let (song_extra, other_extra) = extra.into_iter().partition(|h| h.key.kind == Song);
+                items = merge(songs, song_extra, limit);
+                items.extend(merge(others, other_extra, limit));
+            }
         } else {
             append(set.hits, 0);
             if !extra.is_empty() {
@@ -260,6 +273,7 @@ impl<R: Runtime> Hook<R> {
             end,
             items,
             strict,
+            truncated,
         };
         result.budget.check(Instant::now()).map_err(engine)?;
         result.check_sessions(&[])?;
@@ -267,6 +281,9 @@ impl<R: Runtime> Hook<R> {
     }
 }
 impl<S: SearchSession> Catalog<S> {
+    pub fn check_primary(&self) -> Flow<()> {
+        self.budget.check(Instant::now()).map_err(|_| Stale)
+    }
     // Inside the commit guard even a deadline or cancellation is terminal.
     pub fn commit_budget(&self) -> Budget {
         self.budget.stage(self.end, Budget::HARD)
@@ -292,7 +309,7 @@ impl<S: SearchSession> Catalog<S> {
                 .iter()
                 .filter(|c| c.hit.key.kind == p.kind)
                 .collect();
-            if self.strict && rows.len() < p.end() {
+            if (self.strict || self.truncated.contains(&p.kind)) && rows.len() < p.end() {
                 return Err(Unavailable);
             }
             groups.push((p, rows, 0usize))
@@ -318,7 +335,7 @@ impl<S: SearchSession> Catalog<S> {
             }
         }
         for (p, rows, n) in groups {
-            if self.strict || n < rows.len() {
+            if self.strict || self.truncated.contains(&p.kind) || n < rows.len() {
                 required.push((p.kind, p.end()))
             }
         }

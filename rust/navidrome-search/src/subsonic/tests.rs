@@ -1108,3 +1108,154 @@ async fn expired_primary_budget_at_commit_never_falls_back() {
     assert_eq!(response.status(), 503);
     server.abort();
 }
+
+#[derive(Clone)]
+struct ExtensionRuntime {
+    stamp: ReadStamp,
+    quota: bool,
+    splits: Arc<AtomicUsize>,
+}
+impl Runtime for ExtensionRuntime {
+    type Session = Self;
+    type Guard = ();
+    fn current(&self) -> (ReadStamp, RoutingEpoch) {
+        (self.stamp.clone(), RoutingEpoch(1))
+    }
+    fn acquire(&self, _: &Budget) -> Result<Self, SearchError> {
+        Ok(self.clone())
+    }
+    fn instance(&self, _: &ReadStamp, _: &str, _: &EntityRef, _: Option<&str>) -> bool {
+        true
+    }
+    fn guard(&self, _: &ReadStamp, _: RoutingEpoch, _: &[EntityRef]) -> Option<()> {
+        Some(())
+    }
+    fn approval(&self, _: &ReadStamp, _: &str, _: &EntityRef) -> Option<Approval> {
+        None
+    }
+}
+impl SearchSession for ExtensionRuntime {
+    fn stamp(&self) -> ReadStamp {
+        self.stamp.clone()
+    }
+    fn search(&self, p: SearchPlan, _: &Budget) -> Result<CandidateSet, SearchError> {
+        let mut set = CandidateSet {
+            stamp: self.stamp(),
+            hits: vec![],
+            cut: vec![],
+        };
+        if p.q != "gundamAB" {
+            if p.kinds == [Song] {
+                let mut song = candidate(Song, 7).hit;
+                song.evidence = serde_json::from_str(
+                    r#"[{"lane":"work_kb","role":"title","start":0,"end":1,"confidence":1}]"#,
+                )
+                .unwrap();
+                set.hits.push(song);
+                if !self.quota {
+                    set.cut.push(Cut::Soft)
+                }
+            }
+        } else if self.quota {
+            if p.kinds.contains(&Album) {
+                set.hits
+                    .extend((0..p.limit).map(|i| candidate(Album, i).hit));
+            }
+            if p.kinds.len() > 1 {
+                set.cut.push(Cut::Quota)
+            } else {
+                self.splits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Ok(set)
+    }
+    fn rank(&self, _: VerifiedHits, _: &Budget) -> Result<RankedSet, SearchError> {
+        unreachable!()
+    }
+    fn check(&self, _: &[EntityRef]) -> Result<(), SearchError> {
+        Ok(())
+    }
+}
+fn extension_page(quota: bool) {
+    let base = hook(Fixture::default());
+    let runtime = ExtensionRuntime {
+        stamp: base.runtime.current().0,
+        quota,
+        splits: Arc::default(),
+    };
+    let h = Hook::new(runtime, base.expander, base.config);
+    let mut s = spec();
+    s.query = "gundamAB".into();
+    s.pages[0].offset = usize::from(!quota);
+    s.pages[0].count = 1;
+    if quota {
+        s.pages.push(Page {
+            kind: Album,
+            offset: 0,
+            count: 1,
+        })
+    }
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)
+        .ok()
+        .unwrap();
+    let catalog = h
+        .recall(&s, &scope, true, Instant::now() + Duration::from_secs(2))
+        .ok()
+        .unwrap();
+    let plan = catalog.plan(&s, 64);
+    if quota {
+        assert_eq!(h.runtime.splits.load(Ordering::SeqCst), 2);
+        let items = plan.ok().unwrap().items;
+        assert_eq!(items.len(), 4);
+        assert!(items
+            .iter()
+            .any(|c| c.hit.key.kind == Song && c.hit.key.id == "7" && c.index.is_none()));
+        assert!(items
+            .iter()
+            .any(|c| c.hit.key.kind == Album && c.index == Some((2, 0))));
+    } else {
+        assert!(matches!(plan, Err(Unavailable)));
+        s.pages[0].offset = 0;
+        assert_eq!(catalog.plan(&s, 64).ok().unwrap().items[0].hit.key.id, "7");
+    }
+}
+#[test]
+fn soft_extension_short_page_cannot_render_empty() {
+    extension_page(false)
+}
+#[test]
+fn quota_split_preserves_extension_only_song() {
+    extension_page(true)
+}
+
+#[tokio::test]
+async fn narrow_wan_empty_commit_follows_slow_final_authorization() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let calls = reads.clone();
+    let (config, server) = serve(Router::new().fallback(move |r: Request| {
+        let calls = calls.clone();
+        async move {
+            assert_eq!(r.uri().path(), "/rest/getMusicFolders.view");
+            if calls.fetch_add(1, Ordering::SeqCst) == 3 {
+                tokio::time::sleep(Duration::from_millis(130)).await;
+            }
+            FOLDERS
+        }
+    }))
+    .await;
+    let mut h = hook(Fixture::default());
+    h.config.wan = true;
+    let mut s = search();
+    s.deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+    let response = h
+        .handle(
+            s,
+            Request::get("/rest/search3").body(Body::empty()).unwrap(),
+            Pool::new(config).unwrap(),
+        )
+        .await;
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(response.status(), 200);
+    assert!(body(response).await.contains("searchResult3"));
+    server.abort();
+}

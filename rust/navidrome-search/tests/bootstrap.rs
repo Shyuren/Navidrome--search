@@ -1650,3 +1650,53 @@ async fn last_visible_song_leaves_only_missing_rows() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn repeated_native_aliases_reach_field_only_upstream() {
+    let root = Temp::new("duplicate-native-aliases");
+    let origin = Arc::new(Origin::default());
+    origin.full_requests.store(2, Ordering::SeqCst);
+    let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", sock.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move |req: Request| {
+        let state = origin.clone();
+        async move {
+            let query = req.uri().query().unwrap_or_default();
+            if !query.contains("_start=64") {
+                return state.respond(req).await;
+            }
+            let field = if req.uri().path() == "/api/song" {
+                "title"
+            } else {
+                "name"
+            };
+            let filtered = query == format!("{field}=demo&_start=64&_end=65");
+            json!([{"id":"one",field:if filtered {"demo"} else {"unfiltered"}}])
+                .to_string()
+                .into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(sock, router).await.unwrap() });
+    let edge = Edge::launch(&root, &url, false, false).await;
+    edge.wait("ready", json!(true)).await;
+    for path in [
+        "/api/song?q=demo&q=demo&_start=64&_end=65",
+        "/api/album?query=demo&query=demo&_start=64&_end=65",
+        "/api/artist?q=demo&query=demo&_start=64&_end=65",
+    ] {
+        let response = edge.get(path).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200")
+                && response.contains("demo")
+                && !response.contains("unfiltered"),
+            "{response}"
+        );
+    }
+    for keys in ["q=demo&q=other", "query=demo&q=other"] {
+        let response = edge
+            .get(&format!("/api/song?{keys}&_start=64&_end=65"))
+            .await;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+    server.abort();
+}
