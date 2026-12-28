@@ -37,6 +37,7 @@ pub enum Error {
     Inventory,
     Closure,
     Name,
+    Isolation(&'static str, &'static str),
     Unauthorized,
     Scope,
     Forbidden,
@@ -128,9 +129,11 @@ pub struct Counts {
 }
 fn counts(rows: &[Member]) -> Counts {
     let mut c = Counts::default();
-    let mut seen = BTreeSet::new();
+    let mut previous = None;
     for r in rows {
-        if seen.insert(r.identity.key()) {
+        let key = (&r.identity.kind, &r.identity.id);
+        if previous != Some(key) {
+            previous = Some(key);
             match r.identity.kind.as_str() {
                 "song" => c.song += 1,
                 "album" => c.album += 1,
@@ -187,8 +190,50 @@ pub trait Source {
         Cancellation::default()
     }
     fn scan(&mut self, lower_ns: Option<i64>) -> Result<Scan>;
+    fn compare(&mut self, matched: &mut Matches<'_>) -> Result<Scan> {
+        let mut scan = self.scan(None)?;
+        for row in scan.rows.drain(..) {
+            matched.accept(row)?;
+        }
+        Ok(scan)
+    }
+    fn isolation_error(&mut self, _error: &Error) {}
     fn take_missing_rows(&mut self) -> MissingRows {
         MissingRows::new()
+    }
+}
+// Only identities participate in ordering. Original names stay in memory.
+fn identity_order(a: &Record, b: &Record) -> std::cmp::Ordering {
+    fn key(r: &Record) -> (&str, &str, &str, &str) {
+        (
+            isolation::kind(r.doc.key.kind),
+            &r.doc.key.id,
+            &r.doc.library,
+            &r.doc.instance,
+        )
+    }
+    key(a).cmp(&key(b))
+}
+pub struct Matches<'a> {
+    rows: &'a [Record],
+    seen: Vec<bool>,
+    cancel: &'a Cancellation,
+}
+impl Matches<'_> {
+    pub fn reset(&mut self) {
+        self.seen.fill(false)
+    }
+    pub fn accept(&mut self, row: Record) -> Result<()> {
+        self.cancel.check()?;
+        let i = self
+            .rows
+            .binary_search_by(|r| identity_order(r, &row))
+            .map_err(|_| Error::Inventory)?;
+        if self.seen[i] || self.rows[i] != row {
+            return Err(Error::Inventory);
+        }
+        self.seen[i] = true;
+        Ok(())
     }
 }
 impl Scan {
@@ -248,10 +293,11 @@ impl Inventory {
             .into_iter()
             .map(|record| {
                 cancel.check()?;
-                policy.member(&s.before.source_key, record)
+                policy.detailed(&s.before.source_key, record)
             })
             .collect::<Result<Vec<_>>>()?;
-        rows.sort_by(|a, b| a.identity.cmp(&b.identity));
+        // Conversion preserves the sorted identity prefix used by project.
+
         cancel.check()?;
         isolation::project(&mut rows, policy, false)?;
         cancel.check()?;
@@ -273,11 +319,10 @@ impl Inventory {
         Ok(crate::chain_digest(&parts))
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct InventoryPair {
     cancel: Cancellation,
     first: Inventory,
-    second: Inventory,
 }
 impl InventoryPair {
     pub fn read(source: &mut impl Source, policy: &Policy) -> Result<Self> {
@@ -287,7 +332,13 @@ impl InventoryPair {
         a.verify()?;
         let missing = source.take_missing_rows();
         cancel.check()?;
-        let mut b = source.scan(None)?;
+        a.rows.sort_unstable_by(identity_order);
+        let mut matched = Matches {
+            seen: vec![false; a.rows.len()],
+            rows: &a.rows,
+            cancel: &cancel,
+        };
+        let b = source.compare(&mut matched)?;
         b.verify()?;
         cancel.check()?;
         // Compare private evidence in memory only. Never serialize or hash a
@@ -295,25 +346,19 @@ impl InventoryPair {
         if missing != source.take_missing_rows() {
             return Err(Error::Drift);
         }
-        a.rows.sort_by_cached_key(|r| Identity::of(&r.doc));
-        cancel.check()?;
-        b.rows.sort_by_cached_key(|r| Identity::of(&r.doc));
-        if a.rows != b.rows {
+        if !b.rows.is_empty()
+            || a.before != b.before
+            || a.scan != b.scan
+            || a.authoritative_counts != b.authoritative_counts
+            || !matched.seen.into_iter().all(|v| v)
+        {
             return Err(Error::Inventory);
         }
         let first = Inventory::from_scan(a, policy, &cancel)?;
-        let second = Inventory::from_scan(b, policy, &cancel)?;
-        if first != second {
-            return Err(Error::Inventory);
-        }
-        Ok(Self {
-            first,
-            second,
-            cancel,
-        })
+        Ok(Self { first, cancel })
     }
     pub fn passes(&self) -> (&Inventory, &Inventory) {
-        (&self.first, &self.second)
+        (&self.first, &self.first)
     }
     pub fn removed(&self, old: &Checkpoint) -> Result<BTreeSet<Identity>> {
         if self.first.proof.scope != old.proof.scope {
@@ -366,6 +411,11 @@ pub struct Checkpoint {
     pub reason: String,
 }
 impl Checkpoint {
+    pub fn matches_policy(&self, policy: &Policy) -> bool {
+        self.policy_version == policy.version
+            && digest(policy).is_ok_and(|d| d == self.policy_digest)
+    }
+
     pub fn baseline(
         pair: &InventoryPair,
         policy: &Policy,
@@ -374,9 +424,19 @@ impl Checkpoint {
         deletion_epoch: DeletionEpoch,
         now: i64,
     ) -> Result<Self> {
+        Self::consume(pair.clone(), policy, position, binding, deletion_epoch, now)
+    }
+    pub(crate) fn consume(
+        pair: InventoryPair,
+        policy: &Policy,
+        position: Position,
+        binding: Binding,
+        deletion_epoch: DeletionEpoch,
+        now: i64,
+    ) -> Result<Self> {
         position.wire()?;
         pair.cancel.check()?;
-        let inv = &pair.first;
+        let inv = pair.first;
         if position.generation.is_empty()
             || inv.policy_digest != digest(policy)?
             || binding.kb_version.is_empty()
@@ -385,7 +445,7 @@ impl Checkpoint {
             return Err(Error::Invalid);
         }
         let mut cp = Self {
-            proof: inv.proof.clone(),
+            proof: inv.proof,
             position,
             binding,
             deletion_epoch,
@@ -398,7 +458,7 @@ impl Checkpoint {
             last_full_inventory_at: now,
             policy_version: policy.version.clone(),
             policy_digest: inv.policy_digest.clone(),
-            rows: inv.rows.clone(),
+            rows: inv.rows,
             signatures: BTreeMap::new(),
             dependencies: BTreeMap::new(),
             frozen: false,

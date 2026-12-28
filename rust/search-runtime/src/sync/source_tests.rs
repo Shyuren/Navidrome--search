@@ -325,3 +325,189 @@ fn inventory_gate_uses_elapsed_utc_seconds() {
     assert_eq!(db.poll(&cp, &mut src, &p, due), Err(Error::InventoryDue));
     assert!(db.poll(&cp, &mut src, &p, due - 1).is_ok());
 }
+
+#[test]
+fn streaming_inventory_large_exact_and_restart() {
+    struct Stream {
+        pass: usize,
+        restarted: bool,
+        fault: &'static str,
+    }
+    impl Api for Stream {
+        fn probe(&mut self, _: Instant) -> Result<(Scope, String)> {
+            Ok((scope(), "scan".into()))
+        }
+        fn full_scan_budget(&self) -> (usize, Duration) {
+            (100, Duration::from_secs(60))
+        }
+        fn full_interval(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn begin_scan(&mut self, _: bool) {
+            self.pass += 1
+        }
+        fn descending(
+            &mut self,
+            k: Kind,
+            start: usize,
+            end: usize,
+            _: Instant,
+        ) -> Result<Response> {
+            if k != Kind::Song {
+                return Ok(Response::Page(Page {
+                    total: 0,
+                    rows: vec![],
+                }));
+            }
+            if self.pass == 2 && start == 500 && self.fault == "restart" {
+                self.restarted = true;
+                return Err(Error::Unauthorized);
+            }
+            let total = if self.fault == "delete" && self.pass == 2 {
+                9999
+            } else {
+                10000
+            };
+            let mut rows: Vec<_> = (start..end.min(total))
+                .map(|i| row(k, &i.to_string()))
+                .collect();
+            if self.pass == 2 && start == 500 {
+                match self.fault {
+                    "copy" => rows[0].copies.push("different".into()),
+                    "field" => rows[0].doc.year = Some(2001),
+                    "duplicate" => rows[0] = row(k, "0"),
+                    _ => (),
+                }
+            }
+            Ok(Response::Page(Page { total, rows }))
+        }
+    }
+    for fault in ["restart", "delete", "copy", "field", "duplicate"] {
+        let mut src = ApiSource {
+            api: Stream {
+                pass: 0,
+                restarted: false,
+                fault,
+            },
+            page_size: 500,
+        };
+        let pair = InventoryPair::read(&mut src, &policy());
+        if fault == "restart" {
+            assert!(src.api.restarted);
+            let pair = pair.unwrap();
+            let (a, b) = pair.passes();
+            assert!(std::ptr::eq(a, b));
+            assert_eq!(a.rows.len(), 10000);
+        } else {
+            assert!(matches!(pair, Err(Error::Inventory | Error::Drift)))
+        }
+    }
+}
+
+#[test]
+fn full_scan_backoff_respects_floor_and_retry_after() {
+    struct Slow {
+        now: Instant,
+        starts: Vec<Instant>,
+    }
+    impl Api for Slow {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.now += d
+        }
+        fn probe(&mut self, _: Instant) -> Result<(Scope, String)> {
+            Ok((scope(), "fixed".into()))
+        }
+        fn descending(&mut self, _: Kind, _: usize, _: usize, _: Instant) -> Result<Response> {
+            self.starts.push(self.now);
+            match self.starts.len() {
+                1 => self.now += Duration::from_millis(600),
+                2 => return Ok(Response::RetryAfter(Duration::from_secs(2))),
+                _ => (),
+            }
+            Ok(Response::Page(Page {
+                total: 0,
+                rows: vec![],
+            }))
+        }
+    }
+    let mut src = ApiSource {
+        api: Slow {
+            now: Instant::now(),
+            starts: vec![],
+        },
+        page_size: 500,
+    };
+    src.scan(None).unwrap();
+    let times = src.api.starts;
+    assert_eq!(times.len(), 4);
+    assert_eq!(times[1] - times[0], Duration::from_millis(640));
+    assert_eq!(times[2] - times[1], Duration::from_secs(2));
+    assert!(times[3] - times[2] >= Duration::from_millis(20));
+}
+
+#[test]
+fn m6_private_edges_never_enter_a_public_document() {
+    let mut p = policy();
+    let mut m = isolation::M6 {
+        decision: "A_modified_offline_only".into(),
+        songs: Default::default(),
+        artists: Default::default(),
+        native_d_keys: Default::default(),
+    };
+    let mut rows = vec![];
+    for (k, id, name) in [
+        (Kind::Artist, "hidden", " "),
+        (Kind::Song, "a", "Example secret:abcdef"),
+        (Kind::Song, "b", "Example secret:ghijkl"),
+    ] {
+        let mut r = row(k, id);
+        r.doc.name = name.into();
+        let key = format!("api|1|{}|{id}", isolation::kind(k));
+        let map = if k == Kind::Song {
+            &mut m.songs
+        } else {
+            &mut m.artists
+        };
+        map.insert(
+            hash(key.as_bytes()),
+            hash(format!("{key}|{name}").as_bytes()),
+        );
+        rows.push(r);
+    }
+    let mut visible = row(Kind::Song, "public");
+    visible.doc.edges.push(edge(Kind::Artist, "hidden"));
+    rows.push(visible);
+    p.m6 = Some(m);
+    let mut src = Fake(rows);
+    let pair = InventoryPair::read(&mut src, &p).unwrap();
+    let cp = base(&pair, &p);
+    assert_eq!(
+        cp.rows
+            .iter()
+            .filter(|m| m.manual && m.public.is_none())
+            .count(),
+        3
+    );
+    assert_eq!(pair.passes().0.public().len(), 1);
+    assert!(pair.passes().0.public()[0].edges.is_empty());
+    assert!(cp
+        .rows
+        .iter()
+        .any(|m| m.public.is_some() && m.source_edges.len() == 1));
+    assert!(!String::from_utf8(encode(&cp).unwrap())
+        .unwrap()
+        .contains("Example"));
+    assert!(matches!(
+        isolation::project(&mut cp.rows.clone(), &p, true),
+        Err(Error::Isolation("project.native_set", _))
+    ));
+    src.0.pop();
+    src.0.remove(0);
+    assert!(matches!(
+        InventoryPair::read(&mut src, &p),
+        Err(Error::Isolation("project.manual_count", _))
+    ));
+}

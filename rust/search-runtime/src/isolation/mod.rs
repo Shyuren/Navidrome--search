@@ -33,9 +33,6 @@ impl Identity {
     pub(crate) fn slot(&self) -> (String, String) {
         (self.library.clone(), self.key())
     }
-    pub(crate) fn target(&self, k: &Key) -> (String, String) {
-        (self.library.clone(), format!("{}:{}", kind(k.kind), k.id))
-    }
 }
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub enum State {
@@ -195,6 +192,33 @@ fn classify(d: &mut Doc, a: Option<&Approval>) -> Result<State> {
     }
     Err(Error::Name)
 }
+// SECRET_KW_RE is a subset of the Python PRIVATE credential detector.
+// Its whitespace and word boundaries are ASCII, including for UTF-8 input.
+fn secret(raw: &str) -> bool {
+    let s = raw.to_ascii_lowercase();
+    s.match_indices("secret").any(|(i, _)| {
+        if i > 0 && (s.as_bytes()[i - 1].is_ascii_alphanumeric() || s.as_bytes()[i - 1] == b'_') {
+            return false;
+        }
+        let quote = |c| matches!(c, '\'' | '"');
+        let tail = &s[i + 6..];
+        let Some(value) = tail
+            .strip_prefix(quote)
+            .unwrap_or(tail)
+            .trim_ascii_start()
+            .strip_prefix(':')
+        else {
+            return false;
+        };
+        let value = value.trim_ascii_start();
+        value
+            .strip_prefix(quote)
+            .unwrap_or(value)
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_ascii_whitespace() && !quote(c) && !matches!(c, '&' | ';'))
+    })
+}
 impl Policy {
     pub(crate) fn validate(&self, source: &str, libraries: &BTreeSet<String>) -> Result<()> {
         let mut seen = BTreeSet::new();
@@ -219,47 +243,92 @@ impl Policy {
         }
         Ok(())
     }
+    pub fn manual(
+        &self,
+        source: &str,
+        k: Kind,
+        id: &str,
+        library: &str,
+        raw: &str,
+        missing: bool,
+    ) -> Result<bool> {
+        let Some(m) = &self.m6 else { return Ok(false) };
+        let fail = |code| Error::Isolation(code, kind(k));
+        if library != "1" {
+            return Err(fail("binding.identity"));
+        }
+        let map = match k {
+            Kind::Song => &m.songs,
+            Kind::Artist => &m.artists,
+            _ => return Ok(false),
+        };
+        let key = format!("{source}|1|{}|{id}", kind(k));
+        let Some(expected) = map.get(&hash(key.as_bytes())) else {
+            return Ok(false);
+        };
+        if missing {
+            return Err(fail("binding.missing"));
+        }
+        if hash(format!("{key}|{raw}").as_bytes()) != *expected {
+            return Err(fail("binding.digest"));
+        }
+        let valid = match k {
+            Kind::Song => {
+                raw.len() == 21
+                    && !raw.chars().any(char::is_control)
+                    && !private(raw)
+                    && secret(raw)
+            }
+            Kind::Artist => {
+                raw.len() == 1 && (raw.trim().is_empty() || matches!(raw.as_bytes()[0], 28..=31))
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(fail("binding.shape"));
+        }
+        Ok(true)
+    }
+    #[cfg(test)]
     pub(crate) fn member(&self, source: &str, row: Record) -> Result<Member> {
+        self.detailed(source, row).map_err(|e| {
+            if matches!(e, Error::Isolation(..)) {
+                Error::Name
+            } else {
+                e
+            }
+        })
+    }
+    pub(crate) fn detailed(&self, source: &str, row: Record) -> Result<Member> {
         let mut d = row.doc;
         let identity = Identity::of(&d);
-        let mut manual = false;
-        if let Some(m) = &self.m6 {
-            let key = format!("{source}|1|{}|{}", identity.kind, identity.id);
-            let expected = match d.key.kind {
-                Kind::Song => m.songs.get(&hash(key.as_bytes())),
-                Kind::Artist => m.artists.get(&hash(key.as_bytes())),
-                _ => None,
-            };
-            if let Some(expected) = expected {
-                let raw = &d.name;
-                let valid = match d.key.kind {
-                    Kind::Song => {
-                        raw.len() == 21
-                            && !safe(raw)
-                            && !private(raw)
-                            && !raw.chars().any(char::is_control)
-                            && raw.to_ascii_lowercase().split_once("secret").is_some_and(
-                                |(_, tail)| {
-                                    tail.trim_start_matches(['\'', '"'])
-                                        .trim_start()
-                                        .starts_with(':')
-                                },
-                            )
-                    }
-                    Kind::Artist => raw.len() == 1 && raw.trim().is_empty(),
-                    _ => false,
-                };
-                if !valid || hash(format!("{key}|{raw}").as_bytes()) != *expected {
-                    return Err(Error::Name);
-                }
-                manual = true;
-            }
-        }
+        let manual = self.manual(
+            source,
+            d.key.kind,
+            &identity.id,
+            &identity.library,
+            &d.name,
+            false,
+        )?;
+        let entity = kind(d.key.kind);
         let a = self.verified_names.iter().find(|a| a.identity == identity);
         let state = if manual {
             State::D
         } else {
-            classify(&mut d, a)?
+            classify(&mut d, a).map_err(|_| {
+                Error::Isolation(
+                    if d.name.trim().is_empty() {
+                        "member.blank"
+                    } else if d.name.len() > 4096 {
+                        "member.oversize"
+                    } else if d.name.contains(['\r', '\n']) {
+                        "member.multiline"
+                    } else {
+                        "member.unsafe"
+                    },
+                    entity,
+                )
+            })?
         };
         let source_edges = std::mem::take(&mut d.edges);
         if !state.public() {
@@ -268,7 +337,7 @@ impl Policy {
         if identity.library == "*" || identity.instance == "*" || identity.id == "*" {
             return Err(Error::Invalid);
         }
-        crate::canonical_base(&d).map_err(|_| Error::Name)?;
+        crate::canonical_base(&d).map_err(|_| Error::Isolation("member.canonical", entity))?;
         Ok(Member {
             identity,
             state,
@@ -281,8 +350,12 @@ impl Policy {
 }
 /// Resolve each edge to a unique same-library instance before publication.
 pub(crate) fn project(rows: &mut [Member], policy: &Policy, incremental: bool) -> Result<()> {
-    let states: BTreeMap<_, _> = rows.iter().map(|r| (r.identity.slot(), r.state)).collect();
-    if states.len() != rows.len() {
+    // Both inventory and merged delta rows are in identity order. Use
+    // their prefix (kind, id, library) as the unique edge lookup index.
+    fn slot(r: &Member) -> (&str, &str, &str) {
+        (&r.identity.kind, &r.identity.id, &r.identity.library)
+    }
+    if rows.windows(2).any(|pair| slot(&pair[0]) >= slot(&pair[1])) {
         return Err(Error::Invalid);
     }
     if let Some(m) = &policy.m6 {
@@ -291,25 +364,36 @@ pub(crate) fn project(rows: &mut [Member], policy: &Policy, incremental: bool) -
             .filter(|r| !r.manual && !r.state.public())
             .map(|r| r.identity.clone())
             .collect();
-        if rows.iter().filter(|r| r.manual).count() != 3
-            || hidden != m.native_d_keys
+        if rows.iter().filter(|r| r.manual).count() != 3 {
+            return Err(Error::Isolation("project.manual_count", "inventory"));
+        }
+        if rows.iter().any(|r| r.state == State::P) {
+            return Err(Error::Isolation("project.private", "song"));
+        }
+        if hidden.len() > 5
+            || (!m.native_d_keys.is_empty() && hidden != m.native_d_keys)
             || (incremental && hidden.len() != 5)
-            || rows.iter().any(|r| r.state == State::P)
         {
-            return Err(Error::Name);
+            return Err(Error::Isolation("project.native_set", "inventory"));
         }
     }
-    for r in rows {
+    for i in 0..rows.len() {
+        let r = &rows[i];
         let mut edges = vec![];
         for e in &r.source_edges {
-            let target = states
-                .get(&r.identity.target(&e.to))
-                .ok_or(Error::Closure)?;
-            if target.public() && r.state.public() {
+            let key = (
+                kind(e.to.kind),
+                e.to.id.as_str(),
+                r.identity.library.as_str(),
+            );
+            let target = rows
+                .binary_search_by(|m| slot(m).cmp(&key))
+                .map_err(|_| Error::Closure)?;
+            if rows[target].state.public() && r.state.public() {
                 edges.push(e.clone())
             }
         }
-        if let Some(d) = &mut r.public {
+        if let Some(d) = &mut rows[i].public {
             d.edges = edges;
             if d.edges.len() > 512 {
                 return Err(Error::Limit("edges"));

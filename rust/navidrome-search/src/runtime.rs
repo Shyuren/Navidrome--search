@@ -134,6 +134,14 @@ impl native::Backend for Source {
     fn approvals(&self, stamp: &ReadStamp) -> Result<Arc<[native::Approval]>, SearchError> {
         self.factory.approvals(stamp)
     }
+    fn check_submission(
+        &self,
+        session: &SnapshotSession,
+        refs: &[EntityRef],
+        commit: &Budget,
+    ) -> Result<(), SearchError> {
+        session.check_submission(refs, commit)
+    }
     fn commit_guard(
         &self,
         stamp: &ReadStamp,
@@ -399,7 +407,15 @@ fn status_response(
         "errors": errors
     });
     for key in [
-        "stage", "kind", "pass", "entity", "offset", "status", "total",
+        "stage",
+        "kind",
+        "subcode",
+        "conversion_pass",
+        "pass",
+        "entity",
+        "offset",
+        "status",
+        "total",
     ] {
         let field = format!("last_error_{key}");
         body[&field] = diagnostics[&field].clone();

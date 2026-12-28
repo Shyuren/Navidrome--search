@@ -215,3 +215,60 @@ fn wal_inventory_rejects_missing_song_library_and_raw_attribute_drift() {
         );
     }
 }
+
+#[test]
+fn m6_exact_shape_and_fixed_diagnostics() {
+    use super::super::quarantine::Gate;
+    let source = hash(b"api");
+    for (title, artist, valid) in [
+        ("Example secret:abcdef", " ", true),
+        ("Example secret:abcdef", "\x1c", true),
+        ("ExampleXsecret:abcdef", " ", false),
+        ("Example secret:;bcdef", " ", false),
+        ("Example secret:abcd\nf", " ", false),
+        ("Example secret:abcdef", "  ", false),
+        ("Example secret:abcdef", "x", false),
+        ("Example secret:abcde", " ", false),
+    ] {
+        let entry = |kind: &str, id: &str, raw: &str| {
+            let k = format!("{source}|1|{kind}|{id}");
+            json!({"id_digest":hash(k.as_bytes()),"full_digest":hash(format!("{k}|{raw}").as_bytes())})
+        };
+        let raw=json!({"decision":"A_modified_offline_only","source_key":source,"library_id":1,
+ "songs":[entry("song","track",title),entry("song","other","Example secret:ghijkl")],
+ "artists":[entry("artist","performer",artist)],"expected_physical":{"song":2,"artist":1,"album":0}}).to_string();
+        assert!(Gate::parse(raw.as_bytes(), "wrong").is_none());
+        let p = Gate::parse(raw.as_bytes(), &hash(raw.as_bytes()))
+            .unwrap()
+            .policy;
+        let check = p
+            .manual(&source, Kind::Song, "track", "1", title, false)
+            .and_then(|_| p.manual(&source, Kind::Artist, "performer", "1", artist, false));
+        if valid {
+            assert_eq!(check, Ok(true))
+        } else {
+            assert!(matches!(check, Err(Error::Isolation("binding.shape", _))))
+        }
+        for (lib, name, missing, code) in [
+            ("1", "drift", false, "binding.digest"),
+            ("1", title, true, "binding.missing"),
+            ("2", title, false, "binding.identity"),
+        ] {
+            let mut diag = Diagnostic {
+                pass: 2,
+                ..Default::default()
+            };
+            diag.error(
+                &p.manual(&source, Kind::Song, "track", lib, name, missing)
+                    .unwrap_err(),
+            );
+            let v = diag.fields();
+            assert_eq!(v["last_error_subcode"], code);
+            assert_eq!(v["last_error_entity"], "song");
+            assert_eq!(v["last_error_conversion_pass"], 2);
+            for private in ["track", title, &source] {
+                assert!(!v.to_string().contains(private))
+            }
+        }
+    }
+}

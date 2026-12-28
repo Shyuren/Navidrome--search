@@ -27,8 +27,14 @@ pub trait Api {
         end: usize,
         deadline: Instant,
     ) -> Result<Response>;
+    fn take_throttled(&mut self) -> bool {
+        false
+    }
     fn full_interval(&self) -> Duration {
         Duration::from_millis(20)
+    }
+    fn excluded(&self, _row: &Record) -> bool {
+        false
     }
     fn begin_scan(&mut self, _full: bool) {}
     fn full_scan_budget(&self) -> (usize, Duration) {
@@ -52,6 +58,7 @@ struct Requests<'a, A> {
     pages: usize,
     max_pages: usize,
     interval: Duration,
+    floor: Option<Duration>,
 }
 impl<A: Api> Requests<'_, A> {
     fn wait(&mut self) -> Result<()> {
@@ -74,9 +81,31 @@ impl<A: Api> Requests<'_, A> {
                 return Err(Error::Deadline);
             }
             self.wait()?;
+            let started = self.api.now();
             let reply = self.api.descending(k, start, start + size, self.deadline)?;
             if self.api.now() >= self.deadline {
                 return Err(Error::Deadline);
+            }
+            if let Some(floor) = self.floor {
+                if self.api.take_throttled()
+                    || matches!(reply, Response::RetryAfter(_))
+                    || self.api.now().saturating_duration_since(started)
+                        >= Duration::from_millis(500)
+                {
+                    self.interval = self
+                        .interval
+                        .max(Duration::from_millis(10))
+                        .saturating_mul(2)
+                        .min(Duration::from_secs(2))
+                        .max(floor);
+                    self.next = self
+                        .api
+                        .now()
+                        .checked_add(self.interval)
+                        .ok_or(Error::Deadline)?;
+                } else {
+                    self.interval = (self.interval / 2).max(floor);
+                }
             }
             match reply {
                 Response::Page(p) => return Ok(p),
@@ -92,6 +121,18 @@ impl<A: Api> Requests<'_, A> {
 }
 impl<A: Api> Source for ApiSource<A> {
     fn scan(&mut self, lower: Option<i64>) -> Result<Scan> {
+        self.scan_with(lower, None)
+    }
+    fn compare(&mut self, matched: &mut Matches<'_>) -> Result<Scan> {
+        self.scan_with(None, Some(matched))
+    }
+}
+impl<A: Api> ApiSource<A> {
+    pub fn scan_with(
+        &mut self,
+        lower: Option<i64>,
+        mut matched: Option<&mut Matches<'_>>,
+    ) -> Result<Scan> {
         let size = self.page_size;
         if !(250..=500).contains(&size) {
             return Err(Error::Invalid);
@@ -117,6 +158,7 @@ impl<A: Api> Source for ApiSource<A> {
             pages: 0,
             max_pages,
             interval,
+            floor: full.then_some(interval),
         };
         req.wait()?;
         let (before, scan) = req.api.probe(deadline)?;
@@ -126,6 +168,9 @@ impl<A: Api> Source for ApiSource<A> {
         before.validate()?;
         let mut restarted = false;
         'pass: loop {
+            if let Some(m) = matched.as_deref_mut() {
+                m.reset();
+            }
             let mut rows = vec![];
             let mut counts = Counts::default();
             for (k, count) in [
@@ -158,7 +203,10 @@ impl<A: Api> Source for ApiSource<A> {
                     {
                         return Err(Error::Drift);
                     }
-                    for r in &p.rows {
+                    if !full {
+                        pages.push(p.clone());
+                    }
+                    for r in p.rows {
                         if r.doc.key.kind != k
                             || r.doc.key.id.is_empty()
                             || !before.libraries.contains(&r.doc.library)
@@ -168,13 +216,15 @@ impl<A: Api> Source for ApiSource<A> {
                             return Err(Error::Drift);
                         }
                         previous = r.updated_at;
-                        if lower.is_none_or(|lo| previous >= lo) {
-                            rows.push(r.clone())
+                        if lower.is_none_or(|lo| previous >= lo) && !req.api.excluded(&r) {
+                            if let Some(m) = matched.as_deref_mut() {
+                                m.accept(r)?
+                            } else {
+                                rows.push(r)
+                            }
                         }
                     }
-                    if !full {
-                        pages.push(p);
-                    }
+
                     if start + size >= *count || lower.is_some_and(|lo| previous < lo) {
                         break;
                     }
@@ -343,6 +393,18 @@ fn check_index(db: &Db, table: &str) -> Result<()> {
 }
 impl<P: WalProjection> Source for WalSource<P> {
     fn scan(&mut self, lower: Option<i64>) -> Result<Scan> {
+        self.scan_with(lower, None)
+    }
+    fn compare(&mut self, matched: &mut Matches<'_>) -> Result<Scan> {
+        self.scan_with(None, Some(matched))
+    }
+}
+impl<P: WalProjection> WalSource<P> {
+    pub fn scan_with(
+        &mut self,
+        lower: Option<i64>,
+        mut matched: Option<&mut Matches<'_>>,
+    ) -> Result<Scan> {
         if !(500..=2000).contains(&self.page_size) {
             return Err(Error::Invalid);
         }
@@ -437,7 +499,13 @@ impl<P: WalProjection> Source for WalSource<P> {
                     {
                         return Err(Error::Drift);
                     }
-                    rows.extend(records);
+                    if let Some(m) = matched.as_deref_mut() {
+                        for row in records {
+                            m.accept(row)?
+                        }
+                    } else {
+                        rows.extend(records);
+                    }
                     if lower.is_some() && rows.len() > MAX_CLOSURE {
                         return Err(Error::Limit("closure"));
                     }

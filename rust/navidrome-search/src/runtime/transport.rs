@@ -54,6 +54,9 @@ pub(super) async fn serve(
             _ = connections.join_next(), if !connections.is_empty() => continue,
             accepted = Listener::accept(&mut listener) => accepted,
         };
+        if socket.set_nodelay(true).is_err() {
+            continue;
+        }
         let peer = Peer {
             address,
             pending: Arc::default(),

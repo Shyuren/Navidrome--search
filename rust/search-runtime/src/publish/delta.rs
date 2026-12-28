@@ -29,7 +29,11 @@ impl PublishAuthority {
         self.validate_scope_and_rows(&live)?;
         ensure(
             stamp(&live)? == m.stamp
-                && docs(&live) == docs(&cp)
+                && live
+                    .rows
+                    .iter()
+                    .filter_map(|m| m.public.as_ref())
+                    .eq(cp.rows.iter().filter_map(|m| m.public.as_ref()))
                 && live.policy_digest == cp.policy_digest,
         )?;
         Ok(live)
@@ -55,7 +59,8 @@ impl PublishAuthority {
         let cp = self.checkpoint()?;
         // Wire v1 has no event for deleting a never-public member. Install
         // the verified inventory at the same wire sequence, with a new epoch.
-        if !removed.is_empty()
+        if policy.m6.is_none()
+            && !removed.is_empty()
             && cp
                 .rows
                 .iter()
@@ -65,7 +70,7 @@ impl PublishAuthority {
             let pair = checked(sync::InventoryPair::read(source, policy))?;
             ensure(checked(pair.removed(&cp))? == removed)?;
             let generation = digest(&(&cp.position, &removed, &pair.passes().0.proof))?;
-            let c = self.stage(generation, &pair, policy, now)?;
+            let c = self.stage_owned(generation, pair, policy, now)?;
             let b = private(&self.root, c.base.as_ref().ok_or(Invalid)?)?.bundle;
             self.full(c, b, || Ok(()))?;
             return self.checkpoint();

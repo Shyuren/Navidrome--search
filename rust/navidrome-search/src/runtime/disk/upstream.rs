@@ -46,6 +46,8 @@ pub(super) struct Diagnostic {
     pub stage: &'static str,
     pub kind: &'static str,
     pub pass: u32,
+    subcode: Option<&'static str>,
+    conversion: Option<u32>,
     entity: Option<&'static str>,
     offset: Option<usize>,
     status: Option<u16>,
@@ -53,7 +55,7 @@ pub(super) struct Diagnostic {
 }
 impl Diagnostic {
     pub fn fields(&self) -> Value {
-        json!({"last_error_stage":self.stage,"last_error_kind":self.kind,"last_error_pass":self.pass,"last_error_entity":self.entity,"last_error_offset":self.offset,"last_error_status":self.status,"last_error_total":self.total})
+        json!({"last_error_subcode":self.subcode,"last_error_conversion_pass":self.conversion,"last_error_stage":self.stage,"last_error_kind":self.kind,"last_error_pass":self.pass,"last_error_entity":self.entity,"last_error_offset":self.offset,"last_error_status":self.status,"last_error_total":self.total})
     }
     pub fn error(&mut self, error: &Error) {
         self.kind = match error {
@@ -66,6 +68,16 @@ impl Diagnostic {
             Error::Forbidden => "forbidden",
             Error::Storage => "storage",
             Error::Closure => "closure",
+            Error::Isolation(code, entity) => {
+                self.subcode = Some(code);
+                self.entity = Some(entity);
+                self.conversion = Some(if self.stage == "inventory" && self.pass > 0 {
+                    1
+                } else {
+                    self.pass
+                });
+                "name"
+            }
             Error::Name => "name",
             Error::Binding => "binding",
             _ => "sync",
@@ -83,6 +95,11 @@ impl Diagnostic {
 pub(super) struct Upstream {
     pub config: SyncConfig,
     pub failed: bool,
+    pub policy: super::Policy,
+    pub gate: Option<super::quarantine::Gate>,
+    pub bootstrap: bool,
+    throttled: bool,
+    manual: BTreeSet<(String, String)>,
     pub diag: Diagnostic,
     full: bool,
     created: Option<i64>,
@@ -112,6 +129,14 @@ impl Upstream {
             url,
             stop,
             failed: false,
+            policy: super::Policy {
+                version: "v3".into(),
+                ..Default::default()
+            },
+            gate: None,
+            bootstrap: false,
+            throttled: false,
+            manual: Default::default(),
             diag: Default::default(),
             full: false,
             created: None,
@@ -119,6 +144,10 @@ impl Upstream {
             token: None,
             libraries: Default::default(),
         }
+    }
+    pub fn refuse(&mut self, code: &'static str) -> super::journal::Failure {
+        self.diag.error(&Error::Isolation(code, "inventory"));
+        super::journal::Failure::Invalid
     }
     fn scope(&self, uuid: String, generation: String, db_file: Option<String>) -> Scope {
         let database = db_file.is_some();
@@ -150,7 +179,12 @@ impl Upstream {
         let payload = Handle::current()
             .block_on(to_bytes(body, 16 << 20))
             .map_err(|_| Error::Invalid)?;
+        let mut backoff = Duration::from_millis(20);
         loop {
+            self.cancel.check()?;
+            if Instant::now() >= deadline {
+                return Err(Error::Deadline);
+            }
             let request = Request::from_parts(parts.clone(), Body::from(payload.clone()));
             let exchange = async {
                 let limit = deadline.min(Instant::now() + Duration::from_secs(60));
@@ -159,11 +193,14 @@ impl Upstream {
                 self.diag.status = Some(status);
                 match status {
                     429 => {
+                        self.throttled = true;
                         let delay = response
                             .headers()
                             .get("retry-after")
                             .and_then(|v| retry_delay(v.to_str().ok()?))
                             .unwrap_or(Duration::from_secs(1));
+                        backoff = (backoff * 2).min(Duration::from_secs(2));
+                        let delay = delay.max(backoff);
                         if delay >= deadline.saturating_duration_since(Instant::now()) {
                             return Err(Error::Deadline);
                         }
@@ -211,26 +248,51 @@ impl Source for Upstream {
     fn cancellation(&self) -> sync::Cancellation {
         self.cancel.clone()
     }
+    fn isolation_error(&mut self, error: &Error) {
+        self.failed = true;
+        self.diag.error(error);
+    }
     fn take_missing_rows(&mut self) -> sync::MissingRows {
         std::mem::take(&mut self.missing)
     }
     fn scan(&mut self, lower: Option<i64>) -> Result<Scan> {
+        self.scan_with(lower, None)
+    }
+    fn compare(&mut self, m: &mut sync::Matches<'_>) -> Result<Scan> {
+        self.scan_with(None, Some(m))
+    }
+}
+impl Upstream {
+    fn scan_with(
+        &mut self,
+        lower: Option<i64>,
+        matched: Option<&mut sync::Matches<'_>>,
+    ) -> Result<Scan> {
         self.cancel.check()?;
         if lower.is_none() {
             self.diag.pass += 1;
         }
         self.diag.stage("scan");
+        self.manual.clear();
         self.missing.clear();
         let result = if self.config.mode == "db" {
-            self.database(lower)
+            self.database(lower, matched)
         } else {
             ApiSource {
                 api: &mut *self,
                 page_size: 500,
             }
-            .scan(lower)
+            .scan_with(lower, matched)
         };
         let result = result.and_then(|mut scan| {
+            if let Some(g) = &self.gate {
+                if lower.is_none() && self.manual.len() != 3 {
+                    return Err(Error::Isolation("project.manual_count", "inventory"));
+                }
+                if self.bootstrap && scan.authoritative_counts != g.physical {
+                    return Err(Error::Isolation("binding.identity", "inventory"));
+                }
+            }
             if !self.missing.is_empty() {
                 if lower.is_some() {
                     return Err(Error::InventoryDue);
@@ -240,16 +302,6 @@ impl Source for Upstream {
                         .map_err(|_| Error::Invalid)?
                         .as_slice(),
                 );
-                scan.rows.retain(|row| {
-                    let kind = match row.doc.key.kind {
-                        Kind::Song => "song",
-                        Kind::Album => "album",
-                        Kind::Artist => "artist",
-                    };
-                    !self
-                        .missing
-                        .contains_key(&(kind.to_string(), row.doc.key.id.clone()))
-                });
                 for (kind, _) in self.missing.keys() {
                     match kind.as_str() {
                         "song" => scan.authoritative_counts.song -= 1,
@@ -271,10 +323,26 @@ impl Source for Upstream {
     }
 }
 impl Api for &mut Upstream {
+    fn excluded(&self, r: &Record) -> bool {
+        !self.missing.is_empty()
+            && self.missing.contains_key(&(
+                match r.doc.key.kind {
+                    Kind::Song => "song",
+                    Kind::Album => "album",
+                    Kind::Artist => "artist",
+                }
+                .into(),
+                r.doc.key.id.clone(),
+            ))
+    }
     fn begin_scan(&mut self, full: bool) {
         self.full = full;
+        self.manual.clear();
         self.missing.clear();
         self.created = None;
+    }
+    fn take_throttled(&mut self) -> bool {
+        std::mem::take(&mut self.throttled)
     }
     fn full_interval(&self) -> Duration {
         Duration::from_millis(
@@ -362,6 +430,22 @@ impl Api for &mut Upstream {
             .as_u64()
             .or(root["idGeneration"].as_u64())
             .map_or("unknown".into(), |id| id.to_string());
+        if let Some(g) = &self.gate {
+            if self.libraries != ["1".to_string()].into()
+                || self.binding.source_key != g.source
+                || super::quarantine::api_key(
+                    &self.url,
+                    self.config.user.as_deref().ok_or(Error::Scope)?,
+                    &uuid,
+                    &generation,
+                ) != g.source
+                || ["idGeneration", "instanceUuid"].iter().any(|&key| {
+                    !login[key].is_null() && !root[key].is_null() && login[key] != root[key]
+                })
+            {
+                return Err(Error::Isolation("binding.identity", "inventory"));
+            }
+        }
         let scope = self.scope(uuid, generation, None);
         Ok((scope, hash(root["musicFolders"].to_string().as_bytes())))
     }
@@ -440,7 +524,25 @@ impl Api for &mut Upstream {
                         self.created = Some(created);
                     }
                 }
-                if missing(row)? {
+                let absent = missing(row)?;
+                let id = field("id")?;
+                let raw = field(if kind == Kind::Song { "title" } else { "name" })?;
+                if self
+                    .policy
+                    .manual(&self.binding.source_key, kind, id, &library, raw, absent)?
+                {
+                    if kind == Kind::Song
+                        && !["libraryId", "library_id", "musicFolderId"]
+                            .iter()
+                            .any(|k| row.get(*k).is_some())
+                    {
+                        return Err(Error::Isolation("binding.identity", endpoint));
+                    }
+                    if self.full && !self.manual.insert((endpoint.into(), id.into())) {
+                        return Err(Error::Isolation("binding.duplicate", endpoint));
+                    }
+                }
+                if absent {
                     self.missing.insert(
                         (endpoint.into(), field("id")?.into()),
                         sync::MissingRow {
@@ -449,14 +551,7 @@ impl Api for &mut Upstream {
                         },
                     );
                 }
-                record(
-                    kind,
-                    field("id")?,
-                    field(if kind == Kind::Song { "title" } else { "name" })?,
-                    &library,
-                    updated,
-                    row,
-                )
+                record(kind, id, raw, &library, updated, row)
             })
             .collect::<Result<_>>()?;
         Ok(Response::Page(Page { total, rows }))

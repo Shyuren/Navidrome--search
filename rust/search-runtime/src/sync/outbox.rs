@@ -162,7 +162,13 @@ impl Outbox {
             let s = source.scan(Some(old.lower()?))?;
             *scan = s.scan.clone();
             let mut suspected = BTreeSet::new();
-            let result = old.incremental(s, policy, &mut suspected, &cancel);
+            let result = old
+                .incremental(s, policy, &mut suspected, &cancel)
+                .inspect_err(|e| {
+                    if matches!(e, Error::Isolation(..)) {
+                        source.isolation_error(e)
+                    }
+                });
             if suspected.is_empty() {
                 return result;
             }
@@ -229,6 +235,25 @@ impl Outbox {
                 return Err(Error::Name);
             }
             let mut new = read(&mut scan, &mut removed)?;
+            if policy.m6.is_some() {
+                let hidden = |cp: &Checkpoint| {
+                    cp.rows
+                        .iter()
+                        .filter(|r| !r.state.public())
+                        .map(|r| (r.identity.clone(), r.manual))
+                        .collect::<BTreeSet<_>>()
+                };
+                if hidden(old) != hidden(&new)
+                    || new
+                        .rows
+                        .iter()
+                        .filter(|r| !r.manual && !r.state.public())
+                        .count()
+                        != 5
+                {
+                    return Err(Error::Name);
+                }
+            }
             let existing: BTreeSet<_> = old.rows.iter().map(|r| &r.identity).collect();
             for r in &new.rows {
                 cancel.check()?;
@@ -251,7 +276,7 @@ impl Outbox {
             Ok(s) => s,
             Err(e) => {
                 let reason = match e {
-                    Error::Name => "isolation",
+                    Error::Name | Error::Isolation(..) => "isolation",
                     Error::Scope => "scope",
                     Error::Unauthorized => {
                         self.freeze(old, "authorization", false, &BTreeSet::new())?;

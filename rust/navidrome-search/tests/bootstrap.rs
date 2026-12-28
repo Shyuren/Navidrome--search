@@ -596,3 +596,268 @@ async fn sigterm_during_large_work_kb_load() {
     assert!(elapsed < Duration::from_secs(2));
     server.abort();
 }
+
+#[derive(Default)]
+struct M6Origin {
+    calls: AtomicUsize,
+    delay: AtomicBool,
+    poll: tokio::sync::Notify,
+    revoke: tokio::sync::Notify,
+    anomaly: AtomicBool,
+}
+
+impl M6Origin {
+    async fn serve(&self, request: Request) -> Response {
+        let path = request.uri().path();
+        let query = request.uri().query().unwrap_or_default();
+        let song = json!({"id":"live","title":"Aurora","libraryId":1});
+        let album = json!({"id":"record","name":"Solstice","libraryId":1});
+        let artist = json!({"id":"singer","name":"Sapphire","libraryId":1});
+        let result = match path {
+            "/auth/login" => json!({"token":"fixture"}),
+            "/rest/getMusicFolders.view" => {
+                json!({"subsonic-response":{"status":"ok","serverVersion":"fixture","musicFolders":{"musicFolder":[{"id":1}]}}})
+            }
+            "/rest/getSong.view" => {
+                json!({"subsonic-response":{"status":"ok","serverVersion":"fixture","song":song}})
+            }
+            "/api/song" | "/api/album" | "/api/artist"
+                if query.contains("_sort=created_at") || query.contains("_sort=updated_at") =>
+            {
+                if query.contains("_sort=updated_at") && path == "/api/song" {
+                    self.poll.notify_one();
+                    self.revoke.notified().await;
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
+                }
+                let mut rows = match path {
+                    "/api/song" => {
+                        let mut rows = vec![
+                            song,
+                            json!({"id":"a","title":"Example secret:abcdef"}),
+                            json!({"id":"b","title":"Example secret:ghijkl"}),
+                        ];
+                        rows[0]["artistId"] = json!("hidden");
+                        for i in 0..5 {
+                            rows.push(json!({"id":format!("native{i}"),"title":"\u{92}Hidden"}))
+                        }
+                        rows
+                    }
+                    "/api/album" => vec![album],
+                    _ => vec![artist, json!({"id":"hidden","name":" "})],
+                };
+                if path == "/api/artist" && self.anomaly.load(Ordering::Acquire) {
+                    rows[0]["name"] = json!(" ")
+                }
+                for v in &mut rows {
+                    v["libraryId"] = json!(1);
+                    v["updatedAt"] = json!("2026-12-27T10:00:00Z");
+                }
+                return (
+                    [("x-total-count", rows.len().to_string())],
+                    json!(rows).to_string(),
+                )
+                    .into_response();
+            }
+            "/api/song" | "/api/album" | "/api/artist" if query.contains("id=") => {
+                if self.calls.fetch_add(1, Ordering::SeqCst) % 2 == 1
+                    && self.delay.load(Ordering::Acquire)
+                {
+                    if self.calls.load(Ordering::SeqCst) == 4 {
+                        self.revoke.notify_one()
+                    }
+                    sleep(Duration::from_millis(120)).await;
+                }
+                match path {
+                    "/api/song" => json!([song]),
+                    "/api/album" => json!([album]),
+                    _ => json!([artist]),
+                }
+            }
+            _ => return axum::http::StatusCode::BAD_GATEWAY.into_response(),
+        };
+        result.to_string().into_response()
+    }
+}
+enum Scenario {
+    Blank,
+    Revocation,
+    Latency,
+}
+async fn m6_edge(
+    root: &Temp,
+    scenario: Scenario,
+) -> (Edge, Arc<M6Origin>, tokio::task::JoinHandle<()>) {
+    use search_runtime::journal::hash;
+    let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", sock.local_addr().unwrap());
+    let source = hash(format!("{url}\nreader").as_bytes());
+    let entry = |k: &str, id: &str, name: &str| {
+        let key = format!("{source}|1|{k}|{id}");
+        json!({"id_digest":hash(key.as_bytes()),"full_digest":hash(format!("{key}|{name}").as_bytes())})
+    };
+    let binding = json!({"decision":"A_modified_offline_only","source_key":source,"library_id":1,
+ "songs":[entry("song","a","Example secret:abcdef"),entry("song","b","Example secret:ghijkl")],
+ "artists":[entry("artist","hidden"," ")],"expected_physical":{"song":8,"album":1,"artist":2},
+ "expected_visible":{"song":1,"album":1,"artist":1}})
+    .to_string();
+    let file = root.0.join("binding.json");
+    fs::write(&file, &binding).unwrap();
+    let origin = Arc::new(M6Origin::default());
+    let interval = if matches!(scenario, Scenario::Revocation) {
+        "1"
+    } else {
+        "300"
+    };
+    origin
+        .anomaly
+        .store(matches!(scenario, Scenario::Blank), Ordering::Release);
+    let service = origin.clone();
+    let router = axum::Router::new().fallback(move |req: Request| {
+        let service = service.clone();
+        async move { service.serve(req).await }
+    });
+    let task = tokio::spawn(async move { axum::serve(sock, router).await.unwrap() });
+    // Exercise every reader fence with the shipping optimization profile.
+    let binary = if matches!(scenario, Scenario::Latency) {
+        let build = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--bin",
+                "navidrome-search",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap();
+        assert!(build.status.success());
+        build
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .find_map(|v| v["executable"].as_str().map(str::to_owned))
+            .unwrap()
+    } else {
+        env!("CARGO_BIN_EXE_navidrome-search").into()
+    };
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let child = Command::new(binary)
+        .env_clear()
+        .env("LISTEN_ADDR", addr.to_string())
+        .env("SONARA_URL", url)
+        .env("SONARA_SYNC_USER", "reader")
+        .env("NAVIDROME_PASSWORD", "secret-value")
+        .env("M3_DEPLOYMENT_PROFILE", "wan")
+        .env("M3_LIBRARY_IDS", "1")
+        .env("M3_STOCK_VERIFIED_VERSION", "fixture")
+        .env("SEARCH_FULL_PAGE_INTERVAL_MS", "2")
+        .env("M6_QUARANTINE_BINDING", file)
+        .env("M6_QUARANTINE_SHA256", hash(binding.as_bytes()))
+        .env("SEARCH_POLL_SECONDS", interval)
+        .env("SEARCH_STATE_DIR", root.0.join("state"))
+        .env("SHUTDOWN_TIMEOUT_MS", "400")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut edge = Edge(child, addr);
+    timeout(Duration::from_secs(5), async {
+        while TcpStream::connect(addr).await.is_err() {
+            assert!(edge.0.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (edge, origin, task)
+}
+#[tokio::test]
+async fn m6_unknown_blank_rejected_and_sanitized() {
+    let root = Temp::new("m6blank");
+    let (edge, _, task) = m6_edge(&root, Scenario::Blank).await;
+    edge.wait("last_poll", json!("failed")).await;
+    let status = edge.status().await;
+    assert_eq!(status["ready"], false);
+    assert_eq!(status["last_error_subcode"], "member.blank", "{status}");
+    assert_eq!(status["last_error_conversion_pass"], 1);
+    assert_eq!(status["last_error_entity"], "artist");
+    for s in ["singer", "hidden", "Example", "secret", "abcdef"] {
+        assert!(!status.to_string().contains(s))
+    }
+    edge.shutdown().await;
+    task.abort();
+}
+#[tokio::test]
+async fn m6_delayed_second_get_and_concurrent_revocation() {
+    let root = Temp::new("m6delay");
+    let (edge, origin, task) = m6_edge(&root, Scenario::Revocation).await;
+    edge.wait("ready", json!(true)).await;
+    origin.delay.store(true, Ordering::Release);
+    let start = std::time::Instant::now();
+    let path = "/api/song?q=Aurora";
+    let ok = edge.get(path).await;
+    assert!(
+        ok.starts_with("HTTP/1.1 200") && ok.contains("Aurora"),
+        "{ok}"
+    );
+    assert!(start.elapsed() >= Duration::from_millis(120));
+    timeout(Duration::from_secs(8), origin.poll.notified())
+        .await
+        .unwrap();
+    let denied = edge.get(path).await;
+    assert!(
+        denied.starts_with("HTTP/1.1 503") && !denied.contains("Aurora"),
+        "{denied}"
+    );
+    assert_eq!(origin.calls.load(Ordering::SeqCst), 4);
+    edge.shutdown().await;
+    task.abort();
+}
+#[tokio::test]
+async fn m6_loopback_native_and_stock_with_readiness() {
+    let root = Temp::new("m6latency");
+    let (edge, origin, task) = m6_edge(&root, Scenario::Latency).await;
+    edge.wait("ready", json!(true)).await;
+    for (path, expected) in [
+        ("/api/song?q=Aurora", "Aurora"),
+        ("/api/album?q=Solstice", "Solstice"),
+        ("/api/artist?q=Sapphire", "Sapphire"),
+        (
+            "/rest/search3.view?query=Aurora&songCount=1&f=json",
+            "Aurora",
+        ),
+        (
+            "/rest/search3.view?query=Aurora&songCount=1&f=xml",
+            "Aurora",
+        ),
+    ] {
+        let mut samples = vec![];
+        for _ in 0..40 {
+            let (elapsed, ready) = tokio::join!(
+                async {
+                    let start = std::time::Instant::now();
+                    let reply = edge.get(path).await;
+                    assert!(
+                        reply.starts_with("HTTP/1.1 200") && reply.contains(expected),
+                        "{path} {reply}"
+                    );
+                    start.elapsed()
+                },
+                edge.get("/readyz")
+            );
+            assert!(ready.starts_with("HTTP/1.1 200"));
+            samples.push(elapsed);
+        }
+        samples.sort();
+        eprintln!("min {:?} median {:?}", samples[0], samples[20]);
+        eprintln!("{path} p95 {:?}", samples[37]);
+        assert!(samples[37] < Duration::from_millis(45));
+    }
+    assert_eq!(origin.calls.load(Ordering::SeqCst), 240);
+    edge.shutdown().await;
+    task.abort();
+}

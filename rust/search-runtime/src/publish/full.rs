@@ -7,6 +7,15 @@ impl PublishAuthority {
         policy: &Policy,
         now: i64,
     ) -> Result<Candidate> {
+        self.stage_owned(generation, pair.clone(), policy, now)
+    }
+    pub fn stage_owned(
+        &self,
+        generation: String,
+        pair: sync::InventoryPair,
+        policy: &Policy,
+        now: i64,
+    ) -> Result<Candidate> {
         hit(Cut::Stage);
         let base = self.active()?;
         let position = Position {
@@ -20,7 +29,7 @@ impl PublishAuthority {
             bindings_digest: hash(&[]),
             alias_version: "none".into(),
         };
-        let cp = checked(Checkpoint::baseline(
+        let cp = checked(Checkpoint::consume(
             pair,
             policy,
             position,
@@ -204,14 +213,19 @@ impl PublishAuthority {
         ensure(checked(self.catalog.begin(begin))?.tx == gen)?;
         let mut parts = vec![];
         let mut counts = vec![0; 3];
-        let mut rows = docs(&cp);
+        let mut docs = cp.rows.iter().filter_map(|m| m.public.as_ref()).cloned();
         let verifier = verifier(&bundle)?;
-        for d in &mut rows {
-            counts[d.key.kind as usize] += 1;
-            project(&verifier, &kb, d)?;
-        }
-        for (part, chunk) in rows.chunks(sync::MAX_DOCS).enumerate() {
-            let sha = checked(part_sha256(chunk))?;
+        loop {
+            let mut chunk: Vec<_> = docs.by_ref().take(sync::MAX_DOCS).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            for d in &mut chunk {
+                counts[d.key.kind as usize] += 1;
+                project(&verifier, &kb, d)?;
+            }
+            let part = parts.len();
+            let sha = checked(part_sha256(&chunk))?;
             let batch = wire::Batch {
                 v: 1,
                 rid: rid.clone(),
@@ -219,7 +233,7 @@ impl PublishAuthority {
                 tx: gen.clone(),
                 part: part as u64,
                 sha256: wire::hex(&sha),
-                rows: chunk.to_vec(),
+                rows: chunk,
             };
             ensure(checked(self.catalog.batch(batch))?.next_part == part as u64 + 1)?;
             parts.push(sha);

@@ -42,19 +42,33 @@ impl OnlineReader {
     }
 }
 
+mod lease;
+trait CheckedSession: SearchSession + Send + Sync {
+    fn submit(&self, refs: &[EntityRef], budget: &Budget) -> Result<(), SearchError>;
+}
+impl CheckedSession for InProcessSession {
+    fn submit(&self, refs: &[EntityRef], budget: &Budget) -> Result<(), SearchError> {
+        budget.check(std::time::Instant::now())?;
+        self.check(refs)
+    }
+}
 pub struct SnapshotSession {
-    inner: InProcessSession,
+    inner: Box<dyn CheckedSession>,
     stamp: ReadStamp,
 }
 impl From<InProcessSession> for SnapshotSession {
     fn from(inner: InProcessSession) -> Self {
         Self {
             stamp: inner.stamp(),
-            inner,
+            inner: Box::new(inner),
         }
     }
 }
 impl SnapshotSession {
+    pub fn check_submission(&self, refs: &[EntityRef], budget: &Budget) -> Result<(), SearchError> {
+        self.inner.submit(refs, budget)
+    }
+
     pub(crate) fn acquire(
         catalog: Arc<Catalog>,
         fence: SessionFence,
@@ -83,7 +97,7 @@ impl SnapshotSession {
                 (invalid, live.1)
             }
         });
-        let inner = InProcessSession::acquire(
+        let inner = lease::OnlineLease::acquire(
             catalog,
             SessionFence { current, disabled },
             enhanced,
@@ -92,8 +106,9 @@ impl SnapshotSession {
         if inner.stamp() != expected {
             return Err(SearchError::Stale);
         }
+
         Ok(Self {
-            inner,
+            inner: Box::new(inner),
             stamp: stamp.clone(),
         })
     }

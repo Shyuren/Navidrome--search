@@ -81,17 +81,7 @@ pub(super) fn record(
         },
         library: library.into(),
         instance: crate::runtime::entity_instance(kind, library, id),
-        name: if name.contains(['\r', '\n']) {
-            if name.len() > 4096 || name.trim().is_empty() {
-                return Err(Error::Invalid);
-            }
-            name.split(['\r', '\n'])
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            name.into()
-        },
+        name: name.into(),
         aliases: vec![],
         genres: vec![],
         year: None,

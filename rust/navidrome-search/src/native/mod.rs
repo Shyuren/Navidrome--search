@@ -40,6 +40,15 @@ pub trait Backend: Send + Sync + 'static {
     fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError>;
     fn aliases(&self) -> Arc<AliasSnapshot>;
     fn approvals(&self, stamp: &ReadStamp) -> Result<Arc<[Approval]>, SearchError>;
+    fn check_submission(
+        &self,
+        session: &Self::Session,
+        refs: &[EntityRef],
+        commit: &Budget,
+    ) -> Result<(), SearchError> {
+        commit.check(Instant::now())?;
+        session.check(refs)
+    }
     fn commit_guard(
         &self,
         stamp: &ReadStamp,
@@ -207,7 +216,8 @@ impl<Source: Backend> NativeHook<Source> {
         let source = self.source.clone();
         let (start, end) = (spec.start, spec.end);
         let check = budget.clone();
-        let deadline = caller.end.into_std();
+        let commit = Budget::default();
+        let deadline = caller.end.into_std().min(commit.hard_deadline());
         let total = rows.len();
         let proof = VerifiedRefs(stamp.clone(), refs.clone());
         let fence = move || {
@@ -220,7 +230,8 @@ impl<Source: Backend> NativeHook<Source> {
             if source.aliases().alias_version != aliases.alias_version
                 || source.approvals(&stamp).as_deref() != Ok(records.as_ref())
                 || session.stamp() != stamp
-                || session.check(&refs).is_err()
+                || source.check_submission(&session, &refs, &commit).is_err()
+                || check.is_cancelled()
                 || Instant::now() >= deadline
             {
                 return Err(Stop::Unavailable);

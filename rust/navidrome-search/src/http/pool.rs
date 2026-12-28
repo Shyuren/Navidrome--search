@@ -133,6 +133,7 @@ impl Pool {
         config.validate()?;
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
+        connector.set_nodelay(true);
         connector.set_connect_timeout(Some(config.request_timeout));
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

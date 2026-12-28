@@ -12,15 +12,19 @@ pub struct StagedDelta {
     pub frame: String,
     pub removed: BTreeSet<Identity>,
 }
-fn grouped(rows: &[Member], cancel: &Cancellation) -> Result<BTreeMap<String, Vec<Doc>>> {
+fn grouped<'a>(
+    rows: &'a [Member],
+    cancel: &Cancellation,
+    changed: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<&'a Doc>>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for row in rows {
         cancel.check()?;
         if let Some(d) = &row.public {
-            groups
-                .entry(row.identity.key())
-                .or_default()
-                .push(d.clone())
+            let key = row.identity.key();
+            if changed.contains(&key) {
+                groups.entry(key).or_default().push(d)
+            }
         }
     }
     Ok(groups)
@@ -29,7 +33,15 @@ impl Checkpoint {
     pub(super) fn index(&mut self, cancel: &Cancellation) -> Result<()> {
         self.signatures.clear();
         self.dependencies.clear();
-        for (k, docs) in grouped(&self.rows, cancel)? {
+        for group in self
+            .rows
+            .chunk_by(|a, b| a.identity.kind == b.identity.kind && a.identity.id == b.identity.id)
+        {
+            let docs: Vec<_> = group.iter().filter_map(|m| m.public.as_ref()).collect();
+            if docs.is_empty() {
+                continue;
+            }
+            let k = group[0].identity.key();
             cancel.check()?;
             let links = docs
                 .iter()
@@ -55,20 +67,19 @@ impl Checkpoint {
         if s.rows.len() > MAX_CLOSURE {
             return Err(Error::Limit("closure"));
         }
-        let mut merged: BTreeMap<_, _> = self
-            .rows
-            .iter()
-            .map(|r| (r.identity.slot(), r.clone()))
+        let mut new = self.clone();
+        let mut merged: BTreeMap<_, _> = std::mem::take(&mut new.rows)
+            .into_iter()
+            .map(|r| (r.identity.slot(), r))
             .collect();
         let mut seen = BTreeSet::new();
-        let mut new = self.clone();
         for row in s.rows {
             cancel.check()?;
             if row.updated_at < self.lower()? {
                 continue;
             }
             new.updated_at = new.updated_at.max(row.updated_at);
-            let r = policy.member(&s.before.source_key, row)?;
+            let r = policy.detailed(&s.before.source_key, row)?;
             let slot = r.identity.slot();
             if !seen.insert(slot.clone()) {
                 return Err(Error::Drift);
@@ -228,15 +239,19 @@ impl StagedDelta {
             .cloned()
             .collect();
         let affected_albums = affected(old, &new, &changed);
-        let mut groups = grouped(&new.rows, cancel)?;
-        let mut previous = grouped(&old.rows, cancel)?;
+        let mut groups = grouped(&new.rows, cancel, &changed)?;
+        let mut previous = grouped(&old.rows, cancel, &changed)?;
         let mut events = vec![];
         let pos = &mut new.position;
         for k in changed {
             cancel.check()?;
             let (key, op, doc) = if let Some(docs) = groups.remove(&k) {
                 limit(docs.len(), MAX_DOCS, "key_docs")?;
-                (docs[0].key.clone(), Op::Put, Some(docs))
+                (
+                    docs[0].key.clone(),
+                    Op::Put,
+                    Some(docs.into_iter().cloned().collect()),
+                )
             } else {
                 let docs = previous.remove(&k).ok_or(Error::Invalid)?;
                 if docs.iter().any(|d| !removed.contains(&Identity::of(d))) {

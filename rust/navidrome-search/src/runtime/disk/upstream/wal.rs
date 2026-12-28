@@ -67,7 +67,11 @@ fn raw_row(db: &Connection, table: &str, id: &str) -> Result<Value> {
 }
 
 impl Upstream {
-    pub(super) fn database(&mut self, lower: Option<i64>) -> Result<Scan> {
+    pub(super) fn database(
+        &mut self,
+        lower: Option<i64>,
+        mut matched: Option<&mut sync::Matches<'_>>,
+    ) -> Result<Scan> {
         let path = self
             .config
             .db
@@ -253,14 +257,13 @@ impl Upstream {
                     }
                     for library in libraries {
                         self.cancel.check()?;
-                        rows.push(record(
-                            kind,
-                            &cursor,
-                            &title,
-                            &library.to_string(),
-                            updated,
-                            &data,
-                        )?);
+                        let row =
+                            record(kind, &cursor, &title, &library.to_string(), updated, &data)?;
+                        if let Some(m) = matched.as_deref_mut() {
+                            m.accept(row)?
+                        } else {
+                            rows.push(row)
+                        }
                     }
                     if lower.is_some() && rows.len() > sync::MAX_CLOSURE {
                         return Err(Error::Limit("closure"));

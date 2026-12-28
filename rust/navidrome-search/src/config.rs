@@ -64,9 +64,15 @@ impl SyncConfig {
         })
     }
 }
+fn alias(primary: &str, legacy: &str) -> Result<Option<String>, InvalidConfig> {
+    match (value(primary)?, value(legacy)?) {
+        (Some(a), Some(b)) if a != b => Err(InvalidConfig),
+        (a, b) => Ok(a.or(b)),
+    }
+}
 impl RuntimeConfig {
     pub fn from_env() -> Result<Self, InvalidConfig> {
-        let libraries = value("SEARCH_LIBRARY_IDS")?.unwrap_or_default();
+        let libraries = alias("SEARCH_LIBRARY_IDS", "M3_LIBRARY_IDS")?.unwrap_or_default();
         let libraries = libraries
             .split_terminator(',')
             .map(|raw| {
@@ -101,13 +107,13 @@ impl RuntimeConfig {
             }
             .with_env(),
             libraries,
-            stock_version: value("NAVIDROME_SERVER_VERSION")?,
+            stock_version: alias("NAVIDROME_SERVER_VERSION", "M3_STOCK_VERIFIED_VERSION")?,
             atomic_acl: match value("SEARCH_REQUIRE_ATOMIC_ACL")?.as_deref() {
                 Some("1" | "true") => true,
                 None | Some("0" | "false") => false,
                 _ => return Err(InvalidConfig),
             },
-            wan: match value("SEARCH_PROFILE")?.as_deref() {
+            wan: match alias("SEARCH_PROFILE", "M3_DEPLOYMENT_PROFILE")?.as_deref() {
                 Some("wan") => true,
                 None | Some("lan") => false,
                 _ => return Err(InvalidConfig),
