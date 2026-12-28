@@ -70,7 +70,15 @@ impl Upstream {
     pub(super) fn database(
         &mut self,
         lower: Option<i64>,
+        matched: Option<&mut sync::Matches<'_>>,
+    ) -> Result<Scan> {
+        self.read_database(lower, matched, false)
+    }
+    pub(super) fn read_database(
+        &mut self,
+        lower: Option<i64>,
         mut matched: Option<&mut sync::Matches<'_>>,
+        probe: bool,
     ) -> Result<Scan> {
         let path = self
             .config
@@ -135,6 +143,18 @@ impl Upstream {
             Some(path.to_str().ok_or(Error::Invalid)?.into()),
         );
         scope.db_identity = Some((mark[0].device, mark[0].inode));
+        if probe {
+            check()?;
+            return Ok(Scan {
+                before: scope.clone(),
+                after: scope,
+                rows: vec![],
+                complete: false,
+                stable: true,
+                authoritative_counts: Default::default(),
+                scan: String::new(),
+            });
+        }
         let mut counts = sync::Counts::default();
         let mut rows = Vec::new();
         let linked = db.table_exists(None, "library_artist").map_err(storage)?;

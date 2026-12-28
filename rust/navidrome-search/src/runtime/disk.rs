@@ -3,7 +3,7 @@ use crate::config::SyncConfig;
 use search_runtime::{
     isolation::Policy,
     journal::{self, hash},
-    publish::{Install, PublishAuthority, SealedBindings},
+    publish::{Install, PollCursor, PublishAuthority, SealedBindings},
     sync::{self, InventoryPair, OnlineReader, Scope},
 };
 use std::{
@@ -16,7 +16,34 @@ use tokio::sync::watch;
 mod quarantine;
 mod upstream;
 
-type LibrariesById = HashMap<Box<str>, Option<u64>>;
+// Entries follow the verified (kind,id,library) ordering. Store IDs in one
+// arena, retaining opaque offline instances only when they cannot be derived.
+#[derive(Default)]
+struct LibrariesById {
+    ids: String,
+    slots: Vec<(u32, u32, u64)>,
+}
+impl LibrariesById {
+    fn insert(&mut self, id: &str, library: u64) -> journal::Result<()> {
+        let start = self.ids.len();
+        self.ids.push_str(id);
+        let end = u32::try_from(self.ids.len()).map_err(|_| journal::Failure::Invalid)?;
+        if let Some(&(a, b, _)) = self.slots.last() {
+            if &self.ids[a as usize..b as usize] > id {
+                return Err(journal::Failure::Invalid);
+            }
+        }
+        self.slots.push((start as u32, end, library));
+        Ok(())
+    }
+    fn unique(&self, id: &str) -> Option<u64> {
+        let name = |&(a, b, _): &(u32, u32, u64)| &self.ids[a as usize..b as usize];
+        let i = self.slots.partition_point(|slot| name(slot) < id);
+        let slot = self.slots.get(i)?;
+        (name(slot) == id && self.slots.get(i + 1).is_none_or(|next| name(next) != id))
+            .then_some(slot.2)
+    }
+}
 struct View {
     stamp: ReadStamp,
     libraries: Vec<i32>,
@@ -26,6 +53,10 @@ struct View {
 }
 #[derive(Default)]
 struct Activity {
+    stage: &'static str,
+    mode: &'static str,
+    reason: &'static str,
+    elapsed: u64,
     poll: &'static str,
     publish: &'static str,
     errors: u64,
@@ -42,18 +73,15 @@ impl Disk {
     fn check_running(&self) -> journal::Result<()> {
         self.cancel.check().map_err(|_| journal::Failure::Invalid)
     }
-    fn install(&self, writer: &PublishAuthority) -> journal::Result<()> {
-        writer.installing(Install::Checkpoint);
-        self.install_checkpoint(writer, writer.checkpoint()?)
-    }
     fn install_checkpoint(
         &self,
         writer: &PublishAuthority,
         checkpoint: sync::Checkpoint,
+        cursor: &PollCursor,
     ) -> journal::Result<()> {
         writer.installing(Install::View);
         let Some(manifest) = writer.active()? else {
-            return Ok(());
+            return Err(journal::Failure::Invalid);
         };
         let mut rows: HashMap<Kind, LibrariesById> = HashMap::new();
         let mut explicit: HashMap<Kind, HashMap<Box<str>, Box<str>>> = HashMap::new();
@@ -72,9 +100,11 @@ impl Disk {
             }
             rows.entry(doc.key.kind)
                 .or_default()
-                .entry(doc.key.id.into_boxed_str())
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(library));
+                .insert(&doc.key.id, library)?;
+        }
+        for index in rows.values_mut() {
+            index.slots.shrink_to_fit();
+            index.ids.shrink_to_fit();
         }
         let libraries = checkpoint
             .proof
@@ -83,6 +113,9 @@ impl Disk {
             .iter()
             .map(|id| id.parse())
             .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| journal::Failure::Invalid)?;
+        writer
+            .check_cursor(cursor)
             .map_err(|_| journal::Failure::Invalid)?;
         *self.view.write().unwrap() = Some(View {
             kb_source: writer.binding_source(&manifest)?,
@@ -132,11 +165,11 @@ impl SessionFactory for Disk {
         if expected != *stamp {
             return None;
         }
-        let library = view.rows.get(&key.kind)?.get(key.id.as_str())?.as_ref()?;
+        let library = view.rows.get(&key.kind)?.unique(&key.id)?;
         Some(InstanceRef {
             kind: key.kind,
             entity_id: key.id.clone(),
-            library: *library,
+            library,
             entity_instance: view
                 .explicit
                 .get(&key.kind)
@@ -155,7 +188,16 @@ impl SessionFactory for Disk {
             .map(|view| view.libraries.clone())
     }
     fn diagnostic(&self) -> serde_json::Value {
-        self.activity.read().unwrap().diagnostic.clone()
+        let state = self.activity.read().unwrap();
+        let mut data = state.diagnostic.clone();
+        data["recovery_stage"] = "complete".into();
+        data["recovery_elapsed_ms"] = state.elapsed.into();
+        data["active_present"] = self.control().snapshot().stamp.is_some().into();
+        data["view_installed"] = self.view.read().unwrap().is_some().into();
+        data["poll_stage"] = state.stage.into();
+        data["scan_mode"] = state.mode.into();
+        data["rebuild_reason"] = state.reason.into();
+        data
     }
     fn activity(&self) -> (&'static str, &'static str, &'static str, u64) {
         let state = self.activity.read().unwrap();
@@ -171,12 +213,44 @@ fn hidden(
         .collect()
 }
 struct Worker {
+    cursor: Option<PollCursor>,
     writer: PublishAuthority,
     bindings: Option<SealedBindings>,
     disk: Arc<Disk>,
     upstream: upstream::Upstream,
 }
 impl Worker {
+    fn install(
+        &mut self,
+        verified: search_runtime::publish::VerifiedCheckpoint,
+        authorize: bool,
+    ) -> journal::Result<()> {
+        let (cp, cursor) =
+            verified.into_cursor(&self.writer, &self.upstream.policy, &self.disk.cancel)?;
+        self.upstream.expected = Some(cp.proof.scope.clone());
+        if authorize {
+            self.upstream
+                .authorize(&cp.proof.scope)
+                .map_err(|_| journal::Failure::Invalid)?;
+        }
+        self.writer
+            .check_cursor(&cursor)
+            .map_err(|_| journal::Failure::Invalid)?;
+        self.disk.install_checkpoint(&self.writer, cp, &cursor)?;
+        self.cursor = Some(cursor);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            // SAFETY: glibc trims only unused pages in its own arenas. No
+            // user memory or pointers cross this call.
+            unsafe {
+                malloc_trim(0);
+            }
+        }
+        Ok(())
+    }
     fn cycle(&mut self) -> journal::Result<bool> {
         self.writer.reset_diagnostic();
         let time = SystemTime::now()
@@ -190,52 +264,54 @@ impl Worker {
         let prior = self.writer.active()?;
         let mut baseline = None;
         self.upstream.bootstrap = prior.is_none();
-        if prior.is_some() && policy.m6.is_some() {
-            let cp = self
-                .writer
-                .checkpoint()
-                .map_err(|_| self.upstream.refuse("binding.identity"))?;
-            if !cp.matches_policy(&policy) {
-                return Err(self.upstream.refuse("binding.digest"));
-            }
-            let keys = hidden(&cp.rows);
-            if keys.len() != 5 {
-                return Err(self.upstream.refuse("project.native_set"));
-            }
-            baseline = Some(keys);
-        }
-        if prior.is_some()
-            && self
-                .bindings
-                .as_ref()
-                .map(|kb| self.writer.configured(kb))
-                .transpose()?
-                .unwrap_or(true)
-            && (baseline.is_some() || self.writer.checkpoint().is_ok())
-        {
-            self.disk.check_running()?;
-            if let Ok(checkpoint) = self.writer.poll(&mut self.upstream, &policy, now) {
-                self.disk.check_running()?;
-                let changed = self.writer.active()? != prior;
-                if changed || self.disk.view.read().unwrap().is_none() {
-                    self.disk.install_checkpoint(&self.writer, checkpoint)?;
+        let reason = if prior.is_some() {
+            if let Some(kb) = &self.bindings {
+                if !self
+                    .writer
+                    .configured(kb)
+                    .map_err(|_| self.upstream.refuse("binding.identity"))?
+                {
+                    return Err(self.upstream.refuse("binding.identity"));
                 }
-                return Ok(changed);
             }
-            self.disk.check_running()?;
-            self.disk.invalidate();
-            let publication = self.writer.diagnostic();
-            if self.upstream.failed
-                || publication.publish_observation == "unknown"
-                || publication.stage == "publish.finish"
+            let cursor = self.cursor.as_mut().ok_or(journal::Failure::Invalid)?;
+            match self
+                .writer
+                .poll_incremental(cursor, &mut self.upstream, &policy, now)
             {
-                return Err(journal::Failure::Invalid);
+                Ok(cp) => {
+                    self.disk.check_running()?;
+                    let changed = self.writer.active()? != prior;
+                    if let Some(cp) = cp {
+                        self.install(cp, false)?
+                    } else if self.disk.view.read().unwrap().is_none() {
+                        self.install(self.writer.current_checkpoint()?, false)?
+                    }
+                    return Ok(changed);
+                }
+                Err(sync::Error::InventoryDue) => {
+                    if policy.m6.is_some() {
+                        baseline = Some(hidden(&self.writer.checkpoint()?.rows));
+                    }
+                    "inventory_due"
+                }
+                Err(error) => {
+                    if !self.upstream.failed {
+                        self.upstream.diag.error(&error);
+                    }
+                    return Err(journal::Failure::Invalid);
+                }
             }
-            // Do not turn a frozen M6 increment into an implicit full rebuild.
-            if policy.m6.is_some() && self.writer.checkpoint().is_err() {
-                return Err(self.upstream.refuse("project.native_set"));
-            }
+        } else {
+            "bootstrap"
+        };
+        {
+            let mut a = self.disk.activity.write().unwrap();
+            a.mode = "full";
+            a.reason = reason;
+            a.stage = "scan";
         }
+        self.disk.check_running()?;
         let pair = InventoryPair::read(&mut self.upstream, &policy).map_err(|error| {
             self.upstream.diag.error(&error);
             journal::Failure::Invalid
@@ -278,12 +354,14 @@ impl Worker {
                 }
             }
         }
+        self.disk.activity.write().unwrap().stage = "stage";
         self.upstream.diag.stage("stage");
         self.disk.check_running()?;
         let candidate =
             self.writer
                 .stage_owned(format!("g{}", time.as_nanos()), pair, &policy, now)?;
         self.disk.check_running()?;
+        self.disk.activity.write().unwrap().stage = "publish";
         self.upstream.diag.stage("publish");
         if let Some(bindings) = &self.bindings {
             self.writer.publish_sealed(candidate, bindings)?;
@@ -291,7 +369,8 @@ impl Worker {
             self.writer.publish_full(candidate, None)?;
         }
         self.disk.check_running()?;
-        self.disk.install(&self.writer)?;
+        self.writer.installing(Install::Checkpoint);
+        self.install(self.writer.current_checkpoint()?, false)?;
         Ok(true)
     }
     fn run(mut self, mut stop: watch::Receiver<sync::Cancellation>) {
@@ -301,7 +380,13 @@ impl Worker {
             .interval
             .unwrap_or(Duration::from_secs(sync::POLL_SECONDS as u64));
         while self.disk.cancel.check().is_ok() {
-            self.disk.activity.write().unwrap().poll = "running";
+            {
+                let mut a = self.disk.activity.write().unwrap();
+                a.poll = "running";
+                a.stage = "checkpoint";
+                a.mode = "incremental";
+                a.reason = "none";
+            }
             let result = self.cycle();
             let diag = self.writer.diagnostic();
             if self.disk.cancel.check().is_err() {
@@ -309,6 +394,7 @@ impl Worker {
             }
             {
                 let mut state = self.disk.activity.write().unwrap();
+                state.stage = "idle";
                 match result {
                     Ok(changed) => {
                         state.poll = "ok";
@@ -360,7 +446,9 @@ pub(super) fn start(
     config: &mut RuntimeConfig,
     pool: Pool,
     stop: watch::Receiver<sync::Cancellation>,
+    progress: Startup,
 ) -> io::Result<(Arc<dyn SessionFactory>, tokio::task::JoinHandle<()>)> {
+    let started = std::time::Instant::now();
     let cancel = stop.borrow().clone();
     let check = || cancel.check().map_err(|_| io::ErrorKind::Interrupted);
     check()?;
@@ -437,7 +525,7 @@ pub(super) fn start(
                 .map_err(|_| io::ErrorKind::InvalidData)
         })
         .transpose()?;
-    let writer = PublishAuthority::open(
+    let (writer, recovered) = search_runtime::recovery::RecoveryCoordinator::restore(
         &root,
         source,
         &hash(b"navidrome-v3"),
@@ -457,6 +545,7 @@ pub(super) fn start(
                     _ => true,
                 }
         },
+        |stage, active| *progress.write().unwrap() = (stage, active),
     )
     .map_err(|_| io::ErrorKind::InvalidData)?;
     check()?;
@@ -466,39 +555,16 @@ pub(super) fn start(
         mode,
         view: Default::default(),
         activity: RwLock::new(Activity {
+            stage: "idle",
+            mode: "none",
+            reason: "none",
+            elapsed: 0,
             poll: "idle",
             publish: "none",
             errors: 0,
             diagnostic: Default::default(),
         }),
     });
-    if gate.is_none()
-        && bindings
-            .as_ref()
-            .map(|kb| writer.configured(kb))
-            .transpose()
-            .map_err(|_| io::ErrorKind::InvalidData)?
-            .unwrap_or(true)
-        && writer
-            .active()
-            .map_err(|_| io::ErrorKind::InvalidData)?
-            .is_some()
-    {
-        check()?;
-        if let Ok(checkpoint) = writer.checkpoint() {
-            if !checkpoint.matches_policy(&Policy {
-                version: "v3".into(),
-                ..Default::default()
-            }) {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            check()?;
-            disk.install_checkpoint(&writer, checkpoint)
-                .map_err(|_| io::ErrorKind::InvalidData)?;
-            disk.activity.write().unwrap().publish = "recovered";
-        }
-    }
-    check()?;
     let mut upstream = upstream::Upstream::new(
         settings,
         writer.binding().map_err(|_| io::ErrorKind::InvalidData)?,
@@ -510,12 +576,40 @@ pub(super) fn start(
         upstream.policy = g.policy.clone();
         upstream.gate = Some(g);
     }
-    let worker = Worker {
+    upstream.progress = Some(Arc::downgrade(&disk));
+    let mut worker = Worker {
+        cursor: None,
         bindings,
         writer,
         disk: disk.clone(),
         upstream,
     };
+    if let Some(verified) = recovered {
+        let cp = verified.checkpoint();
+        let invalid = io::ErrorKind::InvalidData;
+        if cp.disabled
+            || cp.frozen
+            || !cp.matches_policy(&worker.upstream.policy)
+            || !worker
+                .bindings
+                .as_ref()
+                .map(|kb| worker.writer.configured(kb))
+                .transpose()
+                .map_err(|_| invalid)?
+                .unwrap_or(mode == "off" || cp.binding.kb_version == "none")
+        {
+            return Err(invalid.into());
+        }
+        if let Some(g) = &worker.upstream.gate {
+            g.validate_checkpoint(cp)?;
+        }
+        check()?;
+        *progress.write().unwrap() = ("authorize", true);
+        worker.install(verified, true).map_err(|_| invalid)?;
+        disk.activity.write().unwrap().publish = "recovered";
+    }
+    *progress.write().unwrap() = ("aliases", worker.cursor.is_some());
+    disk.activity.write().unwrap().elapsed = started.elapsed().as_millis() as u64;
     let task = tokio::task::spawn_blocking(move || {
         if mode != "off" {
             worker.run(stop)

@@ -909,6 +909,27 @@ impl Catalog {
         schema: &str,
         hook: Option<Arc<dyn KbSnapshot>>,
     ) -> R<Self> {
+        Self::open_inner(root, owner, schema, hook, false)
+    }
+    // The Catalog stays private until readback validates the active parts.
+    // Never defer verification across replay of a pending mutation.
+    pub fn open_verified(
+        root: &Path,
+        owner: &str,
+        schema: &str,
+        hook: Option<Arc<dyn KbSnapshot>>,
+    ) -> R<(Self, Option<Readback>)> {
+        let catalog = Self::open_inner(root, owner, schema, hook, true)?;
+        let proof = catalog.readback()?;
+        Ok((catalog, proof))
+    }
+    fn open_inner(
+        root: &Path,
+        owner: &str,
+        schema: &str,
+        hook: Option<Arc<dyn KbSnapshot>>,
+        readback: bool,
+    ) -> R<Self> {
         if let Some(h) = &hook {
             h.identity().validate()?;
         }
@@ -991,7 +1012,7 @@ impl Catalog {
                 c.commit(&mut s, m)?
             }
             s.deleted = serde_json::from_slice(&c.validate(&s)?).map_err(bad)?;
-            c.verify_companions(&s.m)?;
+            c.verify_companions(&s.m, readback && s.m.pending.is_none())?;
             if let Some(g) = &s.m.active {
                 let tx = s.m.gens.get(g).ok_or(Error::Corrupt)?;
                 if tx.state != State::Published || tx.retired {
@@ -1465,7 +1486,7 @@ impl Catalog {
         p.validate()?;
         Ok(p)
     }
-    fn verify_companions(&self, m: &Manifest) -> R<()> {
+    fn verify_companions(&self, m: &Manifest, defer_active: bool) -> R<()> {
         for t in m.gens.values() {
             if let Some(identity) = &t.kb {
                 identity.validate()?;
@@ -1479,7 +1500,7 @@ impl Catalog {
                     .map_err(bad)?
                     .iter()
                     .any(|h| h.identity() == *identity);
-                if verify_binding {
+                if verify_binding && !(defer_active && m.active.as_ref() == Some(&t.begin.gen)) {
                     self.visit_parts(t, |_| Ok(()))?;
                 }
                 for d in m

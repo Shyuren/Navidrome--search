@@ -38,10 +38,46 @@ impl Outbox {
         mut phase: impl FnMut(&'static str),
     ) -> Result<Self> {
         phase("open");
+        let store = Self::connect(path)?;
+        store.db.transaction(|| {
+            phase("baseline");
+            let inserted = store
+                .db
+                .query("SELECT 1 FROM checkpoint WHERE singleton=1", &[])?
+                .is_empty();
+            if inserted {
+                store
+                    .db
+                    .query("INSERT INTO checkpoint VALUES(1,?)", &[&json(baseline)?])?;
+            } else if !exact
+                || store.db.baseline_hash()? != digest(baseline)?
+                || store.overlay()?.is_some()
+            {
+                let current = store.current()?;
+                if current.proof.scope != baseline.proof.scope || (exact && current != *baseline) {
+                    return Err(Error::Conflict);
+                }
+            }
+            if exact {
+                phase("pending");
+                store.idle()?;
+            }
+            Ok(())
+        })?;
+        Ok(store)
+    }
+    pub(crate) fn existing(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(Error::Storage);
+        }
+        Self::connect(path)
+    }
+    fn connect(path: &Path) -> Result<Self> {
         let db = Db::open(path, false)?;
         db.query("PRAGMA synchronous=FULL", &[])?;
         let store = Self { db };
-        const SCHEMA: [&str; 4] = [
+        const SCHEMA: [&str; 5] = [
+            "CREATE TABLE IF NOT EXISTS scan_progress(singleton INTEGER PRIMARY KEY CHECK(singleton=1), body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS checkpoint(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), body BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS outbox(
@@ -54,50 +90,81 @@ impl Outbox {
             for sql in SCHEMA {
                 store.db.query(sql, &[])?;
             }
-            phase("baseline");
-            let body = json(baseline)?;
-            store
-                .db
-                .query("INSERT OR IGNORE INTO checkpoint VALUES(1,?)", &[&body])?;
-            // Compare bytes inside SQLite. Older equivalent encodings still
-            // receive the original structural comparison, including scope.
-            let same = store.db.query(
-                "SELECT 1 FROM checkpoint WHERE singleton=1 AND CAST(body AS BLOB)=CAST(? AS BLOB)",
-                &[&body],
-            )?;
-            drop(body);
-            if same.len() != 1 {
-                let current = store.current()?;
-                if current.proof.scope != baseline.proof.scope || (exact && current != *baseline) {
-                    return Err(Error::Conflict);
-                }
-            }
-            if exact {
-                phase("pending");
-                if store.pending()?.is_some() {
-                    return Err(Error::Conflict);
-                }
-            }
             Ok(())
         })?;
         Ok(store)
+    }
+    fn idle(&self) -> Result<()> {
+        if self
+            .db
+            .one("SELECT count(*) FROM outbox WHERE state='pending'")?
+            != "0"
+        {
+            return Err(Error::Pending);
+        }
+        Ok(())
+    }
+    fn overlay(&self) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query("SELECT body FROM scan_progress WHERE singleton=1", &[])?
+            .pop()
+            .map(|mut row| row.remove(0)))
+    }
+    fn apply_overlay(&self, mut cp: Checkpoint) -> Result<Checkpoint> {
+        if let Some(body) = self.overlay()? {
+            let (key, scan, checksum): (String, String, String) = parse(&body)?;
+            if scan.is_empty() || key != cp.progress_key()? || checksum != digest(&(&key, &scan))? {
+                return Err(Error::Conflict);
+            }
+            cp.proof.scan = scan;
+        }
+        Ok(cp)
+    }
+    pub(crate) fn advance(
+        &self,
+        key: &str,
+        scan: &str,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.db.transaction(|| {
+            self.idle()?;
+            verify()?;
+            self.db.query(
+                "INSERT OR REPLACE INTO scan_progress VALUES(1,?)",
+                &[&json(&(key, scan, digest(&(key, scan))?))?],
+            )?;
+            Ok(())
+        })
+    }
+    fn replace(&self, cp: &Checkpoint) -> Result<()> {
+        self.db.query("DELETE FROM scan_progress", &[])?;
+        self.db
+            .query("UPDATE checkpoint SET body=?", &[&json(cp)?])?;
+        Ok(())
+    }
+    pub(crate) fn matches_shadow(&self, id: &str) -> Result<bool> {
+        self.idle()?;
+        Ok(self.db.baseline_hash()? == id)
+    }
+    pub(crate) fn reuse(&self, cp: Checkpoint) -> Result<Checkpoint> {
+        self.apply_overlay(cp)
     }
     pub(crate) fn activate_baseline(&self, held: &Checkpoint, baseline: &Checkpoint) -> Result<()> {
         self.db.transaction(|| {
             if self.current()? != *held || self.pending()?.is_some() {
                 return Err(Error::Conflict);
             }
-            self.db
-                .query("UPDATE checkpoint SET body=?", &[&json(baseline)?])?;
+            self.replace(baseline)?;
             Ok(())
         })
     }
     pub fn current(&self) -> Result<Checkpoint> {
-        parse(
+        self.apply_overlay(parse(
             &self
                 .db
                 .one("SELECT body FROM checkpoint WHERE singleton=1")?,
-        )
+        )?)
     }
     pub fn fences(&self) -> Result<BTreeSet<Identity>> {
         self.db
@@ -164,8 +231,7 @@ impl Outbox {
             for id in removed {
                 self.fence(id, "removed")?
             }
-            self.db
-                .query("UPDATE checkpoint SET body=?", &[&json(&cp)?])?;
+            self.replace(&cp)?;
             Ok(())
         })
     }
@@ -176,6 +242,16 @@ impl Outbox {
         policy: &Policy,
         now: i64,
     ) -> Result<StagedDelta> {
+        self.poll_scanned(old, source, policy, now, None)
+    }
+    pub(crate) fn poll_scanned(
+        &self,
+        old: &Checkpoint,
+        source: &mut impl Source,
+        policy: &Policy,
+        now: i64,
+        scan_result: Option<Result<Scan>>,
+    ) -> Result<StagedDelta> {
         self.guard(old)?;
         if !now
             .checked_sub(old.last_full_inventory_at)
@@ -185,7 +261,7 @@ impl Outbox {
         }
         let cancel = source.cancellation();
         self.stage(old, policy, &cancel, |scan, removed| {
-            let s = source.scan(Some(old.lower()?))?;
+            let s = scan_result.unwrap_or_else(|| source.scan(Some(old.lower()?)))?;
             *scan = s.scan.clone();
             let mut suspected = BTreeSet::new();
             let result = old
@@ -288,11 +364,25 @@ impl Outbox {
                 }
             }
             let existing: BTreeSet<_> = old.rows.iter().map(|r| &r.identity).collect();
+            let mut private_addition = false;
             for r in &new.rows {
                 cancel.check()?;
-                if !existing.contains(&r.identity) && self.fenced(&r.identity)? {
-                    return Err(Error::Conflict);
+                if !existing.contains(&r.identity) {
+                    if self.fenced(&r.identity)? {
+                        return Err(Error::Conflict);
+                    }
+                    private_addition |= r.state == isolation::State::P;
                 }
+            }
+            // A new WAL private song has no wire representation. Only after
+            // classification, membership, counts and fences are proven does
+            // it require a fresh inventory. Existing state transitions fail.
+            if private_addition
+                && old.proof.scope.source_kind == SourceKind::Db
+                && policy.m6.is_none()
+                && new.last_full_inventory_at == old.last_full_inventory_at
+            {
+                return Err(Error::InventoryDue);
             }
             new.index(cancel)?;
             let changed = old
@@ -347,7 +437,7 @@ impl Outbox {
                 "INSERT OR REPLACE INTO outbox VALUES(?,?,?,?,?,'pending',NULL,?,?)",
                 &[
                     &stage.digest,
-                    &json(old)?,
+                    &digest(old)?,
                     &json(&stage.checkpoint)?,
                     &json(&stage.events)?,
                     &json(&stage.affected_albums)?,
@@ -369,7 +459,7 @@ impl Outbox {
             return Ok(None);
         };
         let old = self.current()?;
-        if r[1] != json(&old)? || old.disabled || old.frozen {
+        if (r[1] != digest(&old)? && r[1] != json(&old)?) || old.disabled || old.frozen {
             return Err(Error::Conflict);
         }
         let mut cp: Checkpoint = parse(&r[2])?;
@@ -418,8 +508,7 @@ impl Outbox {
                         "authorization"
                     };
                     cp.reason = reason.into();
-                    self.db
-                        .query("UPDATE checkpoint SET body=?", &[&json(&cp)?])?;
+                    self.replace(&cp)?;
                     Ok(Err(Error::CandidateRequired(Box::new(CandidateRequired {
                         reason,
                         scan: s.checkpoint.proof.scan,
@@ -452,8 +541,7 @@ impl Outbox {
             "UPDATE outbox SET state='done',receipt=? WHERE digest=? AND state='pending'",
             &[&json(&expected)?, &s.digest],
         )?;
-        self.db
-            .query("UPDATE checkpoint SET body=?", &[&json(&s.checkpoint)?])?;
+        self.replace(&s.checkpoint)?;
         Ok(s.checkpoint.clone())
     }
 }

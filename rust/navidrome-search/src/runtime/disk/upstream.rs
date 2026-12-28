@@ -157,6 +157,11 @@ impl Diagnostic {
             }
             Error::Name => "name",
             Error::Binding => "binding",
+            Error::Conflict => "conflict",
+            Error::Pending => "pending",
+            Error::Receipt => "receipt",
+            Error::CandidateRequired(c) => c.reason,
+            Error::Limit(_) => "limit",
             _ => "sync",
         };
     }
@@ -170,6 +175,8 @@ impl Diagnostic {
     }
 }
 pub(super) struct Upstream {
+    pub expected: Option<Scope>,
+    pub progress: Option<std::sync::Weak<super::Disk>>,
     pub config: SyncConfig,
     pub failed: bool,
     pub policy: super::Policy,
@@ -198,6 +205,8 @@ impl Upstream {
     ) -> Self {
         let cancel = stop.borrow().clone();
         Self {
+            expected: None,
+            progress: None,
             cancel,
             config,
             binding,
@@ -349,6 +358,17 @@ impl Source for Upstream {
     }
 }
 impl Upstream {
+    pub fn authorize(mut self: &mut Self, expected: &Scope) -> Result<()> {
+        let current = match self.config.mode {
+            "api" => self.probe(Instant::now() + Duration::from_secs(60))?.0,
+            "db" => self.read_database(None, None, true)?.before,
+            _ => return Ok(()),
+        };
+        if current != *expected {
+            return Err(Error::Scope);
+        }
+        Ok(())
+    }
     fn scan_with(
         &mut self,
         lower: Option<i64>,
@@ -357,6 +377,14 @@ impl Upstream {
         self.cancel.check()?;
         if lower.is_none() {
             self.diag.pass += 1;
+        }
+        if let Some(disk) = self.progress.as_ref().and_then(|p| p.upgrade()) {
+            let mut a = disk.activity.write().unwrap();
+            a.stage = "scan";
+            if lower.is_none() && a.mode == "incremental" {
+                a.mode = "full";
+                a.reason = "suspected_removal";
+            }
         }
         self.diag.stage("scan");
         self.manual.clear();
@@ -371,6 +399,13 @@ impl Upstream {
             .scan_with(lower, matched)
         };
         let result = result.and_then(|mut scan| {
+            if self
+                .expected
+                .as_ref()
+                .is_some_and(|scope| scope != &scan.before || scope != &scan.after)
+            {
+                return Err(Error::Scope);
+            }
             if let Some(g) = &self.gate {
                 if lower.is_none() && self.manual.len() != 3 {
                     return Err(Error::Isolation("project.manual_count", "inventory"));
@@ -405,6 +440,9 @@ impl Upstream {
             self.diag.error(error)
         } else {
             self.diag.stage("inventory")
+        }
+        if let Some(disk) = self.progress.as_ref().and_then(|p| p.upgrade()) {
+            disk.activity.write().unwrap().stage = "verify";
         }
         self.failed =
             matches!(&result, Err(error) if !matches!(error,Error::Limit(_)|Error::InventoryDue));

@@ -91,7 +91,11 @@ impl Checkpoint {
                 if old.updated_at > r.updated_at {
                     return Err(Error::Drift);
                 }
-            } else if r.state != isolation::State::V {
+            } else if r.state != isolation::State::V
+                && !(s.before.source_kind == SourceKind::Db
+                    && policy.m6.is_none()
+                    && r.state == isolation::State::P)
+            {
                 return Err(Error::Name);
             }
             merged.insert(slot, r);
@@ -293,5 +297,102 @@ fn byte_reserves() {
     for cap in [MAX_FRAME - 2048, MAX_FRAME - 256, MAX_FRAME] {
         assert!(limit(cap, cap, "bytes").is_ok());
         assert_eq!(limit(cap + 1, cap, "bytes"), Err(Error::Limit("bytes")));
+    }
+}
+
+// A touch must reproduce the complete physical group, including private
+// members and original edges. The resolved public edges are derived from
+// those inputs and the immutable policy, never supplied by the scan.
+type Fingerprint = [u8; 32];
+pub(crate) struct Window {
+    groups: Vec<Fingerprint>,
+    pub scope: Scope,
+    pub lower: i64,
+    counts: Counts,
+    policy: String,
+    pub last_full: i64,
+    pub scan: String,
+    pub key: String,
+}
+fn group_hash(group: &[Member]) -> Result<Fingerprint> {
+    fingerprint(&group)
+}
+impl Checkpoint {
+    pub(crate) fn progress_key(&self) -> Result<String> {
+        digest(&(
+            &self.position,
+            &self.binding,
+            &self.deletion_epoch,
+            &self.policy_digest,
+            &self.proof.scope,
+            &self.proof.inventory_digest,
+            self.updated_at,
+            self.last_full_inventory_at,
+        ))
+    }
+    pub(crate) fn window(&self, policy: &Policy, cancel: &Cancellation) -> Result<Window> {
+        if self.frozen || self.disabled || !self.matches_policy(policy) {
+            return Err(Error::Binding);
+        }
+        let lower = self.lower()?;
+        let mut groups = Vec::new();
+        for group in self
+            .rows
+            .chunk_by(|a, b| a.identity.kind == b.identity.kind && a.identity.id == b.identity.id)
+        {
+            cancel.check()?;
+            if group.iter().any(|r| r.updated_at >= lower) {
+                let mut raw = group.to_vec();
+                for r in &mut raw {
+                    if let Some(d) = &mut r.public {
+                        d.edges.clear()
+                    }
+                }
+                groups.push(group_hash(&raw)?);
+            }
+        }
+        groups.sort_unstable();
+        groups.shrink_to_fit();
+        Ok(Window {
+            groups,
+            lower,
+            scope: self.proof.scope.clone(),
+            counts: self.proof.counts.clone(),
+            policy: self.policy_digest.clone(),
+            last_full: self.last_full_inventory_at,
+            scan: self.proof.scan.clone(),
+            key: self.progress_key()?,
+        })
+    }
+}
+impl Window {
+    pub fn matches(&self, policy: &Policy) -> Result<bool> {
+        Ok(digest(policy)? == self.policy)
+    }
+    pub fn unchanged(&self, s: &Scan, policy: &Policy, cancel: &Cancellation) -> Result<bool> {
+        s.verify()?;
+        if s.before != self.scope
+            || digest(policy)? != self.policy
+            || s.rows.len() > MAX_CLOSURE
+            || s.authoritative_counts != self.counts
+        {
+            return Ok(false);
+        }
+        let mut rows = Vec::new();
+        for row in &s.rows {
+            cancel.check()?;
+            if row.updated_at >= self.lower {
+                rows.push(policy.detailed(&self.scope.source_key, row.clone())?);
+            }
+        }
+        rows.sort_unstable_by(|a, b| a.identity.cmp(&b.identity));
+        for group in rows
+            .chunk_by(|a, b| a.identity.kind == b.identity.kind && a.identity.id == b.identity.id)
+        {
+            if self.groups.binary_search(&group_hash(group)?).is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }

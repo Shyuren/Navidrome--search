@@ -407,6 +407,13 @@ fn status_response(
         "errors": errors
     });
     for key in [
+        "recovery_stage",
+        "recovery_elapsed_ms",
+        "active_present",
+        "view_installed",
+        "poll_stage",
+        "scan_mode",
+        "rebuild_reason",
         "expected_visible",
         "actual_visible",
         "native_missing_by_kind",
@@ -445,6 +452,62 @@ fn status_response(
     )
         .into_response()
 }
+fn local_status(request: &Request) -> bool {
+    !(request.method() != Method::GET
+        || request.headers().keys().any(|key| {
+            matches!(key.as_str(), "forwarded" | "x-real-ip")
+                || key.as_str().starts_with("x-forwarded-")
+        })
+        || !request
+            .extensions()
+            .get::<ConnectInfo<Peer>>()
+            .is_some_and(|peer| peer.0.address.ip().is_loopback()))
+}
+type Startup = Arc<std::sync::RwLock<(&'static str, bool)>>;
+// Keep ordinary requests queued until the real application (including all
+// authorization layers) exists. Only the loopback status route can run early.
+fn startup_router(
+    progress: Startup,
+    waiting: tokio::sync::watch::Receiver<Option<Router>>,
+) -> Router {
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    let start = std::time::Instant::now();
+    Router::new().fallback(move |request: Request| {
+        let mut router = waiting.clone();
+        let progress = progress.clone();
+        async move {
+            let path = http::classify::path(request.uri().path());
+            if router.borrow().is_none() && path.trim_end_matches('/') == "/statusz" {
+                if !local_status(&request) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let (stage, active) = *progress.read().unwrap();
+                let body = serde_json::json!({
+                    "ready": false, "generation": null, "kb_version": null,
+                    "logical_revision": null, "seq": null, "last_publish": "none",
+                    "last_poll": "idle", "errors": 0, "recovery_stage": stage,
+                    "active_present": active, "view_installed": active && stage=="aliases",
+                    "recovery_elapsed_ms": start.elapsed().as_millis() as u64,
+                    "poll_stage": "idle", "scan_mode": "none", "rebuild_reason": "none"
+                });
+                return (
+                    [
+                        ("content-type", "application/json"),
+                        ("cache-control", "no-store"),
+                    ],
+                    body.to_string(),
+                )
+                    .into_response();
+            }
+            let app = match router.wait_for(Option::is_some).await {
+                Ok(app) => app.clone().unwrap(),
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+            TowerToHyperService::new(app).call(request).await.unwrap()
+        }
+    })
+}
 pub async fn serve(
     listener: TcpListener,
     config: RuntimeConfig,
@@ -458,11 +521,19 @@ pub async fn serve(
         shutdown.await;
         stop.send_modify(|signal| signal.cancel());
     };
-    tokio::pin!(shutdown);
+    let progress: Startup = Arc::new(std::sync::RwLock::new(("open", false)));
+    let (activate, waiting) = tokio::sync::watch::channel(None);
+    let server = transport::serve(
+        listener,
+        startup_router(progress.clone(), waiting),
+        shutdown,
+        shutdown_timeout,
+    );
+    tokio::pin!(server);
     let mut startup = tokio::task::spawn_blocking(move || {
         let pool = Pool::new(config.http.clone()).map_err(|_| io::ErrorKind::InvalidInput)?;
         let (factory, background) = if factory.is_none() && config.state.is_some() {
-            let (disk, worker) = disk::start(&mut config, pool.clone(), signal)?;
+            let (disk, worker) = disk::start(&mut config, pool.clone(), signal, progress)?;
             (Some(disk), Some(worker))
         } else {
             (factory, None)
@@ -471,8 +542,7 @@ pub async fn serve(
     });
     let (mut config, pool, factory, background) = tokio::select! {
         biased;
-        _ = &mut shutdown => {
-            drop(listener);
+        _ = &mut server => {
             let _ = tokio::time::timeout(shutdown_timeout, &mut startup).await;
             return Ok(());
         }
@@ -484,8 +554,7 @@ pub async fn serve(
     let loading = tokio::task::spawn_blocking(move || Arc::new(QueryExpander::new(settings)));
     let aliases = tokio::select! {
         biased;
-        _ = &mut shutdown => {
-            drop(listener);
+        _ = &mut server => {
             return drain(background, tokio::time::Instant::now() + shutdown_timeout).await;
         }
         result = loading => result.map_err(io::Error::other)?,
@@ -503,16 +572,7 @@ pub async fn serve(
                     if !matches!(endpoint, "/metrics" | "/statusz") {
                         return next.run(request).await;
                     }
-                    if request.method() != Method::GET
-                        || request.headers().keys().any(|key| {
-                            matches!(key.as_str(), "forwarded" | "x-real-ip")
-                                || key.as_str().starts_with("x-forwarded-")
-                        })
-                        || !request
-                            .extensions()
-                            .get::<ConnectInfo<Peer>>()
-                            .is_some_and(|peer| peer.0.address.ip().is_loopback())
-                    {
+                    if !local_status(&request) {
                         return StatusCode::NOT_FOUND.into_response();
                     }
                     if endpoint == "/statusz" {
@@ -541,7 +601,8 @@ pub async fn serve(
             }
         });
     }
-    let deadline = transport::serve(listener, app, shutdown, shutdown_timeout).await;
+    activate.send_replace(Some(app));
+    let deadline = server.await;
     workers.abort_all();
     drain(background, deadline).await
 }

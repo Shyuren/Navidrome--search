@@ -66,8 +66,17 @@ pub(crate) fn hash(bytes: &[u8]) -> String {
 fn encode(t: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(t).map_err(|_| Error::Invalid)
 }
-fn digest(t: &impl Serialize) -> Result<String> {
-    Ok(hash(&encode(t)?))
+pub(crate) fn fingerprint(t: &impl Serialize) -> Result<[u8; 32]> {
+    use std::io::Write;
+    let mut state = Sha256::new();
+    let mut out = std::io::BufWriter::new(&mut state);
+    serde_json::to_writer(&mut out, t).map_err(|_| Error::Invalid)?;
+    out.flush().map_err(|_| Error::Invalid)?;
+    drop(out);
+    Ok(state.finalize().into())
+}
+pub(crate) fn digest(t: &impl Serialize) -> Result<String> {
+    Ok(wire::hex(&fingerprint(t)?))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

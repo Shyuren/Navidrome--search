@@ -914,3 +914,269 @@ async fn m6_missing_valid_song_is_filtered_on_publish() {
     edge.shutdown().await;
     task.abort();
 }
+
+fn restart_kb(root: &Temp) {
+    let docs=["pin-zero","pin-absent","album-null-rid","album-empty-rid","s00"].map(|id|json!({"key":{"kind":"song","id":id},"name":id,"instance":id,"library":"1","version":"unknown","aliases":[],"genres":[],"edges":[],"year":null,"duration_ms":null,"isrc":null,"mbid":null}));
+    let docs = docs
+        .map(|v| serde_json::from_value::<search_runtime::search_sidecar::wire::Doc>(v).unwrap());
+    let mut oracle = Command::new("python3")
+        .args(["-B", "tests/disk/sealed.py"])
+        .arg(&root.0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(oracle.stdin.take().unwrap(), &docs).unwrap();
+    assert!(oracle.wait().unwrap().success());
+    let key=search_runtime::projection_key("fixture",&serde_json::from_value(json!({"key":{"kind":"song","id":"live"},"name":"Aurora","instance":"live","library":"1","version":"unknown","aliases":[],"genres":[],"edges":[]})).unwrap(),&"a".repeat(64)).unwrap();
+    let file = root.0.join("bindings.db");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let db = Connection::open(&file).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE binding SET song='live',projection=? WHERE song='s00'",
+            [key.projection]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+}
+fn restart_files(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    for entry in root.read_dir().unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(restart_files(&path))
+        } else {
+            files.push(path)
+        }
+    }
+    files.sort();
+    files
+}
+#[tokio::test]
+async fn m6_sealed_restart_serves_before_increment_and_rejects_tampering() {
+    let root = Temp::new("m6-restart");
+    restart_kb(&root);
+    use search_runtime::journal::hash;
+    let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", sock.local_addr().unwrap());
+    let source = hash(format!("{url}\nreader").as_bytes());
+    let entry = |k: &str, id: &str, name: &str| {
+        let key = format!("{source}|1|{k}|{id}");
+        json!({"id_digest":hash(key.as_bytes()),"full_digest":hash(format!("{key}|{name}").as_bytes())})
+    };
+    let binding = json!({"decision":"A_modified_offline_only","source_key":source,"library_id":1,
+ "songs":[entry("song","a","Example secret:abcdef"),entry("song","b","Example secret:ghijkl")],
+ "artists":[entry("artist","hidden"," ")],"expected_physical":{"song":8,"album":1,"artist":2},
+ "expected_visible":{"song":1,"album":1,"artist":1}})
+    .to_string();
+
+    let file = root.0.join("binding.json");
+    fs::write(&file, &binding).unwrap();
+    let origin = Arc::new(M6Origin::default());
+    let full = Arc::new(AtomicUsize::default());
+    let counter = full.clone();
+    let service = origin.clone();
+    let router = axum::Router::new().fallback(move |mut req: Request| {
+        if req.uri().query().unwrap_or("").contains("_sort=created_at") {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        let service = service.clone();
+        async move {
+            if req.uri().query().unwrap_or("").contains("_sort=updated_at") {
+                if req.uri().path() == "/api/song" {
+                    service.poll.notify_one();
+                    if service.anomaly.load(Ordering::Acquire) {
+                        service.revoke.notified().await;
+                    }
+                }
+                *req.uri_mut() = req
+                    .uri()
+                    .to_string()
+                    .replace("updated_at", "created_at")
+                    .parse()
+                    .unwrap();
+            }
+            service.serve(req).await
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(sock, router).await.unwrap() });
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let launch = || {
+        let child = Command::new(env!("CARGO_BIN_EXE_navidrome-search"))
+            .env_clear()
+            .env("LISTEN_ADDR", addr.to_string())
+            .env("SONARA_URL", &url)
+            .env("SONARA_SYNC_USER", "reader")
+            .env("NAVIDROME_PASSWORD", "secret-value")
+            .env("M3_DEPLOYMENT_PROFILE", "wan")
+            .env("M3_LIBRARY_IDS", "1")
+            .env("M3_STOCK_VERIFIED_VERSION", "fixture")
+            .env("SEARCH_FULL_PAGE_INTERVAL_MS", "2")
+            .env("M6_QUARANTINE_BINDING", &file)
+            .env("M6_QUARANTINE_SHA256", hash(binding.as_bytes()))
+            .env("SEARCH_POLL_SECONDS", "1")
+            .env("WORK_KB_SNAPSHOT_DIR", &root.0)
+            .env("WORK_KB_SOURCE_INSTANCE", "fixture")
+            .env("WORK_KB_VERSION", "a".repeat(64))
+            .env("WORK_KB_BINDINGS_PATH", root.0.join("bindings.db"))
+            .env("SEARCH_STATE_DIR", root.0.join("state"))
+            .env("SHUTDOWN_TIMEOUT_MS", "400")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        Edge(child, addr)
+    };
+    let mut edge = launch();
+    timeout(Duration::from_secs(5), async {
+        while TcpStream::connect(addr).await.is_err() {
+            assert!(edge.0.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    edge.wait("ready", json!(true)).await;
+    timeout(Duration::from_secs(10), origin.poll.notified())
+        .await
+        .unwrap();
+    edge.wait("last_poll", json!("ok")).await;
+    let first = edge.status().await;
+    assert_eq!(first["scan_mode"], "incremental");
+    assert_eq!(first["kb_version"], "a".repeat(64));
+    edge.shutdown().await;
+
+    let state = root.0.join("state");
+    let files = restart_files(&state);
+    let control = || {
+        Connection::open_with_flags(state.join("control/journal.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap().query_row(
+            "SELECT count(*) FROM journal WHERE json_type(CAST(body AS TEXT),'$.Prepare') IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    let before = control();
+    assert_eq!(before, 1);
+    let outbox = files
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("outbox-")
+        })
+        .unwrap();
+    let db = Connection::open(outbox).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM scan_progress", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM outbox", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop(db);
+    let reads = full.load(Ordering::Relaxed);
+    origin.anomaly.store(true, Ordering::Release);
+    let edge = launch();
+    timeout(Duration::from_secs(10), origin.poll.notified())
+        .await
+        .unwrap();
+    let status = edge.status().await;
+    assert_eq!(status["last_publish"], "recovered");
+    assert_eq!(status["poll_stage"], "scan");
+    assert_eq!(status["ready"], true);
+    for key in ["generation", "kb_version", "logical_revision", "seq"] {
+        assert_eq!(status[key], first[key]);
+    }
+    assert!(edge.get("/readyz").await.starts_with("HTTP/1.1 200"));
+    assert!(edge.get("/api/song?q=Aurora").await.contains("Aurora"));
+    assert_eq!(origin.calls.load(Ordering::Acquire), 2);
+    assert_eq!(before, control());
+    assert_eq!(files, restart_files(&state));
+    // Replace the Outbox while the scan is blocked. A storage failure must
+    // withdraw the view without starting even one created_at page.
+    let saved = root.0.join("saved");
+    fs::rename(outbox, &saved).unwrap();
+    origin.anomaly.store(false, Ordering::Release);
+    origin.revoke.notify_one();
+    edge.wait("last_poll", json!("failed")).await;
+    let failed = edge.status().await;
+    assert_eq!(failed["last_error_kind"], "storage");
+    assert_eq!(failed["ready"], false);
+    assert_eq!(failed["view_installed"], false);
+    assert_eq!(full.load(Ordering::Relaxed), reads);
+    edge.shutdown().await;
+    fs::rename(saved, outbox).unwrap();
+
+    let active = state.join("index/active.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+    let m = &manifest[1];
+    let companion = m["gens"][first["generation"].as_str().unwrap()]["parts"][0]["companion"]
+        ["name"]
+        .as_str()
+        .unwrap();
+    let find = |name: &str| {
+        files
+            .iter()
+            .find(|p| p.file_name().unwrap() == name)
+            .unwrap()
+            .clone()
+    };
+    let shadow = files
+        .iter()
+        .find(|p| {
+            p.parent() == Some(state.as_path())
+                && serde_json::from_slice::<search_runtime::sync::Checkpoint>(&fs::read(p).unwrap())
+                    .is_ok()
+        })
+        .unwrap()
+        .clone();
+    for path in [
+        find("0.json"),
+        find(companion),
+        shadow,
+        find("rids.bin"),
+        active,
+        root.0.join("bindings.db"),
+    ] {
+        let original = fs::read(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut bad = original.clone();
+        assert!(!bad.is_empty(), "{path:?}");
+        bad[0] ^= 1;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, bad).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let mut rejected = launch();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(exit) = rejected.0.try_wait().unwrap() {
+                    assert!(!exit.success(), "{path:?}");
+                    break;
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("accepted {path:?}"));
+        fs::write(&path, &original).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    task.abort();
+}

@@ -22,6 +22,18 @@ unsafe extern "C" {
         flags: c_int,
         vfs: *const c_char,
     ) -> c_int;
+    fn sqlite3_blob_open(
+        db: Handle,
+        schema: *const c_char,
+        table: *const c_char,
+        column: *const c_char,
+        row: i64,
+        write: c_int,
+        blob: *mut Handle,
+    ) -> c_int;
+    fn sqlite3_blob_read(blob: Handle, buf: Handle, n: c_int, offset: c_int) -> c_int;
+    fn sqlite3_blob_bytes(blob: Handle) -> c_int;
+    fn sqlite3_blob_close(blob: Handle) -> c_int;
     fn sqlite3_close(db: Handle) -> c_int;
     fn sqlite3_prepare_v2(
         db: Handle,
@@ -114,7 +126,7 @@ impl Db {
         db.query("BEGIN", &[])?;
         Ok(db)
     }
-    pub(super) fn open(path: &Path, readonly: bool) -> Result<Self> {
+    pub(crate) fn open(path: &Path, readonly: bool) -> Result<Self> {
         let db = Self::connect(path, if readonly { 1 } else { 6 })?;
         let raw = db.0;
         if readonly {
@@ -144,6 +156,44 @@ impl Db {
             return Err(Error::Storage);
         }
         Ok(db)
+    }
+    // Compare the durable baseline to the verified Shadow without materializing
+    // another JSON string or even a full SQLite result column.
+    pub(super) fn baseline_hash(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut state = Sha256::new();
+        let mut buf = vec![0u8; 65536];
+        let mut blob = null_mut();
+        // SAFETY: the read-only handle never escapes this connection. Each
+        // read fits both the buffer and the remaining bytes, including EOF.
+        unsafe {
+            if sqlite3_blob_open(
+                self.0,
+                c"main".as_ptr(),
+                c"checkpoint".as_ptr(),
+                c"body".as_ptr(),
+                1,
+                0,
+                &mut blob,
+            ) != 0
+            {
+                return Err(Error::Storage);
+            }
+            let len = sqlite3_blob_bytes(blob);
+            let mut pos = 0;
+            while pos < len {
+                let n = (len - pos).min(buf.len() as i32);
+                if sqlite3_blob_read(blob, buf.as_mut_ptr().cast(), n, pos) != 0 {
+                    break;
+                }
+                state.update(&buf[..n as usize]);
+                pos += n;
+            }
+            if sqlite3_blob_close(blob) != 0 || pos != len {
+                return Err(Error::Storage);
+            }
+        }
+        Ok(format!("{:x}", state.finalize()))
     }
     pub(super) fn one(&self, sql: &str) -> Result<String> {
         let mut rows = self.query(sql, &[])?;

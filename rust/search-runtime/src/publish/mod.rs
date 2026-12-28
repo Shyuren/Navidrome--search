@@ -32,6 +32,7 @@ pub use diagnostic::{Diagnostic, Install};
 #[cfg(test)]
 thread_local! {pub(crate) static READER_DELAY:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 mod delta;
+pub use delta::{PollCursor, VerifiedCheckpoint};
 mod sealed;
 pub use sealed::SealedBindings;
 #[cfg(test)]
@@ -83,7 +84,7 @@ fn bytes(x: &impl Serialize) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(x)?)
 }
 fn digest(x: &impl Serialize) -> Result<String> {
-    Ok(hash(&bytes(x)?))
+    checked(sync::digest(x))
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub(crate) struct Bundle {
@@ -336,8 +337,17 @@ impl PublishAuthority {
     ) -> Result<Evidence<stream::VerifiedShadow>> {
         let phase = |code| self.trace.phase("publish.readback", code);
         let disk = checked(self.catalog.readback_with(phase))?.ok_or(Invalid)?;
+        self.confirm_disk(m, borrowed, disk, &mut None)
+    }
+    pub(crate) fn confirm_disk(
+        &self,
+        m: &Manifest,
+        borrowed: Option<&Checkpoint>,
+        disk: search_sidecar::store::Readback,
+        recovered: &mut Option<Checkpoint>,
+    ) -> Result<Evidence<stream::VerifiedShadow>> {
         let active: Manifest = serde_json::from_str(&disk.publication)?;
-        let owned;
+
         self.trace.phase("publish.shadow", "digest");
         let (cp, shadow) = if let Some(cp) = borrowed {
             (cp, stream::verify(&self.root, &m.shadow_digest, cp)?)
@@ -347,8 +357,7 @@ impl PublishAuthority {
                     self.trace.phase("publish.shadow", "decode")
                 }
             })?;
-            owned = cp;
-            (&owned, proof)
+            (&*recovered.insert(cp), proof)
         };
         self.trace.phase("publish.confirm", "source_digest");
         let private_source = load(&self.root, &m.source_digest)?;

@@ -946,3 +946,122 @@ fn outbox_exact_baseline_and_scope_conflict() {
         cp
     );
 }
+
+struct IncrementOnly(Source, usize, Option<sync::Error>);
+impl sync::Source for IncrementOnly {
+    fn scan(&mut self, lower: Option<i64>) -> sync::Result<sync::Scan> {
+        assert!(lower.is_some(), "unexpected full inventory");
+        self.1 += 1;
+        if let Some(e) = self.2.take() {
+            return Err(e);
+        }
+        let mut scan = self.0.scan(lower)?;
+        scan.scan = format!("scan-{}", self.1);
+        Ok(scan)
+    }
+}
+
+#[test]
+fn bounded_overlap_survives_restart_and_private_changes_use_outbox() {
+    let dir = Temp::new(81001);
+    let mut w = dir.open(true);
+    let mut src = Source::new(&w, 1);
+    src.full(&mut w, "bounded");
+    let mut src = IncrementOnly(src, 0, None);
+    let cp = w.checkpoint().unwrap();
+    assert_eq!(digest(&cp).unwrap(), hash(&bytes(&cp).unwrap()));
+    let mut cursor = w.poll_cursor(&cp, &policy(), &Default::default()).unwrap();
+    let db =
+        sync::SealedDb::open(&dir.0.join(format!("outbox-{}", hash(b"bounded"))), false).unwrap();
+    let files = || {
+        dir.0
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = files();
+    let baseline = db.query("SELECT body FROM checkpoint", &[]).unwrap();
+    w.reset_diagnostic();
+    for i in 1..=3 {
+        assert!(w
+            .poll_incremental(&mut cursor, &mut src, &policy(), i)
+            .unwrap()
+            .is_none());
+        assert_eq!(src.1, i as usize);
+        assert_eq!(files(), before);
+        assert_eq!(
+            db.query("SELECT body FROM checkpoint", &[]).unwrap(),
+            baseline
+        );
+        assert!(db
+            .query("SELECT digest FROM outbox", &[])
+            .unwrap()
+            .is_empty());
+        assert_eq!(w.diagnostic().publish_compare_checked, 0);
+        assert_eq!(w.active().unwrap().unwrap().stamp, stamp(&cp).unwrap());
+    }
+    drop(w);
+    let mut w = dir.open(false);
+    let live = w.checkpoint().unwrap();
+    assert_eq!(live.proof.scan, "scan-3");
+    let mut cursor = w
+        .poll_cursor(&live, &policy(), &Default::default())
+        .unwrap();
+    src.0 .1[0].updated_at += 1;
+    let next = w
+        .poll_incremental(&mut cursor, &mut src, &policy(), 4)
+        .unwrap()
+        .unwrap();
+    let next = next.checkpoint();
+    assert_eq!(next.position, live.position);
+    assert_ne!(next.rows, live.rows);
+    assert_eq!(
+        db.query("SELECT length(expected),state FROM outbox", &[])
+            .unwrap(),
+        [["64", "done"]]
+    );
+    assert_eq!(&w.checkpoint().unwrap(), next);
+}
+
+#[test]
+fn poll_errors_never_request_inventory() {
+    for (n, e) in [
+        sync::Error::Storage,
+        sync::Error::Isolation("member.blank", "song"),
+        sync::Error::Binding,
+        sync::Error::Deadline,
+        sync::Error::Pending,
+        sync::Error::Receipt,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = Temp::new(81002 + n);
+        let mut w = dir.open(true);
+        let mut src = Source::new(&w, 1);
+        src.full(&mut w, "original");
+        let cp = w.checkpoint().unwrap();
+        let mut cursor = w.poll_cursor(&cp, &policy(), &Default::default()).unwrap();
+        let mut src = IncrementOnly(src, 0, Some(e));
+        let mut wrong = policy();
+        wrong.version = "other".into();
+        assert!(matches!(
+            w.poll_incremental(&mut cursor, &mut src, &wrong, 1),
+            Err(sync::Error::Binding)
+        ));
+        assert_eq!(src.1, 0);
+        let error = w
+            .poll_incremental(&mut cursor, &mut src, &policy(), 1)
+            .err()
+            .unwrap();
+        assert_ne!(error, sync::Error::InventoryDue);
+        assert_eq!(src.1, 1);
+        let active = dir.0.join("index/active.json");
+        fs::write(&active, b"bad").unwrap();
+        assert!(w
+            .poll_incremental(&mut cursor, &mut src, &policy(), 2)
+            .is_err());
+        assert_eq!(src.1, 1);
+    }
+}

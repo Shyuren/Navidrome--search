@@ -11,7 +11,7 @@ impl PublishAuthority {
                 self.trace.phase("publish.outbox", code)
             }))?
         } else {
-            checked(Outbox::open(&path, cp))?
+            checked(Outbox::existing(&path))?
         };
         if create {
             File::open(&self.root)?.sync_all()?;
@@ -29,30 +29,60 @@ impl PublishAuthority {
         let cp = self.shadow(&m)?;
         let out = self.outbox(&cp, false)?;
         ensure(checked(out.pending())?.is_none())?;
-        let live = checked(out.current())?;
+        self.live(&m, cp, &out)
+    }
+    fn live(&self, m: &Manifest, cp: Checkpoint, out: &Outbox) -> Result<Checkpoint> {
+        let live = if checked(out.matches_shadow(&m.shadow_digest))? {
+            checked(out.reuse(cp))?
+        } else {
+            let live = checked(out.current())?;
+            ensure(
+                live.proof.scope == cp.proof.scope
+                    && docs(&live).eq(docs(&cp))
+                    && live.policy_digest == cp.policy_digest,
+            )?;
+            if cp.policy_version.starts_with("m6-") {
+                let hidden = |cp: &Checkpoint| {
+                    cp.rows
+                        .iter()
+                        .filter(|r| !r.state.public())
+                        .map(|r| (r.identity.clone(), r.manual, r.state))
+                        .collect::<Vec<_>>()
+                };
+                ensure(hidden(&live) == hidden(&cp))?;
+            }
+            live
+        };
         ensure(!live.disabled || live.frozen)?;
         self.validate_scope_and_rows(&live)?;
-        ensure(
-            stamp(&live)? == m.stamp
-                && live
-                    .rows
-                    .iter()
-                    .filter_map(|m| m.public.as_ref())
-                    .eq(cp.rows.iter().filter_map(|m| m.public.as_ref()))
-                && live.policy_digest == cp.policy_digest,
-        )?;
+        ensure(stamp(&live)? == m.stamp)?;
         Ok(live)
     }
+    // Compatibility entry for callers that need an owned checkpoint back.
+    // The online worker retains only PollCursor between cycles.
     pub fn poll(
         &mut self,
         source: &mut impl sync::Source,
         policy: &Policy,
         now: i64,
-    ) -> Result<Checkpoint> {
-        let cp = self.checkpoint()?;
-        let out = self.outbox(&cp, false)?;
-        checked(out.poll(&cp, source, policy, now))?;
-        self.dispatch(&out)
+    ) -> sync::Result<Checkpoint> {
+        let mut cp = self.checkpoint().map_err(|_| sync::Error::Conflict)?;
+        if !cp.matches_policy(policy) {
+            // Preserve durable freeze semantics for explicit policy transitions.
+            let out = self.outbox(&cp, false).map_err(|_| sync::Error::Storage)?;
+            out.poll(&cp, source, policy, now)?;
+            return Err(sync::Error::Binding);
+        }
+        let mut cursor = self
+            .poll_cursor(&cp, policy, &source.cancellation())
+            .map_err(|_| sync::Error::Binding)?;
+        match self.poll_inner(&mut cursor, source, policy, now, Some(&cp))? {
+            Some(changed) => Ok(changed),
+            None => {
+                cp.proof.scan = cursor.window.scan;
+                Ok(cp)
+            }
+        }
     }
     pub fn inventory(
         &mut self,
@@ -84,19 +114,26 @@ impl PublishAuthority {
         checked(out.inventory(&cp, source, policy, now, removed))?;
         self.dispatch(&out)
     }
-    pub(crate) fn resume_outbox(&self) -> Result<()> {
-        if let Some(m) = self.active()? {
-            let cp = self.shadow(&m)?;
-            let out = self.outbox(&cp, false)?;
-            if checked(out.pending())?.is_some() {
-                self.dispatch(&out)?;
-            }
-            if checked(out.current())?.reason == REBUILD {
-                self.activate_baseline(&cp, &out)?;
-            }
-            self.rebuild_checkpoint()?;
+    pub(crate) fn resume_outbox(&self, shadow: Option<Checkpoint>) -> Result<Option<Checkpoint>> {
+        let Some(m) = self.active()? else {
+            return Ok(None);
+        };
+        let cp = match shadow {
+            Some(cp) => cp,
+            None => self.shadow(&m)?,
+        };
+        let out = self.outbox(&cp, false)?;
+        if checked(out.pending())?.is_some() {
+            self.dispatch(&out)?;
+            return self.rebuild_checkpoint().map(Some);
         }
-        Ok(())
+        let live = self.live(&m, cp, &out)?;
+        if live.reason == REBUILD {
+            let cp = self.shadow(&m)?;
+            self.activate_baseline(&cp, &out)?;
+            return Ok(Some(cp));
+        }
+        Ok(Some(live))
     }
     pub(super) fn activate_baseline(&self, cp: &Checkpoint, out: &Outbox) -> Result<()> {
         let m = self.active()?.ok_or(Invalid)?;
@@ -110,7 +147,10 @@ impl PublishAuthority {
         checked(out.activate_baseline(&Self::held(cp), cp))
     }
     pub(super) fn dispatch(&self, out: &Outbox) -> Result<Checkpoint> {
-        let cp = checked(out.dispatch(&mut Adapter(self, None)))?;
+        checked(self.dispatch_checked(out))
+    }
+    fn dispatch_checked(&self, out: &Outbox) -> sync::Result<Checkpoint> {
+        let cp = out.dispatch(&mut Adapter(self, None))?;
         hit(Cut::Acked);
         Ok(cp)
     }
@@ -222,5 +262,242 @@ impl sync::Coordinator for Adapter<'_> {
             return Err(sync::Error::Conflict);
         }
         self.0.delta(s).map_err(|_| sync::Error::Receipt)
+    }
+}
+
+// Only in-process, under this writer's owner lease. Cold starts always verify
+// the contents first. ctime catches in-place writes even with restored mtime.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Mark(u64, u64, u64, i64, i64, i64, i64);
+fn mark(path: &Path) -> Result<Mark> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path)?;
+    ensure(m.is_file() || m.is_dir())?;
+    Ok(Mark(
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+type Files = std::collections::BTreeMap<PathBuf, Mark>;
+fn collect(path: &Path, files: &mut Files) -> Result<()> {
+    files.insert(path.into(), mark(path)?);
+    if path.is_dir() {
+        for entry in fs::read_dir(path)? {
+            collect(&entry?.path(), files)?
+        }
+    }
+    Ok(())
+}
+// A caller cannot mint a cursor from an arbitrary same-stamp checkpoint.
+pub struct VerifiedCheckpoint {
+    cp: Checkpoint,
+    owner: std::sync::Weak<CoordinatorControl>,
+    files: Files,
+    db: Mark,
+}
+impl VerifiedCheckpoint {
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.cp
+    }
+    pub fn into_cursor(
+        self,
+        writer: &PublishAuthority,
+        policy: &Policy,
+        cancel: &sync::Cancellation,
+    ) -> Result<(Checkpoint, PollCursor)> {
+        ensure(self.owner.ptr_eq(&Arc::downgrade(&writer.control)))?;
+        let cursor = writer.poll_cursor(&self.cp, policy, cancel)?;
+        ensure(cursor.db == self.db && cursor.files == self.files)?;
+        Ok((self.cp, cursor))
+    }
+}
+pub struct PollCursor {
+    owner: std::sync::Weak<CoordinatorControl>,
+    manifest: Manifest,
+    files: Files,
+    path: PathBuf,
+    db: Mark,
+    window: sync::Window,
+}
+impl PublishAuthority {
+    pub(crate) fn files(root: &Path, m: &Manifest) -> Result<Files> {
+        let mut files = Files::new();
+        for path in [
+            "index".to_string(),
+            "control".to_string(),
+            m.source_digest.clone(),
+            m.shadow_digest.clone(),
+            format!("intent-{}", digest(m)?),
+        ] {
+            collect(&root.join(path), &mut files)?;
+        }
+        if let Some(b) = private(root, m)?.bundle {
+            b.recheck()?;
+            for path in [
+                b.bindings(),
+                b.path.join("CURRENT"),
+                b.path.join(&b.manifest.kb_sha256).join("work_kb.db"),
+            ] {
+                collect(&path, &mut files)?;
+            }
+        }
+        Ok(files)
+    }
+    fn current_route(&self, m: &Manifest, scope: &sync::Scope) -> Result<()> {
+        ensure((self.probe)(scope) && self.control.snapshot().stamp.as_ref() == Some(&m.stamp))?;
+        self.control.inspect(|l| {
+            ensure(
+                l.active.as_ref() == Some(m)
+                    && !l.route.blocked
+                    && l.pending.is_none()
+                    && l.pending_stage().is_none()
+                    && l.auth == scope.authorization_epoch
+                    && l.deletion == m.stamp.deletion_epoch,
+            )
+        })?
+    }
+    pub(super) fn poll_cursor(
+        &self,
+        cp: &Checkpoint,
+        policy: &Policy,
+        cancel: &sync::Cancellation,
+    ) -> Result<PollCursor> {
+        let manifest = self.active()?.ok_or(Invalid)?;
+        ensure(stamp(cp)? == manifest.stamp)?;
+        self.current_route(&manifest, &cp.proof.scope)?;
+        let path = self.root.join(format!(
+            "outbox-{}",
+            hash(cp.position.generation.as_bytes())
+        ));
+        let db = mark(&path)?;
+        let files = Self::files(&self.root, &manifest)?;
+        let window = checked(cp.window(policy, cancel))?;
+        Ok(PollCursor {
+            owner: Arc::downgrade(&self.control),
+            manifest,
+            path,
+            files,
+            db,
+            window,
+        })
+    }
+    pub fn current_checkpoint(&self) -> Result<VerifiedCheckpoint> {
+        self.verified(self.checkpoint()?)
+    }
+    pub(crate) fn verified(&self, cp: Checkpoint) -> Result<VerifiedCheckpoint> {
+        let m = self.active()?.ok_or(Invalid)?;
+        let files = Self::files(&self.root, &m)?;
+        let path = self.root.join(format!(
+            "outbox-{}",
+            hash(cp.position.generation.as_bytes())
+        ));
+        Ok(VerifiedCheckpoint {
+            cp,
+            files,
+            db: mark(&path)?,
+            owner: Arc::downgrade(&self.control),
+        })
+    }
+    pub fn check_cursor(&self, c: &PollCursor) -> sync::Result<()> {
+        if !c.owner.ptr_eq(&Arc::downgrade(&self.control)) {
+            return Err(sync::Error::Conflict);
+        }
+        if mark(&c.path).map_err(|_| sync::Error::Storage)? != c.db {
+            return Err(sync::Error::Storage);
+        }
+        self.current_route(&c.manifest, &c.window.scope)
+            .map_err(|_| sync::Error::Conflict)?;
+        if Self::files(&self.root, &c.manifest).map_err(|_| sync::Error::Binding)? != c.files {
+            return Err(sync::Error::Binding);
+        }
+        Ok(())
+    }
+    pub fn poll_incremental(
+        &mut self,
+        c: &mut PollCursor,
+        source: &mut impl sync::Source,
+        policy: &Policy,
+        now: i64,
+    ) -> sync::Result<Option<VerifiedCheckpoint>> {
+        self.poll_inner(c, source, policy, now, None)?
+            .map(|cp| self.verified(cp).map_err(|_| sync::Error::Binding))
+            .transpose()
+    }
+    fn poll_inner(
+        &mut self,
+        c: &mut PollCursor,
+        source: &mut impl sync::Source,
+        policy: &Policy,
+        now: i64,
+        held: Option<&Checkpoint>,
+    ) -> sync::Result<Option<Checkpoint>> {
+        use sync::Error;
+        let cancel = source.cancellation();
+        cancel.check()?;
+        self.check_cursor(c)?;
+        if !c.window.matches(policy)? {
+            return Err(Error::Binding);
+        }
+        if !now
+            .checked_sub(c.window.last_full)
+            .is_some_and(|age| (0..sync::INVENTORY_SECONDS).contains(&age))
+        {
+            return Err(Error::InventoryDue);
+        }
+
+        let out = Outbox::existing(&c.path)?;
+        let scan = source.scan(Some(c.window.lower));
+        cancel.check()?;
+        self.check_cursor(c)?;
+        if let Ok(s) = &scan {
+            // Classification errors fall through to normal staging so the
+            // existing freeze and fence semantics remain authoritative.
+            if c.window.unchanged(s, policy, &cancel) == Ok(true) {
+                self.check_cursor(c)?;
+                // Hold the control read gate through COMMIT, excluding epoch,
+                // deletion, route and publication changes.
+                self.control
+                    .inspect(|l| {
+                        if l.active.as_ref() != Some(&c.manifest)
+                            || l.pending.is_some()
+                            || l.pending_stage().is_some()
+                            || l.route.blocked
+                            || l.auth != c.window.scope.authorization_epoch
+                            || l.deletion != c.manifest.stamp.deletion_epoch
+                        {
+                            return Err(Error::Conflict);
+                        }
+                        out.advance(&c.window.key, &s.scan, || {
+                            cancel.check()?;
+                            if mark(&c.path).map_err(|_| Error::Storage)? != c.db {
+                                return Err(Error::Storage);
+                            }
+                            Ok(())
+                        })
+                    })
+                    .map_err(|_| Error::Conflict)??;
+                c.window.scan.clone_from(&s.scan);
+                c.db = mark(&c.path).map_err(|_| Error::Storage)?;
+                self.check_cursor(c)?;
+                return Ok(None);
+            }
+        }
+        {
+            let loaded;
+            let cp = match held {
+                Some(cp) => cp,
+                None => {
+                    loaded = self.checkpoint().map_err(|_| Error::Conflict)?;
+                    &loaded
+                }
+            };
+            out.poll_scanned(cp, source, policy, now, Some(scan))?;
+        }
+        self.dispatch_checked(&out).map(Some)
     }
 }

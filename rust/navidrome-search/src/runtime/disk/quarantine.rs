@@ -115,3 +115,41 @@ pub(super) fn api_key(url: &str, user: &str, uuid: &str, generation: &str) -> St
         hash(format!(r#"["{key}", {{{}}}]"#, fields.join(", ")).as_bytes())
     }
 }
+
+impl Gate {
+    pub(super) fn validate_checkpoint(&self, cp: &sync::Checkpoint) -> io::Result<()> {
+        let invalid = io::ErrorKind::InvalidData;
+        let m = self.policy.m6.as_ref().ok_or(invalid)?;
+        let mut songs = m.songs.clone();
+        let mut artists = m.artists.clone();
+        for r in &cp.rows {
+            if r.identity.library != "1"
+                || r.state == search_runtime::isolation::State::P
+                || r.public.is_some() != r.state.public()
+            {
+                return Err(invalid.into());
+            }
+            if r.manual {
+                let map = match r.identity.kind.as_str() {
+                    "song" => &mut songs,
+                    "artist" => &mut artists,
+                    _ => return Err(invalid.into()),
+                };
+                let id = hash(
+                    format!("{}|1|{}|{}", self.source, r.identity.kind, r.identity.id).as_bytes(),
+                );
+                if map.remove(&id).is_none() || r.state.public() {
+                    return Err(invalid.into());
+                }
+            }
+        }
+        if !songs.is_empty()
+            || !artists.is_empty()
+            || super::hidden(&cp.rows).len() != 5
+            || cp.proof.scope.source_key != self.source
+        {
+            return Err(invalid.into());
+        }
+        Ok(())
+    }
+}
