@@ -1430,3 +1430,112 @@ async fn wan_outer_commit_shares_local_window() {
 async fn empty_scope_has_same_commit_window() {
     delayed_commit(true).await
 }
+
+#[derive(Clone)]
+struct NarrowRuntime {
+    stamp: ReadStamp,
+    timeout: bool,
+}
+impl Runtime for NarrowRuntime {
+    type Session = Self;
+    type Guard = ();
+    fn current(&self) -> (ReadStamp, RoutingEpoch) {
+        (self.stamp(), RoutingEpoch(1))
+    }
+    fn acquire(&self, _: &Budget) -> Result<Self, SearchError> {
+        Ok(self.clone())
+    }
+    fn instance(&self, _: &ReadStamp, _: &str, _: &EntityRef, _: Option<&str>) -> bool {
+        true
+    }
+    fn guard(&self, _: &ReadStamp, _: RoutingEpoch, _: &[EntityRef]) -> Option<()> {
+        Some(())
+    }
+    fn approval(&self, _: &ReadStamp, _: &str, _: &EntityRef) -> Option<Approval> {
+        None
+    }
+}
+impl SearchSession for NarrowRuntime {
+    fn stamp(&self) -> ReadStamp {
+        self.stamp.clone()
+    }
+    fn search(&self, p: SearchPlan, _: &Budget) -> Result<CandidateSet, SearchError> {
+        let mut hits = vec![];
+        let hit = |kind, id, lane: &str| {
+            let mut h = candidate(kind, id).hit;
+            h.evidence = serde_json::from_str(&format!(
+                r#"[{{"lane":"{lane}","role":"title","start":0,"end":1,"confidence":1}}]"#
+            ))
+            .unwrap();
+            h
+        };
+        if p.q == "gundamAB" {
+            assert_eq!(p.limit, 6);
+            if !self.timeout {
+                hits.extend((0..5).map(|i| hit(Song, i, "literal")));
+                hits.push(hit(Album, 7, "typo"));
+            }
+        } else if self.timeout {
+            return Err(SearchError::Deadline);
+        } else if p.kinds == [Song] {
+            hits.push(hit(Song, 6, "work_kb"));
+        }
+        Ok(CandidateSet {
+            stamp: self.stamp(),
+            hits,
+            cut: vec![],
+        })
+    }
+    fn check(&self, _: &[EntityRef]) -> Result<(), SearchError> {
+        Ok(())
+    }
+    fn rank(&self, _: VerifiedHits, _: &Budget) -> Result<RankedSet, SearchError> {
+        unreachable!()
+    }
+}
+fn narrow_catalog(timeout: bool) -> (Catalog<NarrowRuntime>, Spec) {
+    let base = hook(Fixture::default());
+    let h = Hook::new(
+        NarrowRuntime {
+            stamp: base.runtime.current().0,
+            timeout,
+        },
+        base.expander,
+        base.config,
+    );
+    let mut s = spec();
+    s.query = "gundamAB".into();
+    s.pages[0].count = 1;
+    s.pages.push(Page {
+        kind: Album,
+        count: 1,
+        offset: 0,
+    });
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)
+        .ok()
+        .unwrap();
+    let catalog = h
+        .recall(&s, &scope, false, Instant::now() + Duration::from_secs(2))
+        .ok()
+        .unwrap();
+    (catalog, s)
+}
+#[test]
+fn narrow_mixed_window_keeps_album_and_requires_clipped_song() {
+    let (catalog, s) = narrow_catalog(false);
+    let plan = catalog.plan(&s, 64).ok().unwrap();
+    assert!(plan
+        .items
+        .iter()
+        .any(|c| c.hit.key.kind == Album && c.hit.key.id == "7"));
+    assert_eq!(
+        plan.items.iter().filter(|c| c.hit.key.kind == Song).count(),
+        3
+    );
+    assert_eq!(plan.required, vec![(Song, 1)]);
+}
+#[test]
+fn narrow_extension_deadline_blocks_empty_enumeration() {
+    let (catalog, s) = narrow_catalog(true);
+    assert!(matches!(catalog.plan(&s, 64), Err(Unavailable)));
+}

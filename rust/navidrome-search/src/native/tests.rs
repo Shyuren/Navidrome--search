@@ -700,3 +700,88 @@ fn native_truncation_includes_empty_extensions() {
         assert!(recall::truncated(&set(vec![cut]), &mut vec![set(vec![])]));
     }
 }
+
+#[tokio::test]
+async fn late_extension_cannot_certify_empty_primary() {
+    let h = Harness::new(
+        Fake {
+            delay: true,
+            ..Default::default()
+        },
+        vec![1],
+    )
+    .await;
+    let spec = parse("/api/song", "q=gundamAB").unwrap();
+    let result = h
+        .hook
+        .recall(
+            &spec,
+            vec!["1".into()],
+            &Budget::default(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(h.fake.extensions.load(SeqCst), 1);
+    assert!(result.hits.is_empty());
+    assert!(result.truncated);
+}
+
+#[tokio::test]
+async fn late_extension_marks_verified_primary_prefix() {
+    let h = Harness::new(
+        Fake {
+            count: 1,
+            delay: true,
+            ..Default::default()
+        },
+        vec![1],
+    )
+    .await;
+    for _ in 0..2 {
+        h.push(reply(200, rows("title", 1)));
+    }
+    let response = h.run("/api/song", "q=gundamAB").await;
+    assert_eq!(response.headers()["x-search-truncated"], "true");
+    assert_eq!(response.headers()["x-total-count"], "1");
+}
+
+#[test]
+fn work_kb_precedes_full_typo_window() {
+    use super::verify::Candidate;
+    let hit = |id: usize, lane: &str| Hit {
+        key: EntityRef {
+            kind: Kind::Song,
+            id: id.to_string(),
+        },
+        library: "1".into(),
+        score: 1,
+        mask: 0,
+        evidence: serde_json::from_str(&format!(
+            r#"[{{"lane":"{lane}","role":"title","start":0,"end":1,"confidence":1}}]"#
+        ))
+        .unwrap(),
+    };
+    let main = (0..65)
+        .map(|i| Candidate {
+            hit: hit(i, "typo"),
+            index: Some(i as u64),
+        })
+        .collect();
+    let mut cut = false;
+    let rows = recall::merge(
+        main,
+        vec![CandidateSet {
+            stamp: stamp(),
+            hits: vec![hit(65, "work_kb")],
+            cut: vec![],
+        }],
+        &mut cut,
+    );
+    assert!(cut);
+    assert_eq!(rows.len(), 65);
+    assert_eq!(rows[0].hit.key.id, "65");
+    assert!(rows[1..].iter().all(Candidate::weak));
+    assert_eq!(rows[64].index, Some(63));
+}

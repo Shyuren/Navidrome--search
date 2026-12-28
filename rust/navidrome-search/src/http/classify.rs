@@ -63,9 +63,17 @@ pub(super) fn native_params(
                 .any(|name| key.eq_ignore_ascii_case(name))
         };
         let mut value = None;
+        let mut field_seen = false;
         for (key, raw) in &params {
             if !text(key) || raw.trim().trim_matches('"').trim().is_empty() {
                 continue;
+            }
+            // Direct fields use the first nonempty value. Aliases must still agree.
+            if key.eq_ignore_ascii_case(field) {
+                if field_seen {
+                    continue;
+                }
+                field_seen = true;
             }
             if value.replace(raw).is_some_and(|previous| previous != raw) {
                 return Err(400);
@@ -378,4 +386,25 @@ fn native_aliases_canonicalize_before_fallback() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(native_params(&mut req, Endpoint::Song, Mode::Ids), Err(400));
+}
+
+#[test]
+fn native_direct_duplicates_keep_first_and_aliases_rewrite() {
+    for (path, endpoint, raw, expected) in [
+        ("/api/song", Endpoint::Song, "title=A&title=B", "title=A"),
+        ("/api/album", Endpoint::Album, "name=A&name=B", "name=A"),
+        ("/api/artist", Endpoint::Artist, "name=A&name=B", "name=A"),
+        ("/api/song", Endpoint::Song, "title=&q=demo", "title=demo"),
+        ("/api/album", Endpoint::Album, "name=&q=demo", "name=demo"),
+        ("/api/song", Endpoint::Song, "Q=demo&%71=demo", "title=demo"),
+    ] {
+        let mut req = Request::get(format!("{path}?{raw}"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, term) = native_params(&mut req, endpoint, Mode::Ids)
+            .unwrap()
+            .unwrap();
+        assert_eq!(term, expected.split_once('=').unwrap().1);
+        assert_eq!(req.uri().query(), Some(expected));
+    }
 }

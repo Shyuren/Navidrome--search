@@ -118,6 +118,12 @@ impl<Source: Backend> NativeHook<Source> {
         enabled: Vec<Kind>,
         atomic_acl: bool,
     ) -> Self {
+        // Load shared normalization and series tables before the first timed
+        // request. Cold initialization can exceed the entire optional window.
+        static WARM: std::sync::Once = std::sync::Once::new();
+        WARM.call_once(|| {
+            AliasSnapshot::default().plan("gundam", &[Kind::Song]);
+        });
         Self {
             source,
             libraries,
@@ -172,6 +178,7 @@ impl<Source: Backend> NativeHook<Source> {
             stamp,
             hits,
             truncated,
+            primary_only,
             aliases,
         } = self
             .recall(spec, libraries, budget, caller.end.into_std())
@@ -187,6 +194,7 @@ impl<Source: Backend> NativeHook<Source> {
             let (headers, _) = caller.get("/api/keepalive/").await?;
             (headers, vec![], vec![])
         } else {
+            let primary_count = hits.len();
             let batch = spec
                 .batch(
                     self.base,
@@ -289,7 +297,10 @@ impl<Source: Backend> NativeHook<Source> {
                     verified.ordered(ranked, upstream).ok_or(Stop::Unavailable)
                 })
                 .await?;
-            if (truncated || batch.truncated) && rows.len() < spec.end {
+            // A missed optional worker may still serve the fully verified primary
+            // prefix on page one. Never infer exhaustion or serve an empty page.
+            let verified_prefix = primary_only && spec.start == 0 && rows.len() == primary_count;
+            if (batch.truncated || (truncated && !verified_prefix)) && rows.len() < spec.end {
                 return Err(Stop::Fallback);
             }
             (headers, rows, refs)
@@ -328,6 +339,12 @@ impl<Source: Backend> NativeHook<Source> {
             })
             .await?;
         let mut response = render(headers, data, total, fence()?);
+        if truncated {
+            response.headers_mut().insert(
+                "x-search-truncated",
+                axum::http::HeaderValue::from_static("true"),
+            );
+        }
         response.extensions_mut().insert(proof);
         Ok(response)
     }

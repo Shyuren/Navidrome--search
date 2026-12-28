@@ -31,7 +31,11 @@ fn usable(set: &CandidateSet, spec: &NativeSpec, libraries: &[String], term: &st
                     .all(|item| item.start < item.end && item.end <= length)
         })
 }
-fn merge(mut hits: Vec<Candidate>, parts: Vec<CandidateSet>) -> Vec<Candidate> {
+pub(super) fn merge(
+    mut hits: Vec<Candidate>,
+    parts: Vec<CandidateSet>,
+    truncated: &mut bool,
+) -> Vec<Candidate> {
     let mut added = vec![];
     for part in parts {
         for mut hit in part.hits {
@@ -52,8 +56,6 @@ fn merge(mut hits: Vec<Candidate>, parts: Vec<CandidateSet>) -> Vec<Candidate> {
                     continue;
                 }
                 hits.remove(index);
-            } else if hits.len() + added.len() >= 65 {
-                continue;
             }
             added.push(Candidate { hit, index: None });
         }
@@ -63,9 +65,11 @@ fn merge(mut hits: Vec<Candidate>, parts: Vec<CandidateSet>) -> Vec<Candidate> {
     }
     let (mut strong, weak): (Vec<_>, Vec<_>) =
         hits.into_iter().partition(|candidate| !candidate.weak());
-    Event::extensions_merged.add(added.len());
+    Event::extensions_merged.add(added.len().min(65usize.saturating_sub(strong.len())));
     strong.extend(added);
     strong.extend(weak);
+    *truncated |= strong.len() > 65;
+    strong.truncate(65);
     strong
 }
 
@@ -74,6 +78,7 @@ pub struct Recall<Session> {
     pub stamp: ReadStamp,
     pub hits: Vec<Candidate>,
     pub truncated: bool,
+    pub primary_only: bool,
     pub aliases: Arc<AliasSnapshot>,
 }
 impl<Source: Backend> NativeHook<Source> {
@@ -83,17 +88,17 @@ impl<Source: Backend> NativeHook<Source> {
         libraries: Vec<String>,
         budget: Budget,
         deadline: Instant,
-    ) -> Vec<CandidateSet> {
+    ) -> (Vec<CandidateSet>, bool) {
         let now = Instant::now();
         let stop = budget
             .soft_deadline()
             .min(deadline - Duration::from_millis(150));
         let minimum = Duration::from_millis(12);
         if stop.saturating_duration_since(now) < minimum {
-            return vec![];
+            return (vec![], false);
         }
         let Ok(slot) = self.optional.clone().try_acquire_owned() else {
-            return vec![];
+            return (vec![], false);
         };
         let source = self.source.clone();
         let timer = Cancel(Budget::default().stage(stop, Budget::SOFT));
@@ -112,34 +117,41 @@ impl<Source: Backend> NativeHook<Source> {
                     || budget.is_cancelled()
                     || child.is_cancelled()
                 {
-                    break;
+                    return false;
                 }
                 let Ok(session) = source.acquire(&child) else {
-                    break;
+                    return false;
                 };
                 let stamp = session.stamp();
                 if stamp.alias_version != aliases.alias_version || Instant::now() >= end {
-                    break;
+                    return false;
                 }
                 let Ok(mut part) = session.search(spec.plan(&libraries, term.clone()), &child)
                 else {
-                    break;
+                    return false;
                 };
                 if Instant::now() >= end
                     || part.stamp != stamp
                     || !usable(&part, &spec, &libraries, &term)
                 {
-                    break;
+                    return false;
                 }
                 crate::http::diagnostics::recall(&part);
-                if part.cut.contains(&Cut::Hard) || session.check(&[]).is_err() {
+                if session.check(&[]).is_err() || Instant::now() >= end {
+                    return false;
+                }
+                if part.cut.contains(&Cut::Hard) {
                     part.hits.clear();
                 }
-                let _ = send.send(part);
+                if send.send(part).is_err() {
+                    return false;
+                }
             }
+            Instant::now() < end
         });
-        let _ = timeout_at(end.into(), task).await;
-        recv.try_iter().collect()
+        // A received prefix alone cannot prove the worker finished every expansion.
+        let complete = matches!(timeout_at(end.into(), task).await, Ok(Ok(true)));
+        (recv.try_iter().collect(), complete)
     }
     pub(super) async fn recall(
         &self,
@@ -164,7 +176,7 @@ impl<Source: Backend> NativeHook<Source> {
             Ok::<_, search_runtime::SearchError>((session, aliases, set))
         });
         let optional = self.extensions(spec.clone(), libraries.clone(), budget.clone(), deadline);
-        let (result, mut parts) = tokio::join!(main, optional);
+        let (result, (mut parts, complete)) = tokio::join!(main, optional);
         let (session, aliases, set) = result.map_err(|_| Stop::Unavailable)??;
         budget.check(Instant::now())?;
         if set.stamp.generation.is_empty() || set.cut.contains(&Cut::Hard) {
@@ -177,7 +189,8 @@ impl<Source: Backend> NativeHook<Source> {
             return Err(Stop::Unavailable);
         }
         crate::http::diagnostics::recall(&set);
-        let truncated = truncated(&set, &mut parts);
+        let primary_only = !complete && parts.is_empty() && set.cut.is_empty();
+        let mut truncated = truncated(&set, &mut parts) || !complete;
         let hits = set
             .hits
             .into_iter()
@@ -190,14 +203,16 @@ impl<Source: Backend> NativeHook<Source> {
         Ok(Recall {
             session: Arc::new(session),
             stamp: set.stamp,
-            hits: merge(hits, parts),
+            hits: merge(hits, parts, &mut truncated),
             truncated,
+            primary_only,
             aliases,
         })
     }
 }
 
 pub(super) fn truncated(set: &CandidateSet, parts: &mut Vec<CandidateSet>) -> bool {
+    let received = parts.len();
     parts.retain(|part| part.stamp == set.stamp);
-    !set.cut.is_empty() || parts.iter().any(|part| !part.cut.is_empty())
+    parts.len() != received || !set.cut.is_empty() || parts.iter().any(|part| !part.cut.is_empty())
 }

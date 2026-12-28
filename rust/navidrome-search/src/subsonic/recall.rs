@@ -46,7 +46,13 @@ pub(super) fn keep_extras(total: Duration, optional: Duration) -> Flow<bool> {
     }
     Ok(total < Budget::HARD)
 }
-fn merge(mut main: Vec<Candidate>, extra: Vec<Hit>, limit: usize) -> Vec<Candidate> {
+fn merge(
+    mut main: Vec<Candidate>,
+    extra: Vec<Hit>,
+    pages: &[&Page],
+    wide: bool,
+    truncated: &mut HashSet<Kind>,
+) -> Vec<Candidate> {
     let mut added = vec![];
     for mut hit in extra {
         hit.evidence
@@ -66,10 +72,29 @@ fn merge(mut main: Vec<Candidate>, extra: Vec<Hit>, limit: usize) -> Vec<Candida
         return main;
     }
     let (mut strong, weak): (Vec<_>, Vec<_>) = main.into_iter().partition(|c| !weak(&c.hit));
-    Metric::extensions_merged.add(added.len().min(limit.saturating_sub(strong.len())));
     strong.extend(added);
     strong.extend(weak);
-    strong.truncate(limit);
+    // Keep the ranked prefix for each entity independently, including verification spares.
+    for page in pages {
+        let limit = if wide {
+            WorkKbDiversityPolicy::MAX_LIMIT
+        } else {
+            (page.end() + 2).min(WorkKbDiversityPolicy::MAX_LIMIT)
+        };
+        let mut count = 0;
+        strong.retain(|candidate| {
+            if candidate.hit.key.kind != page.kind {
+                return true;
+            }
+            count += 1;
+            if count > limit {
+                truncated.insert(page.kind);
+                return false;
+            }
+            true
+        });
+    }
+    Metric::extensions_merged.add(strong.iter().filter(|c| c.index.is_none()).count());
     strong
 }
 fn weak(hit: &Hit) -> bool {
@@ -167,19 +192,22 @@ impl<R: Runtime> Hook<R> {
                 .saturating_duration_since(Instant::now())
                 < Duration::from_millis(12)
             {
-                break;
+                truncated.insert(k);
+                continue;
             }
-            if let Ok((lease, set)) = fetch(q, vec![k], &optional_budget) {
-                if !set.cut.is_empty() {
-                    truncated.insert(k);
-                }
-                if !set.cut.contains(&Cut::Hard)
-                    && Instant::now() < until
-                    && lease.check(&[]).is_ok()
-                {
-                    extra.extend(set.hits)
-                }
+            let Ok((lease, set)) = fetch(q, vec![k], &optional_budget) else {
+                truncated.insert(k);
+                continue;
+            };
+            if !set.cut.is_empty() {
+                truncated.insert(k);
             }
+            if set.cut.contains(&Cut::Hard) || lease.check(&[]).is_err() || Instant::now() >= until
+            {
+                truncated.insert(k);
+                continue;
+            }
+            extra.extend(set.hits);
         }
         let optional = start.elapsed();
         let budget = Budget::default().stage(end, Budget::HARD);
@@ -248,19 +276,11 @@ impl<R: Runtime> Hook<R> {
                 return Err(Stale);
             }
             strict = false;
-            // Each split has its own limit. A full album/artist window
-            // must not consume the extension slots of the song search.
-            if !extra.is_empty() {
-                let (songs, others) = items.into_iter().partition(|c| c.hit.key.kind == Song);
-                let (song_extra, other_extra) = extra.into_iter().partition(|h| h.key.kind == Song);
-                items = merge(songs, song_extra, limit);
-                items.extend(merge(others, other_extra, limit));
-            }
         } else {
             append(set.hits, 0);
-            if !extra.is_empty() {
-                items = merge(items, extra, limit)
-            }
+        }
+        if !extra.is_empty() {
+            items = merge(items, extra, &pages, wide, &mut truncated);
         }
         let mut seen = HashSet::new();
         require(
