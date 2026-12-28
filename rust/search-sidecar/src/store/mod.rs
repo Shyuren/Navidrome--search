@@ -880,7 +880,25 @@ impl Catalog {
         schema: &str,
         hook: Option<Arc<dyn KbSnapshot>>,
     ) -> R<(Self, Option<Readback>)> {
+        let (catalog, proof) = Self::open_for_recovery(root, owner, schema, hook, None)?;
+        if let Some(proof) = &proof {
+            catalog.admit_reader(proof)?;
+        }
+        Ok((catalog, proof))
+    }
+    /// Keep the catalog private until admit_reader. A pending publication
+    /// may explicitly select no KB, distinct from retaining the current one.
+    pub fn open_for_recovery(
+        root: &Path,
+        owner: &str,
+        schema: &str,
+        hook: Option<Arc<dyn KbSnapshot>>,
+        pending: Option<Option<Arc<dyn KbSnapshot>>>,
+    ) -> R<(Self, Option<Readback>)> {
         let catalog = Self::open_inner(root, owner, schema, hook, true)?;
+        if let Some(next) = pending {
+            catalog.select_snapshot(next)?;
+        }
         let proof = catalog.readback()?;
         Ok((catalog, proof))
     }
@@ -984,10 +1002,12 @@ impl Catalog {
                 if s.m.pending.is_none() {
                     verify_meta(tx, &path)?;
                 }
-                s.index = Some(index::open_mmap(&path)?);
+                if !readback || s.m.pending.is_some() {
+                    s.index = Some(index::open_mmap(&path)?);
+                }
                 if s.m.pending.is_some() {
                     c.finish_delta(&mut s)?
-                } else {
+                } else if !readback {
                     c.reload(&mut s)?
                 }
             }
@@ -1200,8 +1220,9 @@ impl Catalog {
             if part.base_sha.is_some() {
                 let projections: Vec<BindingProjection> = if let Some(side) = &part.companion {
                     let path = side.path(&dir)?;
-                    require(file_hash(&path)? == side.sha)?;
-                    serde_json::from_slice(&fs::read(path).map_err(bad)?).map_err(bad)?
+                    let data = fs::read(path).map_err(bad)?;
+                    require(hash(&data) == side.sha)?;
+                    serde_json::from_slice(&data).map_err(bad)?
                 } else {
                     part.refs
                         .iter()
@@ -2306,17 +2327,6 @@ impl Store for Catalog {
             None
         };
         drop(spool);
-        let candidate = index::open_mmap(&path)?;
-        require(candidate.validate_checksum().map_err(bad)?.is_empty())?;
-        require(
-            candidate.reader().map_err(bad)?.searcher().num_docs() == r.counts.iter().sum::<u64>(),
-        )?;
-        let kb_reader = if let (Some(kb), Some(identity), Some(path)) = (snapshot, &tuple, &kb_path)
-        {
-            Some(kb.reader(&candidate, path, identity, None)?)
-        } else {
-            None
-        };
         let disk = Disk::capture(
             &path,
             match &staged {
@@ -2324,6 +2334,22 @@ impl Store for Catalog {
                 None => t.disk.as_ref().ok_or(Error::Corrupt)?.stage.clone(),
             },
         )?;
+        let files = index::VerifiedFiles::pin(&path, disk.inode, &disk.files)?;
+        let candidate = files.open(&path)?;
+        files.check_crc(&candidate, &candidate.load_metas().map_err(bad)?)?;
+        require(
+            candidate.reader().map_err(bad)?.searcher().num_docs() == r.counts.iter().sum::<u64>(),
+        )?;
+        drop(candidate);
+        files.check(&path)?;
+        files.cool();
+        let online = files.open(&path)?;
+        let kb_reader = if let (Some(kb), Some(identity), Some(path)) = (snapshot, &tuple, &kb_path)
+        {
+            Some(kb.reader(&online, path, identity, None)?)
+        } else {
+            None
+        };
         let kb_disk = kb_path.as_deref().map(KbDisk::capture).transpose()?;
         if let Some(previous) = &t.disk {
             require(previous == &disk)?;
@@ -2372,17 +2398,19 @@ impl Store for Catalog {
         drop(s);
         let idx = index::open_mmap(&path)?;
         m.rev += 1;
-        let engine = Arc::new(Engine::open(&idx, r.tx.clone(), m.rev, m.seq)?);
+
+        let engine = Arc::new(Engine::open(&online, r.tx.clone(), m.rev, m.seq)?);
         let kb_reader = if snapshot.is_some() {
             kb_reader
         } else {
-            self.mount(&m, &r.tx, &idx, None)?
+            self.mount(&m, &r.tx, &online, None)?
         };
         let mut s = self.lock()?;
         check_hook()?;
         require(s.stamp == stamp && s.m.active == r.parent && s.m.seq == r.through)?;
         self.verify_parts(t)?;
         let disk = t.disk.as_ref().ok_or(Error::Corrupt)?;
+        files.check(&path)?;
         require(Disk::capture(&path, disk.stage.clone())? == *disk)?;
         if let Some(expected) = &t.kb_disk {
             require(KbDisk::capture(&self.kb_path(t)?)? == *expected)?;
@@ -2547,3 +2575,6 @@ mod tests {
 
 mod publication;
 pub use publication::*;
+
+#[cfg(all(test, target_os = "linux"))]
+mod cold;

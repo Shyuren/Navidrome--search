@@ -524,7 +524,9 @@ impl Spool {
 
 use std::path::Path;
 mod store_directory;
+mod verified_files;
 use store_directory::StoreDirectory;
+pub(crate) use verified_files::VerifiedFiles;
 
 pub fn build_on_disk(path: &Path, docs: Vec<Doc>) -> Result<Index, Error> {
     std::fs::create_dir(path).map_err(|_| Error::Conflict)?;
@@ -549,6 +551,9 @@ pub(crate) fn sync_index(path: &Path) -> Result<(), Error> {
 }
 pub fn open_mmap(path: &Path) -> Result<Index, Error> {
     let dir = StoreDirectory::open(path).map_err(|_| Error::Corrupt)?;
+    open_directory(dir)
+}
+fn open_directory(dir: StoreDirectory) -> Result<Index, Error> {
     let idx = Index::open(dir).map_err(|_| Error::Corrupt)?;
     if idx.schema() != schema() {
         return Err(Error::Schema);
@@ -572,35 +577,52 @@ pub enum DocumentError {
     Decode,
     Rejected,
 }
+// The schema has a single stored bytes field. Avoid constructing and copying
+// a general-purpose TantivyDocument for every row in a recovery scan.
+struct StoredRecord(Option<(Field, Vec<u8>)>);
+impl tantivy::schema::document::DocumentDeserialize for StoredRecord {
+    fn deserialize<'de, D: tantivy::schema::document::DocumentDeserializer<'de>>(
+        mut decoder: D,
+    ) -> Result<Self, tantivy::schema::document::DeserializeError> {
+        let row = decoder.next_field::<Vec<u8>>()?;
+        if decoder.next_field::<Vec<u8>>()?.is_some() {
+            return Ok(Self(None));
+        }
+        Ok(Self(row))
+    }
+}
+
 pub(crate) fn visit_documents(
     idx: &Index,
     mut visit: impl FnMut(Doc) -> Result<(), DocumentError>,
 ) -> Result<(), DocumentError> {
-    let reader = idx.reader().map_err(|_| DocumentError::Reader)?;
+    let reader = idx
+        .reader_builder()
+        .reload_policy(tantivy::ReloadPolicy::Manual)
+        .try_into()
+        .map_err(|_| DocumentError::Reader)?;
     let searcher = reader.searcher();
     let field = idx
         .schema()
         .get_field("record")
         .map_err(|_| DocumentError::Reader)?;
-
     for segment in searcher.segment_readers() {
         let store = segment
-            .get_store_reader(1)
+            .get_store_reader(0)
             .map_err(|_| DocumentError::Segment)?;
-        for id in segment.doc_ids_alive() {
-            let row = store
-                .get::<TantivyDocument>(id)
-                .map_err(|_| DocumentError::Segment)?;
+        // Decode each store block once, preserving the segment deletion mask.
+        for row in store.iter::<StoredRecord>(segment.alive_bitset()) {
+            let row = row.map_err(|_| DocumentError::Segment)?;
             #[derive(Deserialize)]
             struct Stored {
                 doc: Doc,
             }
-            let bytes = row
-                .get_first(field)
-                .and_then(|v| v.as_bytes())
+            let (_, bytes) = row
+                .0
+                .filter(|(key, _)| *key == field)
                 .ok_or(DocumentError::Record)?;
             visit(
-                serde_json::from_slice::<Stored>(bytes)
+                serde_json::from_slice::<Stored>(&bytes)
                     .map_err(|_| DocumentError::Decode)?
                     .doc,
             )?;

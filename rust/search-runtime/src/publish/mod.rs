@@ -407,7 +407,12 @@ impl PublishAuthority {
             "owner",
         )?;
         check(s == m.stamp, "identity")?;
-        self.compare(cp, src.bundle.as_ref().is_some_and(|b| b.sealed.is_some()))?;
+        self.compare_with(
+            cp,
+            src.bundle.as_ref().is_some_and(|b| b.sealed.is_some()),
+            |visit| disk.visit_documents(visit),
+        )?;
+        checked(self.catalog.admit_reader(&disk))?;
         self.trace.phase("publish.reader", "identity");
         let start = std::time::Instant::now();
         let session = self.session(

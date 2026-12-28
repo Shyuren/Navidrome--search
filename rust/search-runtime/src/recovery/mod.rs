@@ -66,14 +66,13 @@ impl RecoveryCoordinator {
         let index = root.join("index");
         let owner = control.binding()?.owner_fingerprint;
         phase("catalog", active.is_some());
-        let (catalog, actual) = if pending.is_some() {
-            let catalog = checked(Catalog::open_with_kb(&index, &owner, schema, current))?;
-            checked(catalog.select_snapshot(next))?;
-            let actual = checked(catalog.readback())?;
-            (catalog, actual)
-        } else {
-            checked(Catalog::open_verified(&index, &owner, schema, current))?
-        };
+        let (catalog, actual) = checked(Catalog::open_for_recovery(
+            &index,
+            &owner,
+            schema,
+            current,
+            pending.as_ref().map(|_| next),
+        ))?;
         let catalog = Arc::new(catalog);
         let writer = PublishAuthority {
             trace: Default::default(),
@@ -91,13 +90,25 @@ impl RecoveryCoordinator {
                 .is_some_and(|r| r.revision == p.target.stamp.physical_revision.0)
             {
                 ensure(writer.intent(&p.target)? == p)?;
-                Observation::Applied(Box::new(writer.evidence(&p.target)?), p.receipt())
+                Observation::Applied(
+                    Box::new(writer.confirm_disk(
+                        &p.target,
+                        None,
+                        actual.ok_or(Invalid)?,
+                        &mut None,
+                    )?),
+                    p.receipt(),
+                )
             } else {
                 ensure(active.is_some() == actual.is_some())?;
                 Observation::Unwritten(
                     active
                         .as_ref()
-                        .map(|m| writer.evidence(m).map(Box::new))
+                        .map(|m| {
+                            writer
+                                .confirm_disk(m, None, actual.ok_or(Invalid)?, &mut None)
+                                .map(Box::new)
+                        })
                         .transpose()?,
                 )
             };

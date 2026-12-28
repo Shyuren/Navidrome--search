@@ -1,0 +1,244 @@
+//! A checked Tantivy commit. Readers reopen pinned descriptors, never the names
+//! that were used to find them. This also keeps mmap out of the checksum pass.
+use super::{open_directory, Error, Index, StoreDirectory};
+
+use std::{
+    collections::BTreeMap,
+    fs::{File, Metadata},
+    io::{self, Read, Seek},
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tantivy::HasLen;
+
+type Node = (u64, u64);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Stamp {
+    node: Node,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+impl Stamp {
+    fn of(m: Metadata) -> Result<Self, Error> {
+        if !m.is_file() || m.nlink() != 1 {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            node: (m.dev(), m.ino()),
+            len: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+fn bad(_: io::Error) -> Error {
+    Error::Corrupt
+}
+
+#[derive(Debug)]
+pub(crate) struct VerifiedFiles {
+    dir: File,
+    node: Node,
+    files: BTreeMap<String, (File, Stamp)>,
+}
+impl VerifiedFiles {
+    pub(crate) fn directory_path(&self) -> PathBuf {
+        fd_path(&self.dir)
+    }
+    pub(crate) fn pin(
+        path: &Path,
+        node: Node,
+        expected: &BTreeMap<String, Node>,
+    ) -> Result<Arc<Self>, Error> {
+        let dir = File::open(path).map_err(bad)?;
+        let md = dir.metadata().map_err(bad)?;
+        if !md.is_dir() || (md.dev(), md.ino()) != node {
+            return Err(Error::Corrupt);
+        }
+        let root = fd_path(&dir);
+        let mut files = BTreeMap::new();
+        for (name, expected) in expected {
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                return Err(Error::Corrupt);
+            }
+            let path = root.join(name);
+            let stamp = Stamp::of(path.symlink_metadata().map_err(bad)?)?;
+            let file = File::open(path).map_err(bad)?;
+            if stamp.node != *expected || Stamp::of(file.metadata().map_err(bad)?)? != stamp {
+                return Err(Error::Corrupt);
+            }
+            files.insert(name.clone(), (file, stamp));
+        }
+        let pinned = Arc::new(Self { dir, node, files });
+        pinned.check(path)?;
+        Ok(pinned)
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<(), Error> {
+        let md = path.symlink_metadata().map_err(bad)?;
+        if !md.is_dir() || (md.dev(), md.ino()) != self.node {
+            return Err(Error::Corrupt);
+        }
+        let root = fd_path(&self.dir);
+        for (name, (file, stamp)) in &self.files {
+            if Stamp::of(root.join(name).symlink_metadata().map_err(bad)?)? != *stamp
+                || Stamp::of(file.metadata().map_err(bad)?)? != *stamp
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn file_path(&self, path: &Path) -> Option<PathBuf> {
+        self.files.get(path.to_str()?).map(|(f, _)| fd_path(f))
+    }
+
+    pub(crate) fn open(self: &Arc<Self>, path: &Path) -> Result<Index, Error> {
+        open_directory(StoreDirectory::pinned(path, self.clone()).map_err(bad)?)
+    }
+
+    pub(crate) fn check_crc(&self, index: &Index, meta: &tantivy::IndexMeta) -> Result<(), Error> {
+        let managed = index.directory().list_managed_files();
+        let mut buf = vec![0; 256 * 1024];
+        for path in meta
+            .segments
+            .iter()
+            .flat_map(|segment| segment.list_files())
+        {
+            // Preserve Tantivy's coverage and also check present active files
+            // even if a damaged managed-file list omits them.
+            match self.files.get(path.to_str().ok_or(Error::Corrupt)?) {
+                Some((file, stamp)) => {
+                    checksum(file, stamp.len, &mut buf).map_err(bad)?;
+                }
+                None if managed.contains(&path) => return Err(Error::Corrupt),
+                None => (),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cool(&self) {
+        for (name, (file, _)) in &self.files {
+            if Path::new(name).extension().is_some_and(|ext| {
+                ["term", "idx", "pos", "fast", "store", "fieldnorm", "del"]
+                    .iter()
+                    .any(|e| ext == *e)
+            }) {
+                discard(file);
+            }
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> std::ffi::c_int;
+            }
+            // No scratch allocations or verification mappings remain live.
+            unsafe { malloc_trim(0) };
+        }
+    }
+}
+
+fn fd_path(file: &File) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    let root = "/proc/self/fd";
+    #[cfg(not(target_os = "linux"))]
+    let root = "/dev/fd";
+    Path::new(root).join(file.as_raw_fd().to_string())
+}
+
+fn discard(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn posix_fadvise(
+                fd: std::ffi::c_int,
+                offset: std::ffi::c_long,
+                len: std::ffi::c_long,
+                advice: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        #[cfg(target_arch = "s390x")]
+        const DONTNEED: std::ffi::c_int = 6;
+        #[cfg(not(target_arch = "s390x"))]
+        const DONTNEED: std::ffi::c_int = 4;
+        // An advisory failure cannot change the integrity decision.
+        unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+fn checksum(mut file: &File, len: u64, buf: &mut [u8]) -> io::Result<()> {
+    use tantivy::directory::{footer::Footer, FileSlice};
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    if len < 8 {
+        return Err(invalid());
+    }
+    let (footer, body) = Footer::extract_footer(FileSlice::open(&fd_path(file))?)?;
+    footer.is_compatible().map_err(|_| invalid())?;
+    let expected = footer.crc;
+    let body = body.len() as u64;
+    file.rewind()?;
+    let mut remaining = body;
+    let mut crc = !0;
+    while remaining != 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        crc = update_crc(crc, &buf[..n]);
+        remaining -= n as u64;
+    }
+    if !crc != expected {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// Reflected IEEE CRC32, slicing by eight. Keep the buffer and tables bounded.
+static CRC: [[u32; 256]; 8] = {
+    let mut table = [[0; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = (c >> 1) ^ ((c & 1) * 0xedb8_8320);
+            bit += 1;
+        }
+        table[0][i] = c;
+        i += 1;
+    }
+    let mut layer = 1;
+    while layer < 8 {
+        i = 0;
+        while i < 256 {
+            let c = table[layer - 1][i];
+            table[layer][i] = (c >> 8) ^ table[0][(c & 255) as usize];
+            i += 1;
+        }
+        layer += 1;
+    }
+    table
+};
+fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
+    let (words, tail) = bytes.as_chunks::<8>();
+    for word in words {
+        let a = (crc ^ u32::from_le_bytes(word[..4].try_into().unwrap())).to_le_bytes();
+        crc = CRC[7][a[0] as usize]
+            ^ CRC[6][a[1] as usize]
+            ^ CRC[5][a[2] as usize]
+            ^ CRC[4][a[3] as usize]
+            ^ CRC[3][word[4] as usize]
+            ^ CRC[2][word[5] as usize]
+            ^ CRC[1][word[6] as usize]
+            ^ CRC[0][word[7] as usize];
+    }
+    for &b in tail {
+        crc = (crc >> 8) ^ CRC[0][((crc as u8) ^ b) as usize];
+    }
+    crc
+}

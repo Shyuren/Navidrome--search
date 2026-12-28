@@ -1580,3 +1580,5 @@ fn same_second_missing_swap_cannot_reuse_stale_shadow() {
     )
     .is_err());
 }
+
+mod cold;

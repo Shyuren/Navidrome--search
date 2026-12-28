@@ -8,6 +8,7 @@ struct Comparison<'a> {
     expected: usize,
     read: usize,
     checked: usize,
+    next: usize,
 }
 impl<'a> Comparison<'a> {
     fn new(cp: &'a Checkpoint, sealed: bool) -> Self {
@@ -18,6 +19,7 @@ impl<'a> Comparison<'a> {
             expected: cp.rows.iter().filter(|r| r.public.is_some()).count(),
             read: 0,
             checked: 0,
+            next: 0,
         }
     }
     fn accept(&mut self, mut doc: Doc) -> std::result::Result<(), &'static str> {
@@ -27,14 +29,21 @@ impl<'a> Comparison<'a> {
             doc.key.id.as_str(),
             doc.library.as_str(),
         );
-        let index = self
-            .cp
-            .rows
-            .binary_search_by(|r| {
+        // Only trust the sequential hint on an exact three-key match.
+        let rows = &self.cp.rows;
+        let index = if rows.get(self.next).is_some_and(|row| {
+            let id = &row.identity;
+            (id.kind.as_str(), id.id.as_str(), id.library.as_str()) == key
+        }) {
+            self.next
+        } else {
+            rows.binary_search_by(|r| {
                 let id = &r.identity;
                 (id.kind.as_str(), id.id.as_str(), id.library.as_str()).cmp(&key)
             })
-            .map_err(|_| "extra")?;
+            .map_err(|_| "extra")?
+        };
+        self.next = index + 1;
         let expected = self.cp.rows[index].public.as_ref().ok_or("extra")?;
         if self.seen[index] {
             return Err("duplicate");
@@ -49,24 +58,20 @@ impl<'a> Comparison<'a> {
         if doc.instance != expected.instance {
             return Err("instance");
         }
-        if doc.edges != expected.edges {
-            return Err("edges");
-        }
         if doc != *expected {
-            return Err("fields");
+            return Err(if doc.edges != expected.edges {
+                "edges"
+            } else {
+                "fields"
+            });
         }
         self.seen[index] = true;
         self.checked += 1;
         Ok(())
     }
     fn finish(&self) -> std::result::Result<(), &'static str> {
-        if self
-            .cp
-            .rows
-            .iter()
-            .zip(&self.seen)
-            .any(|(r, seen)| r.public.is_some() && !seen)
-        {
+        // Each accepted slot is public and unique, so cardinality proves coverage.
+        if self.checked < self.expected {
             return Err("missing");
         }
         if self.read != self.expected || self.checked != self.expected {
@@ -76,9 +81,6 @@ impl<'a> Comparison<'a> {
     }
 }
 impl PublishAuthority {
-    pub(super) fn compare(&self, cp: &Checkpoint, sealed: bool) -> Result<()> {
-        self.compare_with(cp, sealed, |visit| self.catalog.visit_documents(visit))
-    }
     pub(super) fn compare_with(
         &self,
         cp: &Checkpoint,

@@ -9,9 +9,57 @@ pub struct Readback {
     pub publication: String,
     pub parts: Vec<[u8; 32]>,
     pub kb: Option<KbIdentity>,
+    files: Arc<index::VerifiedFiles>,
+    path: PathBuf,
+}
+impl Readback {
+    pub fn visit_documents(
+        &self,
+        visit: impl FnMut(Doc) -> Result<(), index::DocumentError>,
+    ) -> Result<(), index::DocumentError> {
+        let index = self
+            .files
+            .open(&self.path)
+            .map_err(|_| index::DocumentError::Reader)?;
+        let result = index::visit_documents(&index, visit);
+        drop(index);
+        self.files
+            .check(&self.path)
+            .map_err(|_| index::DocumentError::Reader)?;
+        self.files.cool();
+        result
+    }
+    pub(crate) fn check_files(&self) -> R<()> {
+        self.files.check(&self.path)
+    }
 }
 
 impl Catalog {
+    /// Admit the recovered reader only after the independent Shadow pass.
+    pub fn admit_reader(&self, proof: &Readback) -> R<()> {
+        let mut s = self.lock()?;
+        require(
+            s.m.active.as_ref() == Some(&proof.generation)
+                && s.m.rev == proof.revision
+                && s.m.seq == proof.sequence,
+        )?;
+        let generation = s.m.gens.get(&proof.generation).ok_or(Error::Corrupt)?;
+        require(self.disk(generation)? == proof.path)?;
+        proof.check_files()?;
+        if s.index.is_none() {
+            let online = proof.files.open(&proof.path)?;
+            let g = proof.generation.clone();
+            let engine = Arc::new(Engine::open(&online, g.clone(), s.m.rev, s.m.seq)?);
+            let kb = self.mount(&s.m, &g, &online, None)?;
+            // Only the writer follows future commits at this path.
+            s.index = Some(index::open_mmap(&proof.path)?);
+            s.pins.push((g, Arc::downgrade(&engine)));
+            s.engine = Some(engine);
+            self.install_reader(&mut s, kb);
+        }
+        require(proof.kb.is_some() == s.kb.is_some())?;
+        proof.check_files()
+    }
     pub fn arm_publication(&self, manifest: String) -> R<()> {
         self.lock()?.next_publication = Some(manifest);
         Ok(())
@@ -24,7 +72,11 @@ impl Catalog {
             all.retain(|old| old.identity() != h.identity());
             all.push(h.clone());
         }
-        if guard.kb.is_none() && guard.m.active.is_some() && guard.active_identity().is_some() {
+        if guard.index.is_some()
+            && guard.kb.is_none()
+            && guard.m.active.is_some()
+            && guard.active_identity().is_some()
+        {
             self.reload(&mut guard)?;
         }
         *self.hook.lock().map_err(bad)? = hook;
@@ -58,16 +110,34 @@ impl Catalog {
         phase("parts");
         self.visit_parts(t, |_| Ok(()))?;
         phase("checksum");
-        let index = s.index.as_ref().ok_or(Error::Corrupt)?;
-        require(index.validate_checksum().map_err(bad)?.is_empty())?;
+        let disk = t.disk.as_ref().ok_or(Error::Corrupt)?;
+        let path = self.disk(t)?;
+        let files = index::VerifiedFiles::pin(&path, disk.inode, &disk.files)?;
+        let meta = files
+            .file_path(Path::new("meta.json"))
+            .ok_or(Error::Corrupt)?;
+        require(hash(&fs::read(meta).map_err(bad)?) == disk.meta)?;
+        let index = files.open(&path)?;
+        let metadata = index.load_metas().map_err(bad)?;
+        require(metadata.schema == index.schema())?;
+        files.check_crc(&index, &metadata)?;
         if let Some(last) = s.m.log.last().filter(|d| d.gen == *g) {
+            require(metadata.payload == Some(hash(&serde_json::to_vec(&**last).map_err(bad)?)))?;
+        }
+        drop(index);
+        files.check(&path)?;
+        phase("kb_reader");
+        if s.index.is_some() {
+            require(t.kb.is_some() == s.kb.is_some())?;
+        } else if let Some(identity) = &t.kb {
             require(
-                index.load_metas().map_err(bad)?.payload
-                    == Some(hash(&serde_json::to_vec(&**last).map_err(bad)?)),
+                self.snapshots
+                    .lock()
+                    .map_err(bad)?
+                    .iter()
+                    .any(|hook| hook.identity() == *identity),
             )?;
         }
-        phase("kb_reader");
-        require(t.kb.is_some() == s.kb.is_some())?;
         phase("publication");
         Ok(Some(Readback {
             generation: g.clone(),
@@ -76,6 +146,8 @@ impl Catalog {
             publication: s.m.publication.clone().ok_or(Error::Corrupt)?,
             parts: t.parts.iter().map(|p| p.sha).collect(),
             kb: t.kb.clone(),
+            files,
+            path,
         }))
     }
 }
