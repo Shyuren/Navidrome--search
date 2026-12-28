@@ -145,6 +145,7 @@ fn stamp() -> ReadStamp {
 }
 #[derive(Default)]
 struct Fake {
+    recall_hits: Option<fn(&str) -> Vec<Hit>>,
     count: usize,
     cut: bool,
     invalid: bool,
@@ -218,6 +219,13 @@ impl SearchSession for Session {
         assert!(plan.filters.genres.is_empty());
         assert!(plan.libraries.contains(&"1".into()));
         self.0.calls.fetch_add(1, SeqCst);
+        if let Some(hits) = self.0.recall_hits {
+            return Ok(CandidateSet {
+                stamp: stamp(),
+                hits: hits(&plan.q),
+                cut: vec![],
+            });
+        }
         if self.0.delay && plan.q != "gundamAB" {
             self.0.extensions.fetch_add(1, SeqCst);
             std::thread::sleep(Duration::from_millis(110));
@@ -784,4 +792,47 @@ fn work_kb_precedes_full_typo_window() {
     assert_eq!(rows[0].hit.key.id, "65");
     assert!(rows[1..].iter().all(Candidate::weak));
     assert_eq!(rows[64].index, Some(63));
+}
+
+#[tokio::test]
+async fn validation_batch_cut_reports_truncation_and_keeps_work_kb() {
+    fn hits(term: &str) -> Vec<Hit> {
+        let (indices, lane) = if term == "gundamAB" {
+            (0..64, "typo")
+        } else {
+            (64..65, "work_kb")
+        };
+        indices
+            .map(|index| Hit {
+                key: EntityRef {
+                    kind: Kind::Song,
+                    id: id(index),
+                },
+                library: "1".into(),
+                score: 1,
+                mask: 0,
+                evidence: serde_json::from_str(&format!(
+                    r#"[{{"lane":"{lane}","role":"title","start":0,"end":1,"confidence":1}}]"#
+                ))
+                .unwrap(),
+            })
+            .collect()
+    }
+    let h = Harness::new(
+        Fake {
+            recall_hits: Some(hits),
+            ..Default::default()
+        },
+        vec![1],
+    )
+    .await;
+    let selected = rows("title", 64).replace(r#""id":"63""#, r#""id":"64""#);
+    for _ in 0..2 {
+        h.push(reply(200, selected.clone()));
+    }
+    let response = h.run(SONG, "q=gundamAB&_start=0&_end=20").await;
+    assert_eq!(response.headers()["x-total-count"], "64");
+    assert_eq!(response.headers()["x-search-truncated"], "true");
+    let page: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
+    assert_eq!(page[0]["id"], "64");
 }

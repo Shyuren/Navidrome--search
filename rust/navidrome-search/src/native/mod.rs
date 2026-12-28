@@ -177,7 +177,7 @@ impl<Source: Backend> NativeHook<Source> {
             session,
             stamp,
             hits,
-            truncated,
+            mut truncated,
             primary_only,
             aliases,
         } = self
@@ -303,6 +303,7 @@ impl<Source: Backend> NativeHook<Source> {
             if (batch.truncated || (truncated && !verified_prefix)) && rows.len() < spec.end {
                 return Err(Stop::Fallback);
             }
+            truncated |= batch.truncated;
             (headers, rows, refs)
         };
         *committing = true;

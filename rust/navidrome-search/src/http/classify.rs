@@ -65,15 +65,18 @@ pub(super) fn native_params(
         let mut value = None;
         let mut field_seen = false;
         for (key, raw) in &params {
-            if !text(key) || raw.trim().trim_matches('"').trim().is_empty() {
+            if !text(key) {
                 continue;
             }
-            // Direct fields use the first nonempty value. Aliases must still agree.
+            // Direct fields use the first value, even when empty. Aliases must still agree.
             if key.eq_ignore_ascii_case(field) {
                 if field_seen {
                     continue;
                 }
                 field_seen = true;
+            }
+            if raw.trim().trim_matches('"').trim().is_empty() {
+                continue;
             }
             if value.replace(raw).is_some_and(|previous| previous != raw) {
                 return Err(400);
@@ -406,5 +409,18 @@ fn native_direct_duplicates_keep_first_and_aliases_rewrite() {
             .unwrap();
         assert_eq!(term, expected.split_once('=').unwrap().1);
         assert_eq!(req.uri().query(), Some(expected));
+    }
+}
+
+#[test]
+fn native_empty_first_field_preserves_original_fallback() {
+    for (uri, endpoint) in [
+        ("/api/song?title=&title=B", Endpoint::Song),
+        ("/api/album?name=&name=B", Endpoint::Album),
+        ("/api/artist?name=&name=B", Endpoint::Artist),
+    ] {
+        let mut req = Request::get(uri).body(Body::empty()).unwrap();
+        assert_eq!(native_params(&mut req, endpoint, Mode::Ids), Ok(None));
+        assert_eq!(req.uri(), uri);
     }
 }
