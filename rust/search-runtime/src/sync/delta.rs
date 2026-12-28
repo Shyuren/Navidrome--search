@@ -60,6 +60,11 @@ impl Checkpoint {
         suspected: &mut BTreeSet<Identity>,
         cancel: &Cancellation,
     ) -> Result<Self> {
+        let missing = self
+            .proof
+            .missing_counts
+            .as_ref()
+            .ok_or(Error::InventoryDue)?;
         s.verify()?;
         if s.before != self.proof.scope {
             return Err(Error::Scope);
@@ -114,7 +119,7 @@ impl Checkpoint {
         }
         // A physical drop cannot identify the deleted key from a partial page.
         // Reconcile both passes before publishing a replacement.
-        let prior = self.physical_counts()?;
+        let prior = self.proof.authoritative_counts.with_missing(missing)?;
         let total = s.authoritative_counts;
         if total.song < prior.song || total.album < prior.album || total.artist < prior.artist {
             return Err(Error::InventoryDue);
@@ -123,7 +128,7 @@ impl Checkpoint {
         new.rows.sort_by(|a, b| a.identity.cmp(&b.identity));
         isolation::project(&mut new.rows, policy, true)?;
         let present = counts(&new.rows);
-        let expected = present.with_missing(self.proof.missing_counts.as_ref())?;
+        let expected = present.with_missing(missing)?;
         // A new key can mask deletion of a visible or missing key even
         // when the physical total is unchanged. Confirm with both passes.
         if expected.song > total.song
@@ -133,10 +138,6 @@ impl Checkpoint {
             return Err(Error::InventoryDue);
         }
         if expected != total {
-            // Legacy shadows omitted exclusions. Only a double inventory can establish them.
-            if self.proof.missing_counts.is_none() {
-                return Err(Error::InventoryDue);
-            }
             return Err(Error::Inventory);
         }
         new.proof = proof(s.before, present, s.scan, &new.rows)?;
@@ -336,7 +337,7 @@ pub(crate) struct Window {
     groups: Vec<Fingerprint>,
     pub scope: Scope,
     pub lower: i64,
-    physical_counts: Counts,
+    physical_counts: Option<Counts>,
     pub missing_keys: Arc<MissingKeys>,
     policy: String,
     pub last_full: i64,
@@ -347,11 +348,6 @@ fn group_hash(group: &[Member]) -> Result<Fingerprint> {
     fingerprint(&group)
 }
 impl Checkpoint {
-    fn physical_counts(&self) -> Result<Counts> {
-        self.proof
-            .authoritative_counts
-            .with_missing(self.proof.missing_counts.as_ref())
-    }
     pub(crate) fn progress_key(&self) -> Result<String> {
         digest(&(
             &self.position,
@@ -391,7 +387,13 @@ impl Checkpoint {
             groups,
             lower,
             scope: self.proof.scope.clone(),
-            physical_counts: self.physical_counts()?,
+            // Keep legacy shadows bootable, but never infer a zero exclusion count.
+            physical_counts: self
+                .proof
+                .missing_counts
+                .as_ref()
+                .map(|m| self.proof.authoritative_counts.with_missing(m))
+                .transpose()?,
             missing_keys: Arc::new(self.proof.missing_keys.clone()),
             policy: self.policy_digest.clone(),
             last_full: self.last_full_inventory_at,
@@ -409,7 +411,7 @@ impl Window {
         if s.before != self.scope
             || digest(policy)? != self.policy
             || s.rows.len() > MAX_CLOSURE
-            || s.authoritative_counts != self.physical_counts
+            || Some(&s.authoritative_counts) != self.physical_counts.as_ref()
         {
             return Ok(false);
         }

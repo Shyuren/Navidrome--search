@@ -140,10 +140,7 @@ pub struct Counts {
     pub artist: usize,
 }
 impl Counts {
-    fn with_missing(&self, missing: Option<&Self>) -> Result<Self> {
-        let Some(other) = missing else {
-            return Ok(self.clone());
-        };
+    fn with_missing(&self, other: &Self) -> Result<Self> {
         Ok(Self {
             song: self.song.checked_add(other.song).ok_or(Error::Inventory)?,
             album: self

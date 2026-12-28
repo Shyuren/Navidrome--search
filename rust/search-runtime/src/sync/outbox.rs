@@ -253,9 +253,10 @@ impl Outbox {
         scan_result: Option<Result<Scan>>,
     ) -> Result<StagedDelta> {
         self.guard(old)?;
-        if !now
-            .checked_sub(old.last_full_inventory_at)
-            .is_some_and(|age| (0..INVENTORY_SECONDS).contains(&age))
+        if old.proof.missing_counts.is_none()
+            || !now
+                .checked_sub(old.last_full_inventory_at)
+                .is_some_and(|age| (0..INVENTORY_SECONDS).contains(&age))
         {
             return Err(Error::InventoryDue);
         }
