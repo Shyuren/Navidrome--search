@@ -442,3 +442,87 @@ async fn transport_honors_retry_after_and_retries_service_unavailable() {
     assert!(starts[1] - starts[0] >= Duration::from_secs(1));
     assert!(starts[2] - starts[1] >= Duration::from_millis(40));
 }
+
+const PHYSICAL: [usize; 3] = [458105, 72993, 89817];
+const PRESENT: [usize; 3] = [458039, 72974, 89816];
+const LEGACY: [usize; 3] = [458099, 72992, 89816];
+const ACTUAL: [usize; 3] = [458033, 72973, 89815];
+
+fn python_totals() -> VisibleTotals {
+    VisibleTotals {
+        manual: [2, 0, 1],
+        native_d: [4, 1, 0],
+        actual: ACTUAL,
+    }
+}
+
+#[test]
+fn current_visible_with_and_without_missing() {
+    let mut diag = Diagnostic::default();
+    assert!(diag.validate_visible(
+        PHYSICAL,
+        PHYSICAL,
+        Some(LEGACY),
+        VisibleTotals {
+            actual: LEGACY,
+            ..python_totals()
+        }
+    ));
+    assert!(diag.validate_visible(PHYSICAL, PRESENT, Some(ACTUAL), python_totals()));
+}
+
+#[test]
+fn python_legacy_visible_whole_tuple() {
+    assert!(Diagnostic::default().validate_visible(
+        PHYSICAL,
+        PRESENT,
+        Some(LEGACY),
+        python_totals()
+    ));
+}
+
+#[test]
+fn mixed_visible_status_fields() {
+    let mut diag = Diagnostic::default();
+    let mixed = [ACTUAL[0], LEGACY[1], ACTUAL[2]];
+    assert!(!diag.validate_visible(PHYSICAL, PRESENT, Some(mixed), python_totals()));
+    let fields = diag.fields();
+    assert_eq!(fields["last_error_subcode"], "binding.visible");
+    assert_eq!(fields["expected_visible"], json!(mixed));
+    assert_eq!(fields["actual_visible"], json!(ACTUAL));
+    assert_eq!(fields["native_missing_by_kind"], json!([66, 19, 1]));
+    assert_eq!(fields["visible_delta"], json!([0, 19, 0]));
+}
+
+#[test]
+fn visible_off_by_one() {
+    let mut expected = ACTUAL;
+    expected[0] -= 1;
+    let mut diag = Diagnostic::default();
+    assert!(!diag.validate_visible(PHYSICAL, PRESENT, Some(expected), python_totals()));
+    assert_eq!(diag.fields()["visible_delta"], json!([-1, 0, 0]));
+}
+
+#[test]
+fn visible_requires_consistent_exclusions_even_without_pin() {
+    let mut diag = Diagnostic::default();
+    for totals in [
+        VisibleTotals {
+            manual: [1, 1, 1],
+            ..python_totals()
+        },
+        VisibleTotals {
+            native_d: [3, 2, 0],
+            ..python_totals()
+        },
+        VisibleTotals {
+            native_d: [5, 1, 0],
+            actual: [458032, 72973, 89815],
+            ..python_totals()
+        },
+    ] {
+        assert!(!diag.validate_visible(PHYSICAL, PRESENT, None, totals));
+    }
+    assert!(!diag.validate_visible(PRESENT, PHYSICAL, None, python_totals()));
+    assert!(diag.fields()["native_missing_by_kind"].is_null());
+}

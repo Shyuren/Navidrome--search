@@ -62,10 +62,66 @@ pub(super) struct Diagnostic {
     offset: Option<usize>,
     status: Option<u16>,
     total: Option<usize>,
+    expected_visible: Option<[usize; 3]>,
+    actual_visible: Option<[usize; 3]>,
+    native_missing_by_kind: Option<[usize; 3]>,
+}
+/// All triples follow Python's song, album, artist order.
+#[derive(Default)]
+pub(super) struct VisibleTotals {
+    pub manual: [usize; 3],
+    pub native_d: [usize; 3],
+    pub actual: [usize; 3],
 }
 impl Diagnostic {
+    pub(super) fn validate_visible(
+        &mut self,
+        physical: [usize; 3],
+        present: [usize; 3],
+        expected: Option<[usize; 3]>,
+        totals: VisibleTotals,
+    ) -> bool {
+        let VisibleTotals {
+            manual,
+            native_d,
+            actual,
+        } = totals;
+        self.expected_visible = expected;
+        self.actual_visible = Some(actual);
+        let mut missing = [0; 3];
+        self.native_missing_by_kind = (0..3)
+            .try_for_each(|i| {
+                missing[i] = physical[i].checked_sub(present[i])?;
+                Some(())
+            })
+            .map(|()| missing);
+        let mut pre_missing = [0; 3];
+        let valid = self.native_missing_by_kind.is_some()
+            && manual == [2,0,1]
+            && native_d.into_iter().try_fold(0usize, usize::checked_add).is_some_and(|n| n <= 5)
+            && (0..3).all(|i| {
+                let Some(before) = physical[i].checked_sub(manual[i]).and_then(|n| n.checked_sub(native_d[i])) else {return false};
+                pre_missing[i] = before;
+                before.checked_sub(missing[i]) == Some(actual[i])
+            })
+            // Legacy manifests include missing rows consistently across all kinds.
+            && expected.is_none_or(|e| e == actual || e == pre_missing);
+        if !valid {
+            self.error(&Error::Isolation("binding.visible", "inventory"));
+        }
+        valid
+    }
     pub fn fields(&self) -> Value {
-        json!({"last_error_subcode":self.subcode,"last_error_conversion_pass":self.conversion,"last_error_stage":self.stage,"last_error_kind":self.kind,"last_error_pass":self.pass,"last_error_entity":self.entity,"last_error_offset":self.offset,"last_error_status":self.status,"last_error_total":self.total})
+        let delta = self
+            .expected_visible
+            .zip(self.actual_visible)
+            .map(|(e, a)| [0, 1, 2].map(|i| e[i] as i128 - a[i] as i128));
+        json!({
+            "expected_visible":self.expected_visible,
+            "actual_visible":self.actual_visible,
+            "native_missing_by_kind":self.native_missing_by_kind,
+            "visible_delta":delta,
+            "last_error_subcode":self.subcode,"last_error_conversion_pass":self.conversion,"last_error_stage":self.stage,"last_error_kind":self.kind,"last_error_pass":self.pass,"last_error_entity":self.entity,"last_error_offset":self.offset,"last_error_status":self.status,"last_error_total":self.total})
     }
     pub fn error(&mut self, error: &Error) {
         self.kind = match error {
@@ -333,11 +389,14 @@ impl Upstream {
                         .as_slice(),
                 );
                 for (kind, _) in self.missing.keys() {
-                    match kind.as_str() {
-                        "song" => scan.authoritative_counts.song -= 1,
-                        "album" => scan.authoritative_counts.album -= 1,
-                        _ => scan.authoritative_counts.artist -= 1,
-                    }
+                    let count = match kind.as_str() {
+                        "song" => &mut scan.authoritative_counts.song,
+                        "album" => &mut scan.authoritative_counts.album,
+                        _ => &mut scan.authoritative_counts.artist,
+                    };
+                    *count = count
+                        .checked_sub(1)
+                        .ok_or(Error::Isolation("binding.visible", "inventory"))?;
                 }
             }
             Ok(scan)

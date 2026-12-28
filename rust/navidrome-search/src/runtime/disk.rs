@@ -237,17 +237,36 @@ impl Worker {
             return Err(self.upstream.refuse("project.native_set"));
         }
         if self.upstream.bootstrap {
-            if let Some(expected) = self.upstream.gate.as_ref().and_then(|g| g.visible.as_ref()) {
-                let mut actual = sync::Counts::default();
-                for doc in rows.iter().filter_map(|m| m.public.as_ref()) {
-                    match doc.key.kind {
-                        Kind::Song => actual.song += 1,
-                        Kind::Artist => actual.artist += 1,
-                        Kind::Album => actual.album += 1,
+            if let Some(gate) = &self.upstream.gate {
+                let mut totals = upstream::VisibleTotals::default();
+                for row in rows {
+                    let index = match row.identity.kind.as_str() {
+                        "song" => 0,
+                        "album" => 1,
+                        "artist" => 2,
+                        _ => return Err(self.upstream.refuse("binding.visible")),
+                    };
+                    if row.manual {
+                        totals.manual[index] += 1;
+                    } else if row.state == search_runtime::isolation::State::D {
+                        totals.native_d[index] += 1;
+                    }
+                    if let Some(doc) = &row.public {
+                        totals.actual[match doc.key.kind {
+                            Kind::Song => 0,
+                            Kind::Album => 1,
+                            Kind::Artist => 2,
+                        }] += 1;
                     }
                 }
-                if &actual != expected {
-                    return Err(self.upstream.refuse("binding.identity"));
+                let triple = |c: &sync::Counts| [c.song, c.album, c.artist];
+                if !self.upstream.diag.validate_visible(
+                    triple(&gate.physical),
+                    triple(&pair.passes().0.proof.authoritative_counts),
+                    gate.visible.as_ref().map(triple),
+                    totals,
+                ) {
+                    return Err(journal::Failure::Invalid);
                 }
             }
         }

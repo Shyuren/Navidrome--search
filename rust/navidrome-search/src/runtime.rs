@@ -407,6 +407,14 @@ fn status_response(
         "errors": errors
     });
     for key in [
+        "expected_visible",
+        "actual_visible",
+        "native_missing_by_kind",
+        "visible_delta",
+    ] {
+        body[key] = diagnostics[key].clone();
+    }
+    for key in [
         "stage",
         "kind",
         "subcode",
