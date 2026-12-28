@@ -1,5 +1,6 @@
 use super::{record, sync, Error, Kind, Result, Scan, Upstream};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use serde_json::{json, Value};
 use std::{os::unix::fs::MetadataExt, path::Path};
 
 #[derive(Debug, PartialEq)]
@@ -34,6 +35,37 @@ fn marker(path: &Path) -> Result<Vec<FileMark>> {
 fn storage(_: rusqlite::Error) -> Error {
     Error::Storage
 }
+
+fn raw_row(db: &Connection, table: &str, id: &str) -> Result<Value> {
+    let mut query = db
+        .prepare_cached(&format!("SELECT * FROM {table} WHERE id=?"))
+        .map_err(storage)?;
+    let columns: Vec<_> = query
+        .column_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    query
+        .query_one([id], |row| {
+            columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    let value = match row.get_ref(index)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(value) => json!(value),
+                        ValueRef::Real(value) => json!({"real_bits": value.to_bits()}),
+                        ValueRef::Text(value) => json!({"text": value}),
+                        ValueRef::Blob(value) => json!({"blob": value}),
+                    };
+                    Ok((column.clone(), value))
+                })
+                .collect::<rusqlite::Result<_>>()
+                .map(Value::Object)
+        })
+        .map_err(storage)
+}
+
 impl Upstream {
     pub(super) fn database(&mut self, lower: Option<i64>) -> Result<Scan> {
         let path = self
@@ -198,13 +230,6 @@ impl Upstream {
                     }
                     let data: serde_json::Value =
                         serde_json::from_str(&extra).map_err(|_| Error::Invalid)?;
-                    if super::missing(&data)? {
-                        self.missing.insert((
-                            if kind == Kind::Song { "song" } else { table }.to_owned(),
-                            cursor.clone(),
-                        ));
-                        continue;
-                    }
                     let libraries = if kind == Kind::Artist && linked {
                         db.prepare_cached("SELECT library_id FROM library_artist WHERE artist_id=? ORDER BY library_id").map_err(storage)?.query_map([&cursor],|row|row.get::<_,i32>(0)).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?
                     } else {
@@ -212,6 +237,19 @@ impl Upstream {
                     };
                     if libraries.is_empty() {
                         return Err(Error::Scope);
+                    }
+                    if super::missing(&data)? {
+                        self.missing.insert(
+                            (
+                                if kind == Kind::Song { "song" } else { table }.to_owned(),
+                                cursor.clone(),
+                            ),
+                            sync::MissingRow {
+                                libraries: libraries.iter().map(i32::to_string).collect(),
+                                raw: raw_row(&db, table, &cursor)?,
+                            },
+                        );
+                        continue;
                     }
                     for library in libraries {
                         self.cancel.check()?;

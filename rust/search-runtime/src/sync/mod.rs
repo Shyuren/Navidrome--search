@@ -159,6 +159,13 @@ pub struct Scan {
     pub scan: String,
     pub rows: Vec<Record>,
 }
+#[derive(PartialEq)]
+pub struct MissingRow {
+    pub libraries: Vec<String>,
+    pub raw: serde_json::Value,
+}
+pub type MissingRows = BTreeMap<(String, String), MissingRow>;
+
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
 impl Cancellation {
@@ -180,6 +187,9 @@ pub trait Source {
         Cancellation::default()
     }
     fn scan(&mut self, lower_ns: Option<i64>) -> Result<Scan>;
+    fn take_missing_rows(&mut self) -> MissingRows {
+        MissingRows::new()
+    }
 }
 impl Scan {
     fn verify(&self) -> Result<()> {
@@ -275,12 +285,16 @@ impl InventoryPair {
         cancel.check()?;
         let mut a = source.scan(None)?;
         a.verify()?;
+        let missing = source.take_missing_rows();
         cancel.check()?;
         let mut b = source.scan(None)?;
         b.verify()?;
         cancel.check()?;
         // Compare private evidence in memory only. Never serialize or hash a
         // sensitive original title, even to compare two scans.
+        if missing != source.take_missing_rows() {
+            return Err(Error::Drift);
+        }
         a.rows.sort_by_cached_key(|r| Identity::of(&r.doc));
         cancel.check()?;
         b.rows.sort_by_cached_key(|r| Identity::of(&r.doc));

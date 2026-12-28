@@ -10,6 +10,8 @@ use axum::{
 };
 use md5::{Digest, Md5};
 mod projection;
+#[cfg(test)]
+mod tests;
 mod wal;
 use projection::{missing, record};
 use search_runtime::{isolation::Record, AuthEpoch, Kind};
@@ -84,7 +86,7 @@ pub(super) struct Upstream {
     pub diag: Diagnostic,
     full: bool,
     created: Option<i64>,
-    missing: BTreeSet<(String, String)>,
+    missing: sync::MissingRows,
     binding: Binding,
     pool: Pool,
     url: String,
@@ -209,6 +211,9 @@ impl Source for Upstream {
     fn cancellation(&self) -> sync::Cancellation {
         self.cancel.clone()
     }
+    fn take_missing_rows(&mut self) -> sync::MissingRows {
+        std::mem::take(&mut self.missing)
+    }
     fn scan(&mut self, lower: Option<i64>) -> Result<Scan> {
         self.cancel.check()?;
         if lower.is_none() {
@@ -231,7 +236,7 @@ impl Source for Upstream {
                     return Err(Error::InventoryDue);
                 }
                 scan.scan = hash(
-                    serde_json::to_vec(&(&scan.scan, &self.missing))
+                    serde_json::to_vec(&(&scan.scan, self.missing.keys().collect::<Vec<_>>()))
                         .map_err(|_| Error::Invalid)?
                         .as_slice(),
                 );
@@ -243,9 +248,9 @@ impl Source for Upstream {
                     };
                     !self
                         .missing
-                        .contains(&(kind.to_string(), row.doc.key.id.clone()))
+                        .contains_key(&(kind.to_string(), row.doc.key.id.clone()))
                 });
-                for (kind, _) in &self.missing {
+                for (kind, _) in self.missing.keys() {
                     match kind.as_str() {
                         "song" => scan.authoritative_counts.song -= 1,
                         "album" => scan.authoritative_counts.album -= 1,
@@ -436,7 +441,13 @@ impl Api for &mut Upstream {
                     }
                 }
                 if missing(row)? {
-                    self.missing.insert((endpoint.into(), field("id")?.into()));
+                    self.missing.insert(
+                        (endpoint.into(), field("id")?.into()),
+                        sync::MissingRow {
+                            libraries: vec![library.clone()],
+                            raw: row.clone(),
+                        },
+                    );
                 }
                 record(
                     kind,
