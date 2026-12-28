@@ -26,6 +26,7 @@ pub(super) struct Catalog<S> {
     pub aliases: Arc<AliasSnapshot>,
     sessions: Vec<S>,
     budget: Budget,
+    end: Instant,
     items: Vec<Candidate>,
     strict: bool,
 }
@@ -66,6 +67,7 @@ fn merge(mut main: Vec<Candidate>, extra: Vec<Hit>, limit: usize) -> Vec<Candida
         return main;
     }
     let (mut strong, weak): (Vec<_>, Vec<_>) = main.into_iter().partition(|c| !weak(&c.hit));
+    Metric::extensions_merged.add(added.len());
     strong.extend(added);
     strong.extend(weak);
     strong
@@ -145,16 +147,16 @@ impl<R: Runtime> Hook<R> {
                             && scope.target.iter().any(|n| n.to_string() == h.library)
                     }),
             )?;
+            crate::http::diagnostics::recall(&set);
             Ok((session, set))
         };
         let start = Instant::now();
-        let allowance = Duration::from_millis(150);
         let until = start
-            + allowance.min(
+            + Budget::SOFT.min(
                 end.saturating_duration_since(start)
-                    .saturating_sub(allowance),
+                    .saturating_sub(Duration::from_millis(150)),
             );
-        let optional_budget = Budget::default();
+        let optional_budget = Budget::default().stage(until, Budget::SOFT);
         let mut extra = vec![];
         for (q, k) in aliases.expand(&s.query, &kinds, &stamp).map_err(engine)? {
             if until
@@ -165,8 +167,8 @@ impl<R: Runtime> Hook<R> {
                 break;
             }
             if let Ok((lease, set)) = fetch(q, vec![k], &optional_budget) {
-                if set.cut.is_empty()
-                    && Instant::now() + Duration::from_millis(5) < until
+                if !set.cut.contains(&Cut::Hard)
+                    && Instant::now() < until
                     && lease.check(&[]).is_ok()
                 {
                     extra.extend(set.hits)
@@ -174,9 +176,17 @@ impl<R: Runtime> Hook<R> {
             }
         }
         let optional = start.elapsed();
-        let budget = Budget::default();
+        let budget = Budget::default().stage(end, Budget::HARD);
         let (main, set) = fetch(s.query.clone(), kinds.clone(), &budget)?;
-        let keep = keep_extras(start.elapsed(), optional)?;
+        // Aggregate exhaustion may discard speculative rows but never a
+        // validated work/literal prefix. The primary deadline still fails closed.
+        if !keep_extras(start.elapsed(), optional)? {
+            extra.retain(|hit| {
+                hit.evidence
+                    .iter()
+                    .any(|e| matches!(format!("{:?}", e.lane).as_str(), "Literal" | "WorkKb"))
+            });
+        }
         if !set.cut.is_empty() && (!wide || set.hits.is_empty()) {
             return Err(Unavailable);
         }
@@ -231,7 +241,7 @@ impl<R: Runtime> Hook<R> {
             strict = false;
         } else {
             append(set.hits, 0);
-            if keep && !quota {
+            if !extra.is_empty() {
                 items = merge(items, extra, limit)
             }
         }
@@ -247,6 +257,7 @@ impl<R: Runtime> Hook<R> {
             aliases,
             sessions,
             budget,
+            end,
             items,
             strict,
         };
@@ -257,10 +268,13 @@ impl<R: Runtime> Hook<R> {
 }
 impl<S: SearchSession> Catalog<S> {
     // Inside the commit guard even a deadline or cancellation is terminal.
-    pub fn check_commit(&self, refs: &[EntityRef]) -> Flow<()> {
-        self.budget.check(Instant::now()).map_err(|_| Stale)?;
+    pub fn commit_budget(&self) -> Budget {
+        self.budget.stage(self.end, Budget::HARD)
+    }
+    pub fn check_commit(&self, refs: &[EntityRef], commit: &Budget) -> Flow<()> {
+        commit.check(Instant::now()).map_err(|_| Stale)?;
         self.check_sessions(refs)?;
-        self.budget.check(Instant::now()).map_err(|_| Stale)
+        commit.check(Instant::now()).map_err(|_| Stale)
     }
     fn check_sessions(&self, refs: &[EntityRef]) -> Flow<()> {
         for session in &self.sessions {
@@ -311,6 +325,7 @@ impl<S: SearchSession> Catalog<S> {
         Ok(Plan { items, required })
     }
     pub fn rank(&self, mut rows: Vec<Verified>) -> Flow<Vec<Verified>> {
+        let rank = self.budget.stage(self.end, Budget::RANK);
         let has_extras = rows.iter().any(|r| r.accepted.is_none());
         let mut strong = vec![];
         let mut weak = vec![];
@@ -333,7 +348,7 @@ impl<S: SearchSession> Catalog<S> {
                         stamp: self.stamp.clone(),
                         accepted,
                     },
-                    &self.budget,
+                    &rank,
                 )
                 .map_err(engine)?;
             require(result.folded.is_empty())?;

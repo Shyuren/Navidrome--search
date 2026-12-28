@@ -250,3 +250,6 @@ pub async fn check(root: &Path, url: &str, rows: &[Doc], sub: &str, native: &str
         assert_eq!(fs::read_dir(path).unwrap().count(), 1);
     }
 }
+
+#[path = "wan.rs"]
+pub mod wan;

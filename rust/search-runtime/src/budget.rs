@@ -12,6 +12,7 @@ pub type Budget = QueryBudget;
 pub struct QueryBudget {
     start: Instant,
     hard: Duration,
+    outer: Option<Instant>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -20,6 +21,7 @@ impl Default for QueryBudget {
         Self {
             start: Instant::now(),
             hard: Self::HARD,
+            outer: None,
             cancelled: Arc::default(),
         }
     }
@@ -36,6 +38,22 @@ impl QueryBudget {
     pub const EXPAND: Duration = Duration::from_millis(35);
     pub const RESERVE_MAIN: Duration = Duration::from_millis(40);
 
+    /// A fresh local window sharing request cancellation and the outer cap.
+    pub fn stage(&self, outer: Instant, limit: Duration) -> Self {
+        let start = Instant::now();
+        let end = self.outer.map_or(outer, |d| d.min(outer));
+        Self {
+            start,
+            hard: limit
+                .min(Self::HARD)
+                .min(end.saturating_duration_since(start)),
+            outer: Some(end),
+            cancelled: self.cancelled.clone(),
+        }
+    }
+    pub(crate) fn outer(&self) -> Option<Instant> {
+        self.outer
+    }
     pub(crate) fn publication() -> Self {
         Self {
             hard: Duration::from_secs(5),
@@ -122,4 +140,21 @@ mod tests {
             b.hard_deadline() - QueryBudget::RESERVE_MAIN
         );
     }
+}
+
+#[test]
+fn stage_resets_local_time_only() {
+    let end = Instant::now() + Duration::from_secs(1);
+    let expired = Budget::default().stage(end, Duration::ZERO);
+    assert_eq!(expired.check(Instant::now()), Err(SearchError::Deadline));
+    let rank = expired.stage(end + Duration::from_secs(2), Budget::RANK);
+    assert_eq!(rank.hard_deadline(), rank.start + Budget::RANK);
+    let commit = expired.stage(end, Duration::MAX);
+    assert_eq!(
+        commit.hard_deadline(),
+        commit.start + Duration::from_millis(100)
+    );
+    assert_eq!(rank.outer(), Some(end));
+    expired.cancel();
+    assert!(rank.is_cancelled() && commit.is_cancelled());
 }

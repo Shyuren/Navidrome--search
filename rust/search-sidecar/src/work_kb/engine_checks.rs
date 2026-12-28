@@ -640,3 +640,33 @@ fn invalid_recordings_stay_independent_in_first_pass() {
         .collect::<Vec<_>>();
     assert_eq!(hits.iter().map(|h| &h.key).collect::<Vec<_>>(), expected);
 }
+
+#[test]
+fn online_reader_keeps_work_prefix_after_four_ms() {
+    let records = (0..20)
+        .map(|i| base(&format!("track-{i}"), "melody"))
+        .collect();
+    let (_temp, engine) = fixture(records, 20);
+    let engine = engine.online_work_window();
+    let origin = Instant::now();
+    let position = Cell::new(0);
+    let run = |at: usize| {
+        engine.release("l");
+        position.set(0);
+        engine
+            .search_at(request(), &AtomicBool::new(false), &|| {
+                position.set(position.get() + 1);
+                if position.get() >= at {
+                    origin + Duration::from_millis(12)
+                } else {
+                    origin
+                }
+            })
+            .unwrap()
+    };
+    assert_eq!(run(usize::MAX).hits.len(), 20);
+    let last = position.get();
+    for tick in 2..last {
+        assert_eq!(run(tick).hits.len(), 20);
+    }
+}

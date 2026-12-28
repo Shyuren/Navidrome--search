@@ -43,6 +43,16 @@ pub struct AliasSnapshot {
     pub alias_version: String,
 }
 impl AliasSnapshot {
+    pub fn work_index_status(&self) -> (&'static str, usize, usize) {
+        let state = if !self.index.digest.is_empty() {
+            "loaded"
+        } else if self.work_stamp.is_some() {
+            "failed"
+        } else {
+            "disabled"
+        };
+        (state, self.index.works, self.index.aliases)
+    }
     pub fn expand(
         &self,
         query: &str,
@@ -293,14 +303,15 @@ impl QueryExpander {
             }
         }
         if changed(4) {
-            next.index = Arc::new(
-                self.config
-                    .work_root
-                    .as_ref()
-                    .filter(|_| matches!(stamp[4], Some(Ok(_))))
-                    .and_then(|root| WorkIndex::load(root, self.config.kb_version.as_deref()))
-                    .unwrap_or_default(),
-            );
+            next.index = match &self.config.work_root {
+                Some(root) if matches!(stamp[4], Some(Ok(_))) => {
+                    match WorkIndex::load(root, self.config.kb_version.as_deref()) {
+                        Some(index) => Arc::new(index),
+                        None => Arc::default(), // work_stamp distinguishes failed from disabled
+                    }
+                }
+                _ => Arc::default(),
+            };
         }
         after_load();
         if fingerprint(&paths) == stamp {

@@ -166,6 +166,13 @@ pub(super) fn verify(
         ("artistId", Artist),
         ("albumArtistId", Artist),
     ] {
+        if row
+            .get(k)
+            .is_some_and(|v| v.string() == Some("") || matches!(v,V::Atom(s) if s=="null"))
+        {
+            row.remove(k);
+            continue;
+        }
         if let Some(v) = row.get(k) {
             let id = v.string().filter(|v| valid(v)).ok_or(Unsafe)?;
             refs.push(EntityRef {
@@ -173,6 +180,9 @@ pub(super) fn verify(
                 id: id.into(),
             })
         }
+    }
+    if matches!(row.get("artists"),Some(V::Atom(s)) if s=="null") {
+        row.remove("artists");
     }
     let mut roles = HashSet::new();
     for edge in array(&row, "artists").ok_or(Unsafe)? {

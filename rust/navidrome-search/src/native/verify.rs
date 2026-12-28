@@ -220,7 +220,24 @@ pub fn entities(bytes: &[u8], selected: &HashSet<String>) -> Option<Vec<Object>>
     }
     Some(rows)
 }
-fn library(row: &Object, hit: &Hit, single: bool) -> Option<()> {
+fn library(row: &Object, hit: &Hit) -> Option<bool> {
+    fn nested(v: &Value, hit: &Hit) -> Option<()> {
+        match v {
+            Value::Object(m) => {
+                library(m, hit)?;
+            }
+            Value::Array(a) => {
+                for child in a {
+                    nested(child, hit)?
+                }
+            }
+            _ => (),
+        }
+        Some(())
+    }
+    for value in row.values() {
+        nested(value, hit)?
+    }
     if [
         "libraries",
         "libraryIds",
@@ -243,7 +260,7 @@ fn library(row: &Object, hit: &Hit, single: bool) -> Option<()> {
         }
         found = true
     }
-    (found || single && hit.key.kind == Kind::Artist).then_some(())
+    Some(found)
 }
 fn proofs(row: &Object, hit: &Hit, refs: &mut HashSet<(Kind, String)>) -> Option<Vec<u64>> {
     refs.insert((hit.key.kind, hit.key.id.clone()));
@@ -264,7 +281,7 @@ fn proofs(row: &Object, hit: &Hit, refs: &mut HashSet<(Kind, String)>) -> Option
         }
     }
     let mut roles = HashSet::new();
-    if let Some(value) = row.get("artists") {
+    if let Some(value) = row.get("artists").filter(|v| !matches!(v, Value::Null)) {
         let Value::Array(items) = value else {
             return None;
         };
@@ -338,6 +355,7 @@ pub struct Verified {
     extras: Vec<(usize, String)>,
 }
 impl Verified {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec: &NativeSpec,
         stamp: &ReadStamp,
@@ -345,6 +363,8 @@ impl Verified {
         single: bool,
         hits: &[Candidate],
         rows: &[Object],
+        source: &impl super::Backend,
+        stage: &mut super::Event,
     ) -> Option<Self> {
         let mut accepted = vec![];
         let mut refs = HashSet::new();
@@ -358,7 +378,26 @@ impl Verified {
                 .enumerate()
                 .find(|(_, candidate)| candidate.hit.key.id == id)?;
             let hit = &candidate.hit;
-            library(row, hit, single)?;
+            *stage = super::Event::native_503_library;
+            let explicit = library(row, hit)?;
+            let mut instance = None;
+            for field in ["instance", "instanceId"] {
+                if let Some(v) = row.get(field) {
+                    let id = v.text().filter(|s| valid_id(s))?;
+                    if instance.replace(id).is_some_and(|prev| prev != id) {
+                        return None;
+                    }
+                }
+            }
+            if !explicit && !single {
+                return None;
+            }
+            if (instance.is_some() || !explicit && hit.key.kind != Kind::Artist)
+                && !source.instance(stamp, &hit.library, &hit.key, instance)
+            {
+                return None;
+            }
+            *stage = super::Event::native_503_projection;
             let mut clean = row.clone();
             sanitize(&mut clean, hit, &spec.term, stamp, records)?;
             let proof = proofs(&clean, hit, &mut refs)?;

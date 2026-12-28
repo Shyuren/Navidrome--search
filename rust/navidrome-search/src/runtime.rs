@@ -128,6 +128,15 @@ impl native::Backend for Source {
     fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError> {
         self.session(budget, true)
     }
+    fn instance(
+        &self,
+        stamp: &ReadStamp,
+        library: &str,
+        key: &EntityRef,
+        id: Option<&str>,
+    ) -> bool {
+        subsonic::Runtime::instance(self, stamp, library, key, id)
+    }
     fn aliases(&self) -> Arc<AliasSnapshot> {
         self.aliases.snapshot()
     }
@@ -157,6 +166,11 @@ impl native::Backend for Source {
 impl subsonic::Runtime for Source {
     type Session = SnapshotSession;
     type Guard = SnapshotSession;
+    fn catalog_libraries(&self) -> Option<std::collections::BTreeSet<i32>> {
+        self.factory
+            .libraries()
+            .map(|ids| ids.into_iter().collect())
+    }
     fn current(&self) -> (ReadStamp, RoutingEpoch) {
         self.current(true)
     }
@@ -300,6 +314,24 @@ impl SearchHook for Hooks {
         ) {
             return self.subsonic.handle(search, request, pool).await;
         }
+        let mut request = request;
+        let mut search = search;
+        if search.mode == Mode::Ids {
+            if let Some(spec) = native::NativeSpec::parse(
+                request.uri().path(),
+                request.method().as_str(),
+                &search.params,
+            ) {
+                if let Some(query) =
+                    native::NativeSpec::normalize_text(spec.kind, &mut search.params)
+                {
+                    let Ok(uri) = format!("{}?{query}", request.uri().path()).parse() else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    *request.uri_mut() = uri;
+                }
+            }
+        }
         let proof = request.extensions().get::<subsonic::CommitProof>().cloned();
         let route = request.extensions().get::<RoutingEpoch>().copied();
         let mut response = self.native.handle(search, request, pool).await;
@@ -370,6 +402,37 @@ fn application(
     );
     http::pooled(pool, Hooks { native, subsonic }, Some(source))
 }
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc trims only unused pages in its own arenas. No
+        // user memory or pointers cross this call.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+fn memory(body: &mut serde_json::Value) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for (field, label) in [
+        ("rss_anon_kib", "RssAnon:"),
+        ("rss_file_kib", "RssFile:"),
+        ("rss_shmem_kib", "RssShmem:"),
+        ("rss_kib", "VmRSS:"),
+    ] {
+        let value = status.lines().find_map(|line| {
+            line.strip_prefix(label)?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        });
+        body[field] = value.into();
+    }
+}
 fn status_response(
     status: Option<Arc<dyn SessionFactory>>,
     aliases: Arc<QueryExpander>,
@@ -394,18 +457,25 @@ fn status_response(
                 .is_some_and(|saved| Arc::ptr_eq(saved, &source.route()))
     });
     let stamp = stamp.filter(|_| ready);
+    let snapshot = aliases.snapshot();
+    let (index_status, works, alias_count) = snapshot.work_index_status();
     let mut body = serde_json::json!({
         "ready": ready,
+        "work_index_status": index_status,
+        "work_index_works": works,
+        "work_index_aliases": alias_count,
         "source_mode": mode,
         "generation": stamp.map(|value|&value.generation),
         "logical_revision": stamp.map(|value|value.logical_revision.0),
         "seq": stamp.map(|value|value.visible_seq.0),
-        "alias_version": aliases.snapshot().alias_version,
+        "alias_version": snapshot.alias_version,
         "kb_version": stamp.map(|value|&value.kb_version),
         "last_poll": poll,
         "last_publish": publish,
+        "search_counts": http::diagnostics::snapshot(),
         "errors": errors
     });
+    memory(&mut body);
     for key in [
         "recovery_stage",
         "recovery_elapsed_ms",
@@ -483,7 +553,8 @@ fn startup_router(
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 let (stage, active) = *progress.read().unwrap();
-                let body = serde_json::json!({
+                let mut body = serde_json::json!({
+                    "work_index_status": "loading", "work_index_works": 0, "work_index_aliases": 0,
                     "ready": false, "generation": null, "kb_version": null,
                     "logical_revision": null, "seq": null, "last_publish": "none",
                     "last_poll": "idle", "errors": 0, "recovery_stage": stage,
@@ -491,6 +562,7 @@ fn startup_router(
                     "recovery_elapsed_ms": start.elapsed().as_millis() as u64,
                     "poll_stage": "idle", "scan_mode": "none", "rebuild_reason": "none"
                 });
+                memory(&mut body);
                 return (
                     [
                         ("content-type", "application/json"),
@@ -551,7 +623,11 @@ pub async fn serve(
     let monitor = factory.as_ref().map(Arc::downgrade);
     let status = factory.clone();
     let settings = std::mem::take(&mut config.aliases);
-    let loading = tokio::task::spawn_blocking(move || Arc::new(QueryExpander::new(settings)));
+    let loading = tokio::task::spawn_blocking(move || {
+        let index = Arc::new(QueryExpander::new(settings));
+        trim_heap();
+        index
+    });
     let aliases = tokio::select! {
         biased;
         _ = &mut server => {

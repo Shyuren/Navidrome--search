@@ -56,6 +56,7 @@ fn quota(n: usize, kb: bool) -> (usize, usize) {
 
 /// An immutable generation. T-18 owns lease issuance, expiry and calls release on disconnect.
 pub struct Engine {
+    kb_window: Duration,
     work_kb: crate::work_kb::WorkKbHandle,
     searcher: Searcher,
     kinds: typo::Kinds,
@@ -534,6 +535,7 @@ impl Engine {
         let searcher = index.reader().map_err(|_| Error::Unready)?.searcher();
         Ok(Self {
             kinds: typo::Kinds::load(&searcher)?,
+            kb_window: Duration::from_millis(4),
             work_kb: crate::work_kb::WorkKbHandle::disabled(),
             projections: Default::default(),
             searcher,
@@ -570,6 +572,12 @@ impl Engine {
         self.projections = OnceLock::new();
         self.work_kb = handle;
         Ok(self)
+    }
+    /// Catalog readers resolve and integrate cold mmap rows on demand.
+    /// Standalone attach_work_kb keeps its eager projection latency contract.
+    pub(crate) fn online_work_window(mut self) -> Self {
+        self.kb_window = Duration::from_millis(32);
+        self
     }
     pub(crate) fn handle(&self) -> &crate::work_kb::WorkKbHandle {
         &self.work_kb
@@ -876,7 +884,7 @@ impl Engine {
                 {
                     // One deadline covers intent resolution, table reads and base integration.
                     let kb_clock = Clock {
-                        end: ((clock.now)() + Duration::from_millis(4))
+                        end: ((clock.now)() + self.kb_window)
                             .min(clock.soft)
                             .min(clock.end),
                         ..*clock

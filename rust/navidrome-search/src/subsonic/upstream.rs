@@ -299,13 +299,18 @@ impl Caller {
         }
         .await;
         match result {
-            Err(e @ (Unavailable | Unsafe)) => reject(failure(
-                self.json,
-                &meta_default(),
-                if matches!(e, Unavailable) { 503 } else { 502 },
-                0,
-                "Upstream unavailable",
-            )),
+            Err(e @ (Unavailable | Unsafe)) => {
+                if matches!(e, Unsafe) {
+                    Metric::subsonic_502_auth.record()
+                }
+                reject(failure(
+                    self.json,
+                    &meta_default(),
+                    if matches!(e, Unavailable) { 503 } else { 502 },
+                    0,
+                    "Upstream unavailable",
+                ))
+            }
             other => other,
         }
     }
@@ -339,7 +344,10 @@ impl Caller {
         if r.status() != StatusCode::OK {
             return Err(Incomplete);
         }
-        let mut m = self.frame(r).await?;
+        let mut m = self
+            .frame(r)
+            .await
+            .map_err(|e| if matches!(e, Unsafe) { Decode } else { e })?;
         require(
             metadata(&m)? == scope.meta
                 && GROUPS
@@ -359,7 +367,7 @@ impl Caller {
         wide: bool,
     ) -> Flow<Vec<Option<Obj>>> {
         let mut rows = vec![];
-        for chunk in plan.items.chunks(6) {
+        for chunk in plan.items.chunks(if wide { 12 } else { 6 }) {
             let mut reads = tokio::task::JoinSet::new();
             for (i, candidate) in chunk.iter().enumerate() {
                 let (caller, scope, slots, key) = (
@@ -384,7 +392,7 @@ impl Caller {
                         return Err(e);
                     }
                     Err(e) => {
-                        if pending.is_none() || matches!(e, Unsafe) {
+                        if pending.is_none() || matches!(e, Unsafe | Decode) {
                             pending = Some(e)
                         }
                     }

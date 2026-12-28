@@ -1,4 +1,5 @@
 pub(crate) mod classify;
+pub(crate) mod diagnostics;
 mod pool;
 use crate::config::{Config, InvalidConfig, Mode};
 use axum::{
@@ -173,6 +174,7 @@ pub(crate) fn pooled(
                         });
                 if trimmed.starts_with("/rest/search") || native(trimmed).is_some() && !list {
                     let Some(lease) = control.acquire() else {
+                        diagnostics::Event::outer_503_acquire.record();
                         return failure(503);
                     };
                     control.bind(&lease, &mut request);
@@ -181,6 +183,7 @@ pub(crate) fn pooled(
                         .await
                         .unwrap_or(false)
                     {
+                        diagnostics::Event::outer_503_commit.record();
                         return failure(503);
                     }
                     return response;
@@ -228,7 +231,12 @@ async fn dispatch(
     match search {
         Some(search) => timeout_at(search.deadline, hook.handle(search, request, pool))
             .await
-            .unwrap_or_else(|_| failure(502)),
+            .unwrap_or_else(|_| {
+                if path.starts_with("/rest/") {
+                    diagnostics::Event::subsonic_502_http.record()
+                }
+                failure(502)
+            }),
         None => pool.forward(request).await,
     }
 }

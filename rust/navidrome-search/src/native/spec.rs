@@ -250,6 +250,34 @@ impl NativeSpec {
             fallback_filters,
         })
     }
+    /// Normalize only a single text source at the Navidrome boundary.
+    /// Other upstreams using NativeHook may support q directly.
+    pub(crate) fn normalize_text(kind: Kind, input: &mut Params) -> Option<String> {
+        let field = if kind == Kind::Song { "title" } else { "name" };
+        let mut source = None;
+        for (i, (key, value)) in input.iter().enumerate() {
+            if matches!(key.as_str(), "q" | "query") {
+                if source.replace((i, None)).is_some() {
+                    return None;
+                }
+            } else if matches!(key.as_str(), "filter" | "_filter" | "_filters") {
+                let mut fields = envelope(value)?;
+                if let Some(text) = fields.remove("q").or_else(|| fields.remove("query")) {
+                    fields.insert(field.into(), text);
+                    if source.replace((i, Some(encode(&fields)))).is_some() {
+                        return None;
+                    }
+                }
+            }
+        }
+        let (index, nested) = source?;
+        if let Some(value) = nested {
+            input[index].1 = value
+        } else {
+            input[index].0 = field.into()
+        }
+        Some(query(input))
+    }
     pub(super) fn fallback(&self, input: &Params) -> Option<String> {
         let relevance = self.sort.as_deref() == Some("relevance");
         if !relevance && self.fallback_filters.is_none() {

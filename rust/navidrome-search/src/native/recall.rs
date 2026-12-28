@@ -9,6 +9,7 @@ use std::{
 };
 use tokio::time::timeout_at;
 
+use super::Event;
 pub struct Cancel(pub Budget);
 impl Drop for Cancel {
     fn drop(&mut self) {
@@ -62,6 +63,7 @@ fn merge(mut hits: Vec<Candidate>, parts: Vec<CandidateSet>) -> Vec<Candidate> {
     }
     let (mut strong, weak): (Vec<_>, Vec<_>) =
         hits.into_iter().partition(|candidate| !candidate.weak());
+    Event::extensions_merged.add(added.len());
     strong.extend(added);
     strong.extend(weak);
     strong
@@ -84,7 +86,7 @@ impl<Source: Backend> NativeHook<Source> {
     ) -> Vec<CandidateSet> {
         let now = Instant::now();
         let stop = budget
-            .expand_deadline(now)
+            .soft_deadline()
             .min(deadline - Duration::from_millis(150));
         let minimum = Duration::from_millis(12);
         if stop.saturating_duration_since(now) < minimum {
@@ -94,12 +96,13 @@ impl<Source: Backend> NativeHook<Source> {
             return vec![];
         };
         let source = self.source.clone();
-        let timer = Cancel(Budget::default());
+        let timer = Cancel(Budget::default().stage(stop, Budget::SOFT));
         let child = timer.0.clone();
         let end = stop - Duration::from_millis(5);
+        let (send, recv) = std::sync::mpsc::channel();
         let task = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let mut parts = vec![];
+
             let aliases = source.aliases();
             for (term, kind) in aliases.plan(&spec.term, &[spec.kind]).into_iter().take(4) {
                 let now = Instant::now();
@@ -127,17 +130,17 @@ impl<Source: Backend> NativeHook<Source> {
                 {
                     break;
                 }
-                if part.cut.is_empty() && !part.hits.is_empty() {
-                    parts.push(part)
+                crate::http::diagnostics::recall(&part);
+                if !part.cut.contains(&Cut::Hard)
+                    && !part.hits.is_empty()
+                    && session.check(&[]).is_ok()
+                {
+                    let _ = send.send(part);
                 }
             }
-            parts
         });
-        timeout_at(end.into(), task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
+        let _ = timeout_at(end.into(), task).await;
+        recv.try_iter().collect()
     }
     pub(super) async fn recall(
         &self,
@@ -174,7 +177,8 @@ impl<Source: Backend> NativeHook<Source> {
         {
             return Err(Stop::Unavailable);
         }
-        parts.retain(|part| part.stamp == set.stamp && set.cut != [Cut::Quota]);
+        crate::http::diagnostics::recall(&set);
+        parts.retain(|part| part.stamp == set.stamp);
         let hits = set
             .hits
             .into_iter()

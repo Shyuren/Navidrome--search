@@ -1,4 +1,4 @@
-//! Online variant of InProcessSession. Search and rank share the query clock.
+//! Online variant of InProcessSession. Recall, rank and submission share cancellation only.
 //! Submission borrows the exact same catalog reader under a separate clock.
 //! Synchronous calls borrow the guard until the engine has stopped using its readers.
 use crate::*;
@@ -61,6 +61,7 @@ pub struct OnlineLease {
     routing: RoutingEpoch,
     fence: SessionFence,
     budget: Budget,
+    expires: Instant,
     searched: AtomicBool,
 }
 struct Control<'a>(&'a Budget, &'a Budget, WorkKbDiversityPolicy);
@@ -84,8 +85,14 @@ impl OnlineLease {
         if enhanced && fence.disabled.load(Ordering::Acquire) {
             return Err(SearchError::Engine(Error::Unready));
         }
+        let start = Instant::now();
+        let ttl = budget
+            .outer()
+            .map_or(std::time::Duration::from_secs(2), |end| {
+                end.saturating_duration_since(start)
+            });
         let reader = catalog
-            .acquire_endpoint(
+            .acquire_online(
                 Acquire {
                     v: 1,
                     rid: "0".repeat(32),
@@ -93,6 +100,7 @@ impl OnlineLease {
                     gen: stamp.generation.clone(),
                 },
                 enhanced,
+                ttl,
             )
             .map_err(engine)?;
         let guard = LeaseGuard {
@@ -102,6 +110,7 @@ impl OnlineLease {
             closed: false,
         };
         let session = Self {
+            expires: start + std::time::Duration::from_millis(guard.reader.ttl_ms),
             guard,
             stamp,
             routing,
@@ -129,7 +138,8 @@ impl OnlineLease {
         let g = &self.guard;
         let (stamp, routing) = (self.fence.current)();
         budget.check(Instant::now())?;
-        if g.closed
+        if Instant::now() >= self.expires
+            || g.closed
             || stamp != self.stamp
             || routing != self.routing
             || stamp.generation != g.reader.gen
@@ -154,12 +164,12 @@ impl OnlineLease {
             .map_err(engine)
     }
     fn remaining(&self, b: &Budget) -> Result<u64, SearchError> {
-        self.validate()?;
+        self.validate_with(b)?;
         let now = Instant::now();
         b.check(now)?;
         let ms = b
             .hard_deadline()
-            .min(self.budget.hard_deadline())
+            .min(self.expires)
             .saturating_duration_since(now)
             .as_millis() as u64;
         if ms == 0 {
@@ -179,6 +189,7 @@ impl SearchSession for OnlineLease {
         let g = &self.guard;
         let r = &g.reader;
         // Authorization and folding precede user pagination. Retrieve the full prefix.
+        self.validate()?;
         let req = Search {
             v: 1,
             rid: r.rid.clone(),
@@ -229,7 +240,7 @@ impl SearchSession for OnlineLease {
             &Control(&self.budget, b, Default::default()),
         );
         b.check(Instant::now())?;
-        self.validate()?;
+        self.validate_with(b)?;
         let reply = reply.map_err(engine)?;
         Ok(RankedSet {
             order: reply.order,
@@ -237,20 +248,13 @@ impl SearchSession for OnlineLease {
         })
     }
     fn check(&self, refs: &[EntityRef]) -> Result<(), SearchError> {
-        super::CheckedSession::submit(self, refs, &self.budget)
+        super::CheckedSession::submit(self, refs, &self.budget.stage(self.expires, Budget::HARD))
     }
 }
 impl super::CheckedSession for OnlineLease {
     fn submit(&self, refs: &[EntityRef], budget: &Budget) -> Result<(), SearchError> {
         let g = &self.guard;
-        self.validate_with(budget)?;
-        let ms = budget
-            .hard_deadline()
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        if ms == 0 {
-            return Err(SearchError::Deadline);
-        }
+        let ms = self.remaining(budget)?;
         let req = Check {
             v: 1,
             rid: g.reader.rid.clone(),

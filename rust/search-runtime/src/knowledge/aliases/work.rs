@@ -12,10 +12,15 @@ struct Pointer {
 }
 #[derive(Default)]
 pub struct WorkIndex {
-    names: HashMap<String, String>,
+    pool: Box<str>,
+    // Key start, title start, title end. The next key bounds this key.
+    names: Box<[(u32, u32, u32)]>,
+    key_end: u32,
+    pub(super) works: usize,
+    pub(super) aliases: usize,
     pub(super) digest: String,
 }
-type Owners = HashMap<String, Option<(String, String)>>;
+type Owners = HashMap<String, (bool, Option<u32>)>;
 impl WorkIndex {
     pub fn load(root: &Path, version: Option<&str>) -> Option<Self> {
         let Pointer { sha256, kb_version } =
@@ -53,32 +58,89 @@ impl WorkIndex {
                 return None;
             }
         }
-        let mut exact = Owners::new();
         let mut names = Owners::new();
+        let mut owners = HashMap::new();
+        let mut titles = Vec::new();
+        let mut aliases = 0;
+        // Real names take precedence over derived names, including tombstones.
+
+        let mut overflow = false;
         db.rows(c"SELECT wid,title,title FROM work UNION ALL SELECT wid,title,raw FROM work JOIN alias ON entity_id=wid WHERE kind='work' AND form='norm' AND raw<>title",
             |[wid,title,raw]|{
-                let owner=(wid,title);
-                let record=|map:&mut Owners,name:&str|{
-                    let value=map.entry(key(name)).or_insert_with(||Some(owner.clone()));
-                    if value.as_ref()!=Some(&owner){*value=None}
+                if raw!=title { aliases+=1 }
+                let owner=*owners.entry(wid).or_insert_with(||{
+                    let Ok(i)=u32::try_from(titles.len()) else {overflow=true;return 0};
+                    titles.push(title);
+                    i
+                });
+                let mut record=|name:&str,real:bool|{
+                    let k=key(name);
+                    let (priority,v)=names.entry(k).or_insert((real,Some(owner)));
+                    if real && !*priority { *priority=true;*v=Some(owner) }
+                    else if real==*priority && *v!=Some(owner){*v=None}
                 };
-                if distinctive(&raw){record(&mut exact,&raw)}
-                for derived in short_names(&raw){record(&mut names,&derived)}
+                if distinctive(&raw){record(&raw,true)}
+                for derived in short_names(&raw){record(&derived,false)}
             })?;
-        if before != super::identity(&fs::metadata(path).ok()?) {
+        if overflow || before != super::identity(&fs::metadata(path).ok()?) {
             return None;
         }
-        // Copy tombstones too. Ambiguous real names still mask derived names.
-        names.extend(exact);
+        drop(owners);
+
+        let works = titles.len();
+        let mut sorted: Vec<_> = names
+            .into_iter()
+            .filter_map(|(k, (_, v))| Some((k, v?)))
+            .collect();
+        sorted.sort_unstable();
+        let mut pool = String::new();
+        let mut names = Vec::with_capacity(sorted.len());
+        let mut offsets = vec![None; titles.len()];
+        for (k, owner) in sorted {
+            let start = u32::try_from(pool.len()).ok()?;
+            pool.push_str(&k);
+            let stop = u32::try_from(pool.len()).ok()?;
+            if titles[owner as usize] == k {
+                offsets[owner as usize] = Some((start, stop))
+            }
+            names.push((start, owner, 0));
+        }
+        let key_end = u32::try_from(pool.len()).ok()?;
+        for (_, id, stop) in &mut names {
+            let i = *id as usize;
+            let range = if let Some(range) = offsets[i] {
+                range
+            } else {
+                let start = u32::try_from(pool.len()).ok()?;
+                pool.push_str(&titles[i]);
+                let range = (start, u32::try_from(pool.len()).ok()?);
+                offsets[i] = Some(range);
+                range
+            };
+            (*id, *stop) = range;
+        }
         Some(Self {
-            names: names
-                .into_iter()
-                .filter_map(|(k, v)| Some((k, v?.1)))
-                .collect(),
+            pool: pool.into_boxed_str(),
+            names: names.into_boxed_slice(),
+            key_end,
+            works,
+            aliases,
             digest: sha256,
         })
     }
     pub fn lookup(&self, s: &str) -> Option<&str> {
-        self.names.get(&key(s)).map(String::as_str)
+        let k = key(s);
+        let (mut lo, mut hi) = (0, self.names.len());
+        while lo < hi {
+            let i = lo + (hi - lo) / 2;
+            let (start, title, end) = self.names[i];
+            let stop = self.names.get(i + 1).map_or(self.key_end, |e| e.0);
+            match self.pool[start as usize..stop as usize].cmp(&k) {
+                std::cmp::Ordering::Less => lo = i + 1,
+                std::cmp::Ordering::Greater => hi = i,
+                std::cmp::Ordering::Equal => return Some(&self.pool[title as usize..end as usize]),
+            }
+        }
+        None
     }
 }

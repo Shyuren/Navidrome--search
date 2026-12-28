@@ -1,5 +1,6 @@
 //! Subsonic IDs hook. Install with http::managed_router and the same publication
 //! control as Runtime. Apply legacy_query as an outer middleware for old clients.
+use crate::http::diagnostics::Event as Metric;
 mod codec;
 mod recall;
 #[cfg(test)]
@@ -64,6 +65,9 @@ pub trait Runtime: Send + Sync + 'static {
     type Session: SearchSession + Send + Sync;
     type Guard;
     fn current(&self) -> (ReadStamp, RoutingEpoch);
+    fn catalog_libraries(&self) -> Option<BTreeSet<i32>> {
+        None
+    }
     fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError>;
     /// Verify this exact upstream instance against the pinned reader's binding.
     fn instance(
@@ -118,6 +122,7 @@ enum Stop {
     Unavailable,
     Incomplete,
     Unsafe,
+    Decode,
     Stale,
     Cancelled,
 }
@@ -291,29 +296,51 @@ impl<R: Runtime> SearchHook for Hook<R> {
             )
             .await;
         match result {
-            Ok(w) => w,
+            Ok(w) => {
+                Metric::subsonic_enhanced.record();
+                w
+            }
             Err(Rejected(w)) => *w,
             Err(Unavailable) if spec.legacy() => {
                 failure(spec.json, &meta_default(), 200, 0, "Search unavailable")
             }
-            Err(Unavailable) => caller.fallback(r).await,
-            Err(Incomplete) => failure(
-                spec.json,
-                &meta_default(),
-                200,
-                0,
-                "Verification window incomplete",
-            ),
+            Err(Unavailable) => {
+                Metric::subsonic_fallback.record();
+                let response = caller.fallback(r).await;
+                if response.status() == StatusCode::BAD_GATEWAY {
+                    Metric::subsonic_502_fallback.record()
+                }
+                response
+            }
+            Err(Incomplete) => {
+                Metric::subsonic_incomplete.record();
+                failure(
+                    spec.json,
+                    &meta_default(),
+                    200,
+                    0,
+                    "Verification window incomplete",
+                )
+            }
             Err(Cancelled) => StatusCode::from_u16(499).unwrap().into_response(),
             Err(Stale) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            Err(Unsafe) => StatusCode::BAD_GATEWAY.into_response(),
+            Err(Unsafe) => {
+                Metric::subsonic_502_verify.record();
+                StatusCode::BAD_GATEWAY.into_response()
+            }
+            Err(Decode) => {
+                Metric::subsonic_502_decode.record();
+                StatusCode::BAD_GATEWAY.into_response()
+            }
         }
     }
 }
 impl<R: Runtime> Hook<R> {
     async fn execute(&self, s: &Spec, c: &Arc<Caller>, proof: CommitProof) -> Flow<Response> {
         let _slot = self.searches.acquire().await.map_err(|_| Cancelled)?;
+        let auth_start = Instant::now();
         let scope = Arc::new(c.authorize(&s.requested).await?);
+        let rtt = auth_start.elapsed();
         let meta = &scope.meta;
         if scope.target.is_empty() {
             let (stamp, route) = self.runtime.current();
@@ -368,7 +395,20 @@ impl<R: Runtime> Hook<R> {
                 .saturating_duration_since(tokio::time::Instant::now())
                 > Duration::from_millis(800);
         let catalog = self.recall(s, &scope, wide, c.deadline.into_std())?;
-        let plan = catalog.plan(s, if wide || batch.is_some() { 64 } else { 24 })?;
+        let cap = if wide {
+            // Three scope checks and two round trips per wave of twelve.
+            let remaining = c
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(Budget::HARD);
+            let rounds = remaining.as_millis() / rtt.as_millis().max(1);
+            ((rounds.saturating_sub(3) / 2) * 12).min(64) as usize
+        } else if batch.is_some() {
+            64
+        } else {
+            24
+        };
+        let plan = catalog.plan(s, cap)?;
         c.recheck(&scope).await?;
         let objects = if let Some(b) = batch {
             let _permit = self.batch_slot.acquire().await.map_err(|_| Cancelled)?;
@@ -379,6 +419,11 @@ impl<R: Runtime> Hook<R> {
         };
         c.recheck(&scope).await?;
         let mut refs = vec![];
+        let discovered = self.runtime.catalog_libraries();
+        let infer = scope.allowed.len() == 1
+            && scope.allowed == scope.target
+            && self.config.libraries.as_ref().or(discovered.as_ref()) == Some(&scope.allowed)
+            && discovered.as_ref().is_none_or(|set| set == &scope.allowed);
         let mut verified = vec![];
         for (candidate, obj) in plan.items.iter().zip(objects) {
             if let Some(row) = obj {
@@ -388,8 +433,7 @@ impl<R: Runtime> Hook<R> {
                     s,
                     candidate,
                     row,
-                    self.config.libraries.as_ref() == Some(&scope.allowed)
-                        && scope.allowed.len() == 1,
+                    infer,
                     &mut refs,
                 )?);
             }
@@ -400,12 +444,16 @@ impl<R: Runtime> Hook<R> {
         plan.complete(&verified)?;
         let ranked = catalog.rank(verified)?;
         plan.complete(&ranked)?;
+        // With no reads, the last scope proof itself starts the empty commit.
+        let empty_commit = (!wide && plan.items.is_empty()).then(|| catalog.commit_budget());
         c.recheck(&scope).await?;
+        let commit = empty_commit.unwrap_or_else(|| catalog.commit_budget());
+        commit.check(Instant::now()).map_err(|_| Stale)?;
         let _guard = self
             .runtime
             .guard(&catalog.stamp, catalog.route, &refs)
             .ok_or(Stale)?;
-        catalog.check_commit(&refs)?;
+        catalog.check_commit(&refs, &commit)?;
         let response = render(s, meta, ranked)?;
         if !self.expander.is_current(&catalog.aliases)
             || self.runtime.current() != (catalog.stamp.clone(), catalog.route)
@@ -413,7 +461,7 @@ impl<R: Runtime> Hook<R> {
         {
             return Err(Stale);
         }
-        catalog.check_commit(&refs)?;
+        catalog.check_commit(&refs, &commit)?;
         proof
             .0
             .set(CommitGuard {

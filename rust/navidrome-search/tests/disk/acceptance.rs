@@ -267,6 +267,7 @@ async fn main() {
         "/api/song?filter=%7B%22title%22%3A%22%E9%AB%98%E8%BE%BEseed%22%7D&_start=0&_end=20";
     sealed::check(&temp.0, &url, &authority.rows, sub, &mock).await;
     production::check(&temp.0, &url, &authority.rows, sub, native).await;
+    production::wan::check(&temp.0, &authority.rows).await;
     let (head, body) = get(sub).await;
     assert!(
         head.contains("200") && body.contains("searchResult3"),

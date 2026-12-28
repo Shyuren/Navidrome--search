@@ -238,17 +238,7 @@ impl Worker {
             .map_err(|_| journal::Failure::Invalid)?;
         self.disk.install_checkpoint(&self.writer, cp, &cursor)?;
         self.cursor = Some(cursor);
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            unsafe extern "C" {
-                fn malloc_trim(pad: usize) -> i32;
-            }
-            // SAFETY: glibc trims only unused pages in its own arenas. No
-            // user memory or pointers cross this call.
-            unsafe {
-                malloc_trim(0);
-            }
-        }
+        super::trim_heap();
         Ok(())
     }
     fn cycle(&mut self) -> journal::Result<bool> {

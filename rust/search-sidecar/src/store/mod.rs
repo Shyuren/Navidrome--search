@@ -308,13 +308,15 @@ pub struct KbChanges<'a> {
     removed: &'a [String],
 }
 
+mod dictionary;
 pub struct WorkKbSnapshot {
     root: PathBuf,
     identity: KbIdentity,
     lookup: Mutex<BindingLookup>,
-    aliases: Vec<Alias>,
-    series: Vec<SeriesEdge>,
-    names: HashMap<(String, String), Option<String>>,
+    public: PathBuf,
+    checksum: String,
+    series_hash: String,
+    proofs: Box<[[u8; 32]]>,
     dictionary_hash: String,
 }
 
@@ -393,53 +395,12 @@ impl WorkKbSnapshot {
             require(&value == expected)?;
         }
         require(file_hash(&public)? == checksum)?;
-        let mut aliases = db.prepare("SELECT form,norm,kind,entity_id,priority,locale,raw,ambiguous FROM alias WHERE kind IN ('person','work')").map_err(bad)?
-            .query_map([], |row| Ok(Alias { form: row.get(0)?, norm: row.get(1)?, kind: row.get(2)?, entity_id: row.get(3)?, priority: row.get(4)?, locale: row.get(5)?, raw: row.get(6)?, ambiguous: row.get(7)? })).map_err(bad)?
-            .collect::<Result<Vec<_>,_>>().map_err(bad)?;
-        aliases.sort_unstable();
-        let mut digest = Sha256::new();
-        serde_json::to_writer(&mut digest, &aliases).map_err(bad)?;
-        let dictionary_hash = format!("{:x}", digest.finalize());
-        let mut names = HashMap::new();
-        for alias in &aliases {
-            require(
-                !alias.entity_id.is_empty()
-                    && !alias.norm.is_empty()
-                    && alias.ambiguous <= 1
-                    && matches!(
-                        alias.form.as_str(),
-                        "norm" | "hans" | "hant" | "pinyin" | "hepburn"
-                    )
-                    && (alias.form != "pinyin"
-                        || alias
-                            .locale
-                            .split('-')
-                            .next()
-                            .is_some_and(|lang| lang.eq_ignore_ascii_case("zh"))),
-            )?;
-            if alias.form == "norm" {
-                let name = work_kb::normalize(&alias.raw);
-                require(!name.is_empty() && name == work_kb::normalize(&alias.norm))?;
-                let id = (alias.ambiguous == 0).then(|| alias.entity_id.clone());
-                names
-                    .entry((alias.kind.clone(), name))
-                    .and_modify(|previous| {
-                        if *previous != id {
-                            *previous = None;
-                        }
-                    })
-                    .or_insert(id);
-            }
-        }
-        require(!names.is_empty())?;
-        let series = db.prepare("SELECT parent_wid,wid FROM work WHERE parent_wid IS NOT NULL ORDER BY parent_wid,wid").map_err(bad)?
-            .query_map([], |row| Ok(SeriesEdge { parent: row.get(0)?, child: row.get(1)? })).map_err(bad)?
-            .collect::<Result<Vec<_>,_>>().map_err(bad)?;
-
         let private = open_sealed(&config.bindings).map_err(bad)?;
         private
             .execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")
             .map_err(bad)?;
+        let (dictionary_hash, proofs) = dictionary::verify(&db, &private, &identity)?;
+        let series_hash = json_hash(&dictionary::series(&db)?)?;
         let lookup = BindingLookup::from_connections(private, db, identity.clone())?;
         let probe:Doc = serde_json::from_value(serde_json::json!({"key":{"kind":"song","id":"probe"},"library":"probe","instance":"probe","name":"probe","aliases":[],"genres":[],"version":"unknown","edges":[]})).map_err(bad)?;
         lookup.lookup(&probe)?;
@@ -448,9 +409,10 @@ impl WorkKbSnapshot {
             root: root.to_owned(),
             identity,
             lookup: Mutex::new(lookup),
-            aliases,
-            series,
-            names,
+            public,
+            checksum: checksum.into(),
+            series_hash,
+            proofs,
             dictionary_hash,
         })
     }
@@ -472,7 +434,8 @@ impl WorkKbSnapshot {
             .collect()
     }
     fn build_candidate(&self, spool: &index::Spool, path: &Path, tuple: &Identity) -> R<()> {
-        work_kb::build_stream(path, tuple, &self.aliases, &self.series, false, |emit| {
+        let (aliases, series) = self.dictionary()?;
+        work_kb::build_stream(path, tuple, &aliases, &series, false, |emit| {
             spool.visit(|doc| {
                 if doc.key.kind == Kind::Song {
                     emit(&self.binding(&doc)?)?;
@@ -500,7 +463,8 @@ impl WorkKbSnapshot {
             serde_json::from_slice(&fs::read(path.join("work-kb.json")).map_err(bad)?)
                 .map_err(bad)?;
         require(
-            metadata.dictionary_hash == self.dictionary_hash && metadata.series == self.series,
+            metadata.dictionary_hash == self.dictionary_hash
+                && json_hash(&metadata.series)? == self.series_hash,
         )?;
         let engine = Engine::open(
             index,
@@ -508,7 +472,8 @@ impl WorkKbSnapshot {
             tuple.revision,
             tuple.sequence,
         )?
-        .bind_work_kb(handle)?;
+        .bind_work_kb(handle)?
+        .online_work_window();
         Ok(Arc::new(WorkKbReader(engine)))
     }
 }
@@ -526,10 +491,9 @@ impl KbSnapshot for WorkKbSnapshot {
             std::iter::once(primary)
                 .chain(aliases.iter().map(String::as_str))
                 .all(|name| {
-                    self.names
-                        .get(&(kind.into(), work_kb::normalize(name)))
-                        .and_then(Option::as_deref)
-                        == Some(id)
+                    self.proofs
+                        .binary_search(&dictionary::proof(kind, &work_kb::normalize(name), id))
+                        .is_ok()
                 })
         };
         for work in &projection.works {
@@ -547,13 +511,8 @@ impl KbSnapshot for WorkKbSnapshot {
         let index = index::open_mmap(&parent.join("tantivy"))?;
         if !path.try_exists().map_err(bad)? {
             let stage = parent.join(nonce()?);
-            work_kb::build_with_series(
-                &stage,
-                &tuple,
-                &self.bindings(rows)?,
-                &self.aliases,
-                &self.series,
-            )?;
+            let (aliases, series) = self.dictionary()?;
+            work_kb::build_with_series(&stage, &tuple, &self.bindings(rows)?, &aliases, &series)?;
             move_new(&stage, &path)?;
             File::open(parent)
                 .and_then(|dir| dir.sync_all())
@@ -589,11 +548,12 @@ impl KbSnapshot for WorkKbSnapshot {
             if old.identity != *tuple {
                 require(old.identity == previous)?;
                 require(path.join("head.pending").symlink_metadata().is_err())?;
+                let (aliases, _) = self.dictionary()?;
                 if old.segments.len() == 32 {
                     let parent = path.parent().ok_or(Error::Corrupt)?;
                     let stage = parent.join(nonce()?);
                     let retired = KbDisk::capture(&path)?;
-                    work_kb::compact(&path, &stage, &old.identity, &self.aliases)?;
+                    work_kb::compact(&path, &stage, &old.identity, &aliases)?;
                     exchange(&stage, &path)?;
                     File::open(parent)
                         .and_then(|dir| dir.sync_all())
@@ -627,7 +587,7 @@ impl KbSnapshot for WorkKbSnapshot {
                     tuple,
                     &puts,
                     &deletes,
-                    &self.aliases,
+                    &aliases,
                     prior,
                 )?;
             }
@@ -806,6 +766,7 @@ struct Lease {
     searched: bool,
     ranked: bool,
     start: Instant,
+    ttl: Duration,
     rev: u64,
     engine: Arc<Engine>,
     enhanced: bool,
@@ -1066,8 +1027,10 @@ impl Catalog {
             let t = s.m.gens.get(g).ok_or(Error::Corrupt)?;
             verify_meta(t, &self.disk(t)?)?;
         }
+        let active_rev = s.m.rev;
         s.leases.retain(|k, l| {
-            if l.start.elapsed() >= Duration::from_secs(2) {
+            if l.start.elapsed() >= l.ttl || (l.ttl > Duration::from_secs(2) && l.rev != active_rev)
+            {
                 l.release(k);
                 false
             } else {
@@ -1661,6 +1624,12 @@ impl Catalog {
         Ok((s.leases.len(), base, enhanced))
     }
     pub fn acquire_endpoint(&self, r: Acquire, enhanced: bool) -> R<AcquireReply> {
+        self.acquire_online(r, enhanced, Duration::from_secs(2))
+    }
+    /// Only in-process requests can pin a longer reader. A revision change
+    /// invalidates extended pins immediately, even before the request returns.
+    pub fn acquire_online(&self, r: Acquire, enhanced: bool, ttl: Duration) -> R<AcquireReply> {
+        let ttl = ttl.min(Duration::from_secs(5));
         let mut s = self.lock()?;
         if s.m.active.as_ref() != Some(&r.gen) {
             return Err(Error::Stale);
@@ -1682,6 +1651,7 @@ impl Catalog {
             Lease {
                 seq,
                 start: Instant::now(),
+                ttl,
                 searched: false,
                 ranked: false,
                 rev,
@@ -1697,7 +1667,7 @@ impl Catalog {
             rev,
             gen: r.gen,
             seq: s.m.seq,
-            ttl_ms: 2000,
+            ttl_ms: ttl.as_millis() as u64,
         })
     }
     pub fn search_endpoint(

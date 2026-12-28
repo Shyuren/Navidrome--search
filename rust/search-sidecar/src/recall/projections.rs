@@ -5,7 +5,7 @@ use tantivy::store::StoreReader;
 
 pub(super) type Projections = HashMap<String, Box<[u8]>>;
 const MAX_KEYS: usize = 40_000;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Base {

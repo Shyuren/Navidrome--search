@@ -371,3 +371,18 @@ fn r2_replaced_current_triggers_refresh_without_polling() {
     assert_eq!(pending.index.lookup("Bravo"), None);
     assert_eq!(planner.snapshot().index.lookup("Bravo"), Some("Bravo"));
 }
+
+#[test]
+fn work_index_status_counts_and_failed_reload() {
+    let root = Temp::new();
+    root.kb("v","INSERT INTO work VALUES('1','Primary'),('2','Another');
+        INSERT INTO alias VALUES('1','work','norm','Shared'),('2','work','norm','Shared'),('2','work','norm','Other');");
+    let planner = root.planner();
+    let snapshot = planner.snapshot();
+    assert_eq!(snapshot.work_index_status(), ("loaded", 2, 3));
+    assert_eq!(snapshot.index.lookup("Shared"), None);
+    assert_eq!(snapshot.index.lookup("Other"), Some("Another"));
+    root.replace("CURRENT", "{}");
+    planner.refresh();
+    assert_eq!(planner.snapshot().work_index_status(), ("failed", 0, 0));
+}

@@ -1,3 +1,4 @@
+use crate::http::diagnostics::Event;
 mod json;
 mod recall;
 mod spec;
@@ -36,6 +37,15 @@ pub trait Backend: Send + Sync + 'static {
     fn libraries(&self) -> Option<Vec<i32>> {
         None
     }
+    fn instance(
+        &self,
+        _stamp: &ReadStamp,
+        _library: &str,
+        _key: &EntityRef,
+        _id: Option<&str>,
+    ) -> bool {
+        false
+    }
     fn ready(&self) -> bool;
     fn acquire(&self, budget: &Budget) -> Result<Self::Session, SearchError>;
     fn aliases(&self) -> Arc<AliasSnapshot>;
@@ -67,6 +77,7 @@ pub struct NativeHook<Source> {
     slots: Semaphore,
 }
 enum Stop {
+    Failed(Event),
     Fallback,
     Denied(Box<Response>),
     Unavailable,
@@ -94,7 +105,7 @@ impl<Source: Backend> NativeHook<Source> {
             libraries,
             enabled: if atomic_acl { vec![] } else { enabled },
             base: config.upstream.to_string().trim_end_matches('/').len(),
-            timeout: config.enhancement_timeout.min(Duration::from_millis(800)),
+            timeout: config.enhancement_timeout.min(Duration::from_secs(2)),
             workers: Arc::new(Semaphore::new(4)),
             optional: Arc::new(Semaphore::new(1)),
             slots: Semaphore::new(4),
@@ -121,6 +132,7 @@ impl<Source: Backend> NativeHook<Source> {
         spec: &NativeSpec,
         caller: Caller<'_>,
         committing: &mut bool,
+        stage: &mut Event,
     ) -> Result<Response, Stop> {
         if spec.start >= 64 || !self.source.ready() {
             return Err(Stop::Fallback);
@@ -132,7 +144,7 @@ impl<Source: Backend> NativeHook<Source> {
         libraries.sort();
         libraries.dedup();
         let single = allowed.len() == 1 && libraries == [allowed[0].to_string()];
-        let control = recall::Cancel(Budget::default());
+        let control = recall::Cancel(Budget::default().stage(caller.end.into_std(), Budget::HARD));
         let budget = &control.0;
         let recall::Recall {
             session,
@@ -160,19 +172,25 @@ impl<Source: Backend> NativeHook<Source> {
                     hits.iter().map(|candidate| candidate.hit.key.id.as_str()),
                 )
                 .ok_or(Stop::Fallback)?;
+            *stage = Event::native_503_decode;
             let (_, initial) = caller.get(&batch.uri).await?;
             let snapshot = stamp.clone();
             let approvals = records.clone();
             let ranker = session.clone();
-            let rank_budget = budget.clone();
+            let source = self.source.clone();
+            let rank_control = budget.clone();
+            let outer = caller.end.into_std();
             let request = spec.clone();
             let selected = batch.selected.clone();
             let (initial, verified, ranked, upstream, refs) = self
                 .work(move || {
                     let initial = entities(&initial, &selected).ok_or(Stop::Unavailable)?;
-                    let mut verified =
-                        Verified::new(&request, &snapshot, &approvals, single, &hits, &initial)
-                            .ok_or(Stop::Unavailable)?;
+                    let mut stage = Event::native_503_library;
+                    let mut verified = Verified::new(
+                        &request, &snapshot, &approvals, single, &hits, &initial, &*source,
+                        &mut stage,
+                    )
+                    .ok_or(Stop::Failed(stage))?;
                     let accepted = std::mem::take(&mut verified.accepted);
                     let refs = std::mem::take(&mut verified.refs);
                     let ranked = ranker.rank(
@@ -180,9 +198,11 @@ impl<Source: Backend> NativeHook<Source> {
                             stamp: snapshot,
                             accepted,
                         },
-                        &rank_budget,
+                        &rank_control.stage(outer, Budget::RANK),
                     )?;
-                    let ranked = verified.validate_rank(ranked).ok_or(Stop::Unavailable)?;
+                    let ranked = verified
+                        .validate_rank(ranked)
+                        .ok_or(Stop::Failed(Event::native_503_rank))?;
                     let upstream = request
                         .sort
                         .as_deref()
@@ -190,6 +210,7 @@ impl<Source: Backend> NativeHook<Source> {
                     Ok((initial, verified, ranked, upstream, refs))
                 })
                 .await?;
+            *stage = Event::native_503_second;
             let (headers, data) = caller.get(&batch.uri).await?;
             let rows = self
                 .work(move || {
@@ -213,10 +234,11 @@ impl<Source: Backend> NativeHook<Source> {
             (headers, rows, refs)
         };
         *committing = true;
+        *stage = Event::native_503_commit;
         let source = self.source.clone();
         let (start, end) = (spec.start, spec.end);
         let check = budget.clone();
-        let commit = Budget::default();
+        let commit = budget.stage(caller.end.into_std(), Budget::HARD);
         let deadline = caller.end.into_std().min(commit.hard_deadline());
         let total = rows.len();
         let proof = VerifiedRefs(stamp.clone(), refs.clone());
@@ -281,11 +303,30 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
             end,
         };
         let mut committing = false;
-        match tokio::time::timeout_at(end, self.enhance(&spec, caller, &mut committing)).await {
-            Err(_) if committing => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            Ok(Ok(response)) => response,
+        let mut stage = Event::native_503_recall;
+        match tokio::time::timeout_at(
+            end,
+            self.enhance(&spec, caller, &mut committing, &mut stage),
+        )
+        .await
+        {
+            Err(_) if committing => {
+                stage.record();
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+            Ok(Ok(response)) => {
+                Event::native_enhanced.record();
+                response
+            }
             Ok(Err(Stop::Denied(response))) => *response,
-            Ok(Err(Stop::Unavailable)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Ok(Err(Stop::Unavailable)) => {
+                stage.record();
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+            Ok(Err(Stop::Failed(event))) => {
+                event.record();
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
             Ok(Err(Stop::Cancelled)) => StatusCode::from_u16(499).unwrap().into_response(),
             _ => {
                 if let Some(query) = spec.fallback(&search.params) {
@@ -294,7 +335,12 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
                     };
                     *request.uri_mut() = uri
                 }
-                transport::fallback(&pool, request, search.deadline).await
+                Event::native_fallback.record();
+                let response = transport::fallback(&pool, request, search.deadline).await;
+                if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    Event::native_503_fallback.record();
+                }
+                response
             }
         }
     }
