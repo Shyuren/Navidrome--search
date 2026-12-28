@@ -1065,3 +1065,112 @@ fn poll_errors_never_request_inventory() {
         assert_eq!(src.1, 1);
     }
 }
+
+#[test]
+fn legacy_shadow_missing_beyond_first_page_upgrades_once() {
+    struct Tail {
+        source: Source,
+        passes: usize,
+        polls: usize,
+    }
+    impl sync::Source for Tail {
+        fn scan(&mut self, lower: Option<i64>) -> sync::Result<sync::Scan> {
+            let mut scan = self.source.scan(lower)?;
+            if let Some(lower) = lower {
+                self.polls += 1;
+                assert!(scan.rows[0].updated_at >= lower && scan.rows[499].updated_at < lower);
+                scan.authoritative_counts.song = 501;
+                scan.rows.retain(|r| r.updated_at >= lower);
+            } else {
+                self.passes += 1;
+            }
+            Ok(scan)
+        }
+        fn take_missing_rows(&mut self) -> sync::MissingRows {
+            sync::MissingRows::from([(
+                ("song".into(), "track0500".into()),
+                sync::MissingRow {
+                    libraries: vec!["1".into()],
+                    raw: serde_json::json!({"id":"track0500","missing":true}),
+                },
+            )])
+        }
+    }
+    let dir = Temp::new(115014);
+    let mut w = dir.open(true);
+    let mut source = Source::new(&w, 0);
+    let template = source.1.pop().unwrap();
+    source.1 = (0..500)
+        .map(|i| {
+            let mut r = template.clone();
+            r.doc.key.id = format!("track{i:04}");
+            r.updated_at = if i == 0 {
+                1_000_000_000_000
+            } else {
+                697_000_000_000
+            };
+            r
+        })
+        .collect();
+    // Seal the 288a37cd layout before publication so all digests cover legacy bytes.
+    let mut candidate = source.stage(&w, "legacy");
+    assert_eq!(
+        serde_json::to_value(&candidate.cp.proof).unwrap()["missing_counts"]["song"],
+        0
+    );
+    candidate.cp.proof.missing_counts = None;
+    candidate.sealed = w.save_json(&(&candidate.cp, &candidate.base)).unwrap();
+    w.publish_full(candidate, None).unwrap();
+    let old = w.active().unwrap().unwrap();
+    let bytes = fs::read(dir.0.join(&old.shadow_digest)).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for field in ["missing_counts", "missing_keys"] {
+        assert!(json["proof"].get(field).is_none());
+    }
+    drop(w);
+    let mut w = dir.open(false);
+    let ready = |w: &PublishAuthority, g: &str| {
+        let budget = Budget::default();
+        let lease = w.acquire(false, &budget).unwrap();
+        assert_eq!(lease.session().stamp().generation, g);
+    };
+    ready(&w, "legacy");
+    let cursor = |w: &PublishAuthority| {
+        w.current_checkpoint()
+            .unwrap()
+            .into_cursor(w, &policy(), &sync::Cancellation::default())
+            .unwrap()
+    };
+    let (cp, mut c) = cursor(&w);
+    assert_eq!(serde_json::to_vec(&cp).unwrap(), bytes);
+    let mut tail = Tail {
+        source,
+        passes: 0,
+        polls: 0,
+    };
+    assert!(matches!(
+        w.poll_incremental(&mut c, &mut tail, &policy(), 1),
+        Err(sync::Error::InventoryDue)
+    ));
+    ready(&w, "legacy");
+    let pair = sync::InventoryPair::read(&mut tail, &policy()).unwrap();
+    assert_eq!((tail.passes, tail.polls), (2, 1));
+    let candidate = w
+        .stage_owned("upgraded".into(), pair, &policy(), 1)
+        .unwrap();
+    ready(&w, "legacy");
+    w.publish_full(candidate, None).unwrap();
+    ready(&w, "upgraded");
+    let (cp, mut c) = cursor(&w);
+    assert_eq!(cp.proof.missing_counts.unwrap().song, 1);
+    let active = w.active().unwrap();
+    for now in 2..=3 {
+        assert!(w
+            .poll_incremental(&mut c, &mut tail, &policy(), now)
+            .unwrap()
+            .is_none());
+        assert_eq!(w.active().unwrap(), active);
+        ready(&w, "upgraded");
+    }
+    assert_eq!((tail.passes, tail.polls), (2, 3));
+}

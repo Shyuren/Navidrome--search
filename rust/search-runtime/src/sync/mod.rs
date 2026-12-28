@@ -140,10 +140,10 @@ pub struct Counts {
     pub artist: usize,
 }
 impl Counts {
-    fn is_zero(&self) -> bool {
-        self == &Self::default()
-    }
-    fn checked_add(&self, other: &Self) -> Result<Self> {
+    fn with_missing(&self, missing: Option<&Self>) -> Result<Self> {
+        let Some(other) = missing else {
+            return Ok(self.clone());
+        };
         Ok(Self {
             song: self.song.checked_add(other.song).ok_or(Error::Inventory)?,
             album: self
@@ -179,9 +179,9 @@ pub struct SourceProof {
     pub scope: Scope,
     pub counts: Counts,
     pub authoritative_counts: Counts,
-    /// Unique physical keys excluded by both inventory passes.
-    #[serde(default, skip_serializing_if = "Counts::is_zero")]
-    pub missing_counts: Counts,
+    /// Unique physical keys excluded by both inventory passes. Legacy shadows omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_counts: Option<Counts>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     missing_keys: MissingKeys,
     /// Opaque physical source scan evidence, independent of the public projection.
@@ -315,7 +315,7 @@ fn proof(
         scope,
         counts,
         authoritative_counts,
-        missing_counts: Counts::default(),
+        missing_counts: Some(Counts::default()),
         missing_keys: MissingKeys::new(),
         scan,
         inventory_digest,
@@ -399,7 +399,7 @@ impl InventoryPair {
             return Err(Error::Inventory);
         }
         let mut first = Inventory::from_scan(a, policy, &cancel)?;
-        let excluded = &mut first.proof.missing_counts;
+        let excluded = first.proof.missing_counts.get_or_insert_default();
         for ((kind, id), row) in missing {
             first
                 .proof

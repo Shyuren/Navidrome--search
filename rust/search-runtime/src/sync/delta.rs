@@ -123,7 +123,7 @@ impl Checkpoint {
         new.rows.sort_by(|a, b| a.identity.cmp(&b.identity));
         isolation::project(&mut new.rows, policy, true)?;
         let present = counts(&new.rows);
-        let expected = present.checked_add(&self.proof.missing_counts)?;
+        let expected = present.with_missing(self.proof.missing_counts.as_ref())?;
         // A new key can mask deletion of a visible or missing key even
         // when the physical total is unchanged. Confirm with both passes.
         if expected.song > total.song
@@ -133,6 +133,10 @@ impl Checkpoint {
             return Err(Error::InventoryDue);
         }
         if expected != total {
+            // Legacy shadows omitted exclusions. Only a double inventory can establish them.
+            if self.proof.missing_counts.is_none() {
+                return Err(Error::InventoryDue);
+            }
             return Err(Error::Inventory);
         }
         new.proof = proof(s.before, present, s.scan, &new.rows)?;
@@ -346,7 +350,7 @@ impl Checkpoint {
     fn physical_counts(&self) -> Result<Counts> {
         self.proof
             .authoritative_counts
-            .checked_add(&self.proof.missing_counts)
+            .with_missing(self.proof.missing_counts.as_ref())
     }
     pub(crate) fn progress_key(&self) -> Result<String> {
         digest(&(
