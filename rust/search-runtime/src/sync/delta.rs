@@ -60,6 +60,7 @@ impl Checkpoint {
         suspected: &mut BTreeSet<Identity>,
         cancel: &Cancellation,
     ) -> Result<Self> {
+        self.validate_missing()?;
         s.verify()?;
         if s.before != self.proof.scope {
             return Err(Error::Scope);
@@ -363,6 +364,7 @@ impl Checkpoint {
         ))
     }
     pub(crate) fn window(&self, policy: &Policy, cancel: &Cancellation) -> Result<Window> {
+        self.validate_missing()?;
         if self.frozen || self.disabled || !self.matches_policy(policy) {
             return Err(Error::Binding);
         }

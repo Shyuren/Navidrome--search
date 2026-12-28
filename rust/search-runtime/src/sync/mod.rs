@@ -467,6 +467,28 @@ pub struct Checkpoint {
     pub reason: String,
 }
 impl Checkpoint {
+    pub(crate) fn validate_missing(&self) -> Result<()> {
+        let mut actual = Counts::default();
+        for (kind, keys) in &self.proof.missing_keys {
+            match kind.as_str() {
+                "song" => actual.song = keys.len(),
+                "album" => actual.album = keys.len(),
+                "artist" => actual.artist = keys.len(),
+                _ => return Err(Error::Invalid),
+            }
+        }
+        match &self.proof.missing_counts {
+            Some(counts) if counts == &actual => Ok(()),
+            None if self.proof.missing_keys.is_empty() => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(crate) fn same_exclusions(&self, other: &Self) -> bool {
+        self.proof.missing_counts == other.proof.missing_counts
+            && self.proof.missing_keys == other.proof.missing_keys
+    }
+
     pub fn matches_policy(&self, policy: &Policy) -> bool {
         self.policy_version == policy.version
             && digest(policy).is_ok_and(|d| d == self.policy_digest)

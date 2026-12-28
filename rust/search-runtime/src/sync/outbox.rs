@@ -37,6 +37,7 @@ impl Outbox {
         exact: bool,
         mut phase: impl FnMut(&'static str),
     ) -> Result<Self> {
+        baseline.validate_missing()?;
         phase("open");
         let store = Self::connect(path)?;
         store.db.transaction(|| {
@@ -54,7 +55,10 @@ impl Outbox {
                 || store.overlay()?.is_some()
             {
                 let current = store.current()?;
-                if current.proof.scope != baseline.proof.scope || (exact && current != *baseline) {
+                if current.proof.scope != baseline.proof.scope
+                    || !current.same_exclusions(baseline)
+                    || (exact && current != *baseline)
+                {
                     return Err(Error::Conflict);
                 }
             }
@@ -112,6 +116,7 @@ impl Outbox {
             .map(|mut row| row.remove(0)))
     }
     fn apply_overlay(&self, mut cp: Checkpoint) -> Result<Checkpoint> {
+        cp.validate_missing()?;
         if let Some(body) = self.overlay()? {
             let (key, scan, checksum): (String, String, String) = parse(&body)?;
             if scan.is_empty() || key != cp.progress_key()? || checksum != digest(&(&key, &scan))? {
@@ -138,10 +143,20 @@ impl Outbox {
         })
     }
     fn replace(&self, cp: &Checkpoint) -> Result<()> {
+        cp.validate_missing()?;
         self.db.query("DELETE FROM scan_progress", &[])?;
         self.db
             .query("UPDATE checkpoint SET body=?", &[&json(cp)?])?;
         Ok(())
+    }
+    // Zero-event batches can advance private rows and watermarks without a
+    // new shadow. Only the last committed candidate can attest that change.
+    pub(crate) fn last_candidate(&self) -> Result<Checkpoint> {
+        parse(
+            &self.db.one(
+                "SELECT candidate FROM outbox WHERE state='done' ORDER BY rowid DESC LIMIT 1",
+            )?,
+        )
     }
     pub(crate) fn matches_shadow(&self, id: &str) -> Result<bool> {
         self.idle()?;
@@ -465,6 +480,7 @@ impl Outbox {
             return Err(Error::Conflict);
         }
         let mut cp: Checkpoint = parse(&r[2])?;
+        cp.validate_missing()?;
         cp.position = old.position.clone();
         let cancel = Cancellation::default();
         cp.index(&cancel)?;

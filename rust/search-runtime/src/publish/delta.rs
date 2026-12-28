@@ -35,9 +35,15 @@ impl PublishAuthority {
         let live = if checked(out.matches_shadow(&m.shadow_digest))? {
             checked(out.reuse(cp))?
         } else {
+            checked(cp.validate_missing())?;
             let live = checked(out.current())?;
             ensure(
                 live.proof.scope == cp.proof.scope
+                    && live.same_exclusions(&cp)
+                    && live.position == cp.position
+                    && live.binding == cp.binding
+                    && live.deletion_epoch == cp.deletion_epoch
+                    && live.policy_version == cp.policy_version
                     && docs(&live).eq(docs(&cp))
                     && live.policy_digest == cp.policy_digest,
             )?;
@@ -51,6 +57,15 @@ impl PublishAuthority {
                 };
                 ensure(hidden(&live) == hidden(&cp))?;
             }
+            // Scan progress and freeze state are maintained by the Outbox.
+            let matches = |mut evidence: Checkpoint| {
+                evidence.proof.scan.clone_from(&live.proof.scan);
+                evidence.frozen = live.frozen;
+                evidence.disabled = live.disabled;
+                evidence.reason.clone_from(&live.reason);
+                evidence == live
+            };
+            ensure(matches(cp) || matches(checked(out.last_candidate())?))?;
             live
         };
         ensure(!live.disabled || live.frozen)?;
@@ -243,7 +258,12 @@ impl sync::Coordinator for Adapter<'_> {
             let stage = self.1.as_ref().ok_or(Invalid)?;
             if readback || stamp(cp)? == m.stamp {
                 self.0.validate(cp)?;
-                ensure(stamp(cp)? == m.stamp && docs(cp).eq(docs(&self.0.shadow(&m)?)))?;
+                let shadow = self.0.shadow(&m)?;
+                ensure(
+                    stamp(cp)? == m.stamp
+                        && cp.same_exclusions(&shadow)
+                        && docs(cp).eq(docs(&shadow)),
+                )?;
                 self.0.evidence(&m)?;
             } else {
                 self.0.retry(stage)?;

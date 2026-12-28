@@ -1360,3 +1360,100 @@ fn legacy_unknown_counts_preserve_first_incremental_403_and_freeze() {
         assert!(out.fenced(&row.identity).unwrap());
     }
 }
+
+#[test]
+fn restart_rejects_outbox_exclusion_corruption_before_poll() {
+    struct WithMissing(Source);
+    impl sync::Source for WithMissing {
+        fn scan(&mut self, lower: Option<i64>) -> sync::Result<sync::Scan> {
+            let mut scan = self.0.scan(lower)?;
+            if lower.is_some() {
+                scan.authoritative_counts.song += 1;
+            }
+            Ok(scan)
+        }
+        fn take_missing_rows(&mut self) -> sync::MissingRows {
+            sync::MissingRows::from([(
+                ("song".into(), "absent".into()),
+                sync::MissingRow {
+                    libraries: vec!["1".into()],
+                    raw: serde_json::json!({"id":"absent","missing":true}),
+                },
+            )])
+        }
+    }
+    for case in 0..4 {
+        let dir = Temp::new(117000 + case);
+        let mut w = dir.open(true);
+        let mut source = WithMissing(Source::new(&w, 0));
+        source.0 .1[0].updated_at = 1_000_000_000_000;
+        let pair = sync::InventoryPair::read(&mut source, &policy()).unwrap();
+        let candidate = w.stage_owned("r7".into(), pair, &policy(), 0).unwrap();
+        w.publish_full(candidate, None).unwrap();
+        let cp = w.checkpoint().unwrap();
+        assert_eq!(cp.proof.counts.song, 2);
+        assert_eq!(cp.proof.missing_counts.as_ref().unwrap().song, 1);
+        drop(w);
+        let path = dir.0.join(format!("outbox-{}", hash(b"r7")));
+        let db = sync::SealedDb::open(&path, false).unwrap();
+        let original = db
+            .query("SELECT body FROM checkpoint", &[])
+            .unwrap()
+            .remove(0)
+            .remove(0);
+        let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let proof = &mut value["proof"];
+        match case {
+            0 => proof["missing_counts"]["song"] = 0.into(),
+            1 => proof["missing_keys"] = serde_json::json!({}),
+            2 => proof["missing_keys"] = serde_json::json!({"song":{"other":["1"]}}),
+            _ => {
+                proof.as_object_mut().unwrap().remove("missing_keys");
+                proof.as_object_mut().unwrap().remove("missing_counts");
+            }
+        }
+        let corrupt: Checkpoint = serde_json::from_value(value).unwrap();
+        let body = serde_json::to_string(&corrupt).unwrap();
+        if case == 0 {
+            assert_eq!(body.len(), original.len());
+            assert_eq!(
+                body.bytes()
+                    .zip(original.bytes())
+                    .filter(|(a, b)| a != b)
+                    .count(),
+                1
+            );
+        }
+        if case < 2 {
+            assert!(Outbox::open(":memory:".as_ref(), &corrupt).is_err());
+            assert!(corrupt.window(&policy(), &Default::default()).is_err());
+        }
+        db.query("UPDATE checkpoint SET body=?", &[&body]).unwrap();
+        drop(db);
+        assert_eq!(source.0 .1.pop().unwrap().doc.key.id, "gone");
+        assert_eq!(
+            sync::Source::scan(&mut source, Some(0))
+                .unwrap()
+                .authoritative_counts
+                .song,
+            2
+        );
+        assert!(Outbox::open(&path, &cp).is_err());
+        for name in ["control", "index"] {
+            File::open(dir.0.join(name)).unwrap().lock().unwrap();
+        }
+        assert!(PublishAuthority::open(
+            &dir.0,
+            journal::Source {
+                key: "api",
+                url: "local",
+                user: "test",
+                index: "disk",
+            },
+            &hash(b"schema"),
+            false,
+            |s| s.libraries == BTreeSet::from(["1".into()])
+        )
+        .is_err());
+    }
+}
