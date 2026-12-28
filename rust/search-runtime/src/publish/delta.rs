@@ -451,7 +451,7 @@ impl PublishAuthority {
         }
 
         let out = Outbox::existing(&c.path)?;
-        let scan = source.scan(Some(c.window.lower));
+        let scan = source.scan_incremental(c.window.lower, &c.window.missing_keys);
         cancel.check()?;
         self.check_cursor(c)?;
         if let Ok(s) = &scan {

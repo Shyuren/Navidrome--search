@@ -187,6 +187,7 @@ pub(super) struct Upstream {
     full: bool,
     created: Option<i64>,
     missing: sync::MissingRows,
+    known: std::sync::Arc<sync::MissingKeys>,
     binding: Binding,
     pool: Pool,
     url: String,
@@ -225,6 +226,7 @@ impl Upstream {
             full: false,
             created: None,
             missing: Default::default(),
+            known: Default::default(),
             token: None,
             libraries: Default::default(),
         }
@@ -353,6 +355,16 @@ impl Source for Upstream {
     fn scan(&mut self, lower: Option<i64>) -> Result<Scan> {
         self.scan_with(lower, None)
     }
+    fn scan_incremental(
+        &mut self,
+        lower: i64,
+        known: &std::sync::Arc<sync::MissingKeys>,
+    ) -> Result<Scan> {
+        self.known = known.clone();
+        let result = self.scan(Some(lower));
+        self.known = Default::default();
+        result
+    }
     fn compare(&mut self, m: &mut sync::Matches<'_>) -> Result<Scan> {
         self.scan_with(None, Some(m))
     }
@@ -414,10 +426,14 @@ impl Upstream {
                     return Err(Error::Isolation("binding.identity", "inventory"));
                 }
             }
-            if !self.missing.is_empty() {
-                if lower.is_some() {
+            if lower.is_some() {
+                // Partial pages retain physical totals, including unseen missing keys.
+                if self.missing.iter().any(|((kind, id), row)| {
+                    self.known.get(kind).and_then(|keys| keys.get(id)) != Some(&row.libraries)
+                }) {
                     return Err(Error::InventoryDue);
                 }
+            } else if !self.missing.is_empty() {
                 scan.scan = hash(
                     serde_json::to_vec(&(&scan.scan, self.missing.keys().collect::<Vec<_>>()))
                         .map_err(|_| Error::Invalid)?
@@ -677,6 +693,12 @@ impl Api for &mut Upstream {
                             raw: row.clone(),
                         },
                     );
+                } else if self
+                    .known
+                    .get(endpoint)
+                    .is_some_and(|keys| keys.contains_key(id))
+                {
+                    return Err(Error::InventoryDue);
                 }
                 Ok(projected)
             })

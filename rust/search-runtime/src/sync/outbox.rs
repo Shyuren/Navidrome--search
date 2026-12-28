@@ -261,7 +261,9 @@ impl Outbox {
         }
         let cancel = source.cancellation();
         self.stage(old, policy, &cancel, |scan, removed| {
-            let s = scan_result.unwrap_or_else(|| source.scan(Some(old.lower()?)))?;
+            let s = scan_result.unwrap_or_else(|| {
+                source.scan_incremental(old.lower()?, &Arc::new(old.proof.missing_keys.clone()))
+            })?;
             *scan = s.scan.clone();
             let mut suspected = BTreeSet::new();
             let result = old

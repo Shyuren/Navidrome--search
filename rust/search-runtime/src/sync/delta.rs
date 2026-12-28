@@ -123,13 +123,24 @@ impl Checkpoint {
         new.rows.sort_by(|a, b| a.identity.cmp(&b.identity));
         isolation::project(&mut new.rows, policy, true)?;
         let present = counts(&new.rows);
-        if present.checked_add(&self.proof.missing_counts)? != total {
+        let expected = present.checked_add(&self.proof.missing_counts)?;
+        // A visible addition can replace a missing key outside the page
+        // without changing the physical total.
+        let missing = &self.proof.missing_counts;
+        if (missing.song > 0 && expected.song > total.song)
+            || (missing.album > 0 && expected.album > total.album)
+            || (missing.artist > 0 && expected.artist > total.artist)
+        {
+            return Err(Error::InventoryDue);
+        }
+        if expected != total {
             return Err(Error::Inventory);
         }
         new.proof = proof(s.before, present, s.scan, &new.rows)?;
         new.proof
             .missing_counts
             .clone_from(&self.proof.missing_counts);
+        new.proof.missing_keys.clone_from(&self.proof.missing_keys);
         Ok(new)
     }
     pub(super) fn lower(&self) -> Result<i64> {
@@ -323,6 +334,7 @@ pub(crate) struct Window {
     pub scope: Scope,
     pub lower: i64,
     physical_counts: Counts,
+    pub missing_keys: Arc<MissingKeys>,
     policy: String,
     pub last_full: i64,
     pub scan: String,
@@ -377,6 +389,7 @@ impl Checkpoint {
             lower,
             scope: self.proof.scope.clone(),
             physical_counts: self.physical_counts()?,
+            missing_keys: Arc::new(self.proof.missing_keys.clone()),
             policy: self.policy_digest.clone(),
             last_full: self.last_full_inventory_at,
             scan: self.proof.scan.clone(),

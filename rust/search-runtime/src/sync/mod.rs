@@ -182,6 +182,8 @@ pub struct SourceProof {
     /// Unique physical keys excluded by both inventory passes.
     #[serde(default, skip_serializing_if = "Counts::is_zero")]
     pub missing_counts: Counts,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    missing_keys: MissingKeys,
     /// Opaque physical source scan evidence, independent of the public projection.
     pub scan: String,
     pub inventory_digest: String,
@@ -202,6 +204,8 @@ pub struct MissingRow {
     pub libraries: Vec<String>,
     pub raw: serde_json::Value,
 }
+/// Physical kind and id mapped to the complete, ordered library membership.
+pub type MissingKeys = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 pub type MissingRows = BTreeMap<(String, String), MissingRow>;
 
 #[derive(Clone, Debug, Default)]
@@ -225,6 +229,9 @@ pub trait Source {
         Cancellation::default()
     }
     fn scan(&mut self, lower_ns: Option<i64>) -> Result<Scan>;
+    fn scan_incremental(&mut self, lower: i64, _known: &Arc<MissingKeys>) -> Result<Scan> {
+        self.scan(Some(lower))
+    }
     fn compare(&mut self, matched: &mut Matches<'_>) -> Result<Scan> {
         let mut scan = self.scan(None)?;
         for row in scan.rows.drain(..) {
@@ -309,6 +316,7 @@ fn proof(
         counts,
         authoritative_counts,
         missing_counts: Counts::default(),
+        missing_keys: MissingKeys::new(),
         scan,
         inventory_digest,
     })
@@ -392,7 +400,13 @@ impl InventoryPair {
         }
         let mut first = Inventory::from_scan(a, policy, &cancel)?;
         let excluded = &mut first.proof.missing_counts;
-        for (kind, _) in missing.keys() {
+        for ((kind, id), row) in missing {
+            first
+                .proof
+                .missing_keys
+                .entry(kind.clone())
+                .or_default()
+                .insert(id, row.libraries);
             match kind.as_str() {
                 "song" => excluded.song += 1,
                 "album" => excluded.album += 1,

@@ -249,11 +249,22 @@ impl Upstream {
                     self.cancel.check()?;
                     cursor = id;
                     let updated = sync::timestamp(&stamp)?;
-                    if lower.is_some_and(|min| updated < min) {
-                        continue;
-                    }
                     let data: serde_json::Value =
                         serde_json::from_str(&extra).map_err(|_| Error::Invalid)?;
+                    let entity = if kind == Kind::Song { "song" } else { table };
+                    let absent = super::missing(&data)?;
+                    if !absent {
+                        if self
+                            .known
+                            .get(entity)
+                            .is_some_and(|keys| keys.contains_key(&cursor))
+                        {
+                            return Err(Error::InventoryDue);
+                        }
+                        if lower.is_some_and(|min| updated < min) {
+                            continue;
+                        }
+                    }
                     let libraries = if kind == Kind::Artist && linked {
                         db.prepare_cached("SELECT library_id FROM library_artist WHERE artist_id=? ORDER BY library_id").map_err(storage)?.query_map([&cursor],|row|row.get::<_,i32>(0)).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?
                     } else {
@@ -262,7 +273,7 @@ impl Upstream {
                     if libraries.is_empty() {
                         return Err(Error::Scope);
                     }
-                    if super::missing(&data)? {
+                    if absent {
                         for library in &libraries {
                             let row = record(
                                 kind,
@@ -277,13 +288,14 @@ impl Upstream {
                                 .validate_missing(&self.binding.source_key, row)?;
                         }
                         self.missing.insert(
-                            (
-                                if kind == Kind::Song { "song" } else { table }.to_owned(),
-                                cursor.clone(),
-                            ),
+                            (entity.to_owned(), cursor.clone()),
                             sync::MissingRow {
                                 libraries: libraries.iter().map(i32::to_string).collect(),
-                                raw: raw_row(&db, table, &cursor)?,
+                                raw: if lower.is_none() {
+                                    raw_row(&db, table, &cursor)?
+                                } else {
+                                    serde_json::Value::Null
+                                },
                             },
                         );
                         continue;
@@ -316,6 +328,12 @@ impl Upstream {
             }
         }
         check()?;
+        // WAL enumerates every physical key, even outside the lookback.
+        if lower.is_some()
+            && self.missing.len() != self.known.values().map(|keys| keys.len()).sum::<usize>()
+        {
+            return Err(Error::InventoryDue);
+        }
         Ok(Scan {
             before: scope.clone(),
             after: scope,
