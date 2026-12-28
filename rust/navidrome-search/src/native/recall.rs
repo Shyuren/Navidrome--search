@@ -121,7 +121,8 @@ impl<Source: Backend> NativeHook<Source> {
                 if stamp.alias_version != aliases.alias_version || Instant::now() >= end {
                     break;
                 }
-                let Ok(part) = session.search(spec.plan(&libraries, term.clone()), &child) else {
+                let Ok(mut part) = session.search(spec.plan(&libraries, term.clone()), &child)
+                else {
                     break;
                 };
                 if Instant::now() >= end
@@ -131,12 +132,10 @@ impl<Source: Backend> NativeHook<Source> {
                     break;
                 }
                 crate::http::diagnostics::recall(&part);
-                if !part.cut.contains(&Cut::Hard)
-                    && !part.hits.is_empty()
-                    && session.check(&[]).is_ok()
-                {
-                    let _ = send.send(part);
+                if part.cut.contains(&Cut::Hard) || session.check(&[]).is_err() {
+                    part.hits.clear();
                 }
+                let _ = send.send(part);
             }
         });
         let _ = timeout_at(end.into(), task).await;
@@ -178,8 +177,7 @@ impl<Source: Backend> NativeHook<Source> {
             return Err(Stop::Unavailable);
         }
         crate::http::diagnostics::recall(&set);
-        parts.retain(|part| part.stamp == set.stamp);
-        let truncated = !set.cut.is_empty() || parts.iter().any(|part| !part.cut.is_empty());
+        let truncated = truncated(&set, &mut parts);
         let hits = set
             .hits
             .into_iter()
@@ -197,4 +195,9 @@ impl<Source: Backend> NativeHook<Source> {
             aliases,
         })
     }
+}
+
+pub(super) fn truncated(set: &CandidateSet, parts: &mut Vec<CandidateSet>) -> bool {
+    parts.retain(|part| part.stamp == set.stamp);
+    !set.cut.is_empty() || parts.iter().any(|part| !part.cut.is_empty())
 }

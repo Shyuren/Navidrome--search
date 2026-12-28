@@ -19,6 +19,7 @@ use search_runtime::{
     knowledge::aliases::AliasSnapshot, Budget, EntityRef, Kind, ReadStamp, SearchError,
     SearchSession, VerifiedHits,
 };
+pub(crate) use spec::query;
 pub use spec::NativeSpec;
 use std::{
     sync::Arc,
@@ -29,6 +30,23 @@ use transport::{render, Caller};
 pub use verify::Approval;
 use verify::{entities, Verified};
 
+impl crate::http::NativeScope {
+    async fn resolve(self, caller: &Caller<'_>) -> Result<Vec<i32>, Stop> {
+        match self {
+            Self::Verified(ids) => Ok(ids),
+            Self::Upstream => {
+                let (_, body) = caller
+                    .get("/rest/getMusicFolders.view?f=json&v=1.16.1&c=navidrome-search")
+                    .await
+                    .map_err(|e| match e {
+                        Stop::Denied(_) => e,
+                        _ => Stop::Unavailable,
+                    })?;
+                crate::subsonic::caller_libraries(&body).ok_or(Stop::Unavailable)
+            }
+        }
+    }
+}
 pub trait Backend: Send + Sync + 'static {
     type Session: SearchSession + Send + Sync + 'static;
     type CommitGuard<'guard>: Send + 'static
@@ -131,7 +149,7 @@ impl<Source: Backend> NativeHook<Source> {
         &self,
         spec: &NativeSpec,
         caller: Caller<'_>,
-        caller_libraries: &[i32],
+        scope: crate::http::NativeScope,
         committing: &mut bool,
         stage: &mut Event,
     ) -> Result<Response, Stop> {
@@ -144,9 +162,8 @@ impl<Source: Backend> NativeHook<Source> {
         let mut libraries = spec.libraries(allowed).ok_or(Stop::Fallback)?;
         libraries.sort();
         libraries.dedup();
-        let single = allowed.len() == 1
+        let infer = allowed.len() == 1
             && self.libraries == allowed
-            && (caller_libraries.is_empty() || caller_libraries == allowed)
             && libraries == [allowed[0].to_string()];
         let control = recall::Cancel(Budget::default().stage(caller.end.into_std(), Budget::HARD));
         let budget = &control.0;
@@ -178,6 +195,42 @@ impl<Source: Backend> NativeHook<Source> {
                 .ok_or(Stop::Fallback)?;
             *stage = Event::native_503_decode;
             let (_, initial) = caller.get(&batch.uri).await?;
+            let selected = batch.selected.clone();
+            let initial = self
+                .work(move || entities(&initial, &selected).ok_or(Stop::Unavailable))
+                .await?;
+            let inferred = if infer && initial.iter().any(verify::missing_library) {
+                // Standalone hooks without a scope provider cannot authorize
+                // hydration. Discard the batch and issue a fresh text search
+                // only if the local instance binding is otherwise sound.
+                if matches!(&scope, crate::http::NativeScope::Verified(ids) if ids.is_empty()) {
+                    for row in initial.iter().filter(|row| verify::missing_library(row)) {
+                        let id = row
+                            .get("id")
+                            .and_then(json::Value::text)
+                            .ok_or(Stop::Unavailable)?;
+                        let hit = &hits
+                            .iter()
+                            .find(|c| c.hit.key.id == id)
+                            .ok_or(Stop::Unavailable)?
+                            .hit;
+                        if hit.key.kind != Kind::Artist
+                            && !self.source.instance(&stamp, &hit.library, &hit.key, None)
+                        {
+                            return Err(Stop::Failed(Event::native_503_library));
+                        }
+                    }
+                    return Err(Stop::Fallback);
+                }
+                *stage = Event::native_503_library;
+                let ids = scope.resolve(&caller).await?;
+                if ids != allowed {
+                    return Err(Stop::Failed(Event::native_503_library));
+                }
+                Some(ids[0].to_string())
+            } else {
+                None
+            };
             let snapshot = stamp.clone();
             let approvals = records.clone();
             let ranker = session.clone();
@@ -185,13 +238,17 @@ impl<Source: Backend> NativeHook<Source> {
             let rank_control = budget.clone();
             let outer = caller.end.into_std();
             let request = spec.clone();
-            let selected = batch.selected.clone();
             let (initial, verified, ranked, upstream, refs) = self
                 .work(move || {
-                    let initial = entities(&initial, &selected).ok_or(Stop::Unavailable)?;
                     let mut stage = Event::native_503_library;
                     let mut verified = Verified::new(
-                        &request, &snapshot, &approvals, single, &hits, &initial, &*source,
+                        &request,
+                        &snapshot,
+                        &approvals,
+                        inferred.as_deref(),
+                        &hits,
+                        &initial,
+                        &*source,
                         &mut stage,
                     )
                     .ok_or(Stop::Failed(stage))?;
@@ -313,14 +370,18 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
             self.enhance(
                 &spec,
                 caller,
-                &search.libraries,
+                request
+                    .extensions()
+                    .get::<crate::http::NativeScope>()
+                    .cloned()
+                    .unwrap_or(crate::http::NativeScope::Verified(search.libraries)),
                 &mut committing,
                 &mut stage,
             ),
         )
         .await
         {
-            Err(_) if committing => {
+            Err(_) if committing || matches!(stage, Event::native_503_library) => {
                 stage.record();
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             }

@@ -627,3 +627,76 @@ async fn soft_extension_short_page_uses_native_fallback() {
     assert!(body(response).await.contains("fallback"));
     assert_eq!(h.seen.lock().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn unscoped_hook_discards_hydration_before_text_fallback() {
+    let h = Harness::new(Fake::default(), vec![1]).await;
+    h.push(reply(200, r#"[{"id":"a","title":"private"}]"#));
+    h.push(reply(200, "[]"));
+    let response = single_index_request(&h, vec![1], vec![], Kind::Song, "q=test").await;
+    assert_eq!(body(response).await, "[]");
+    let log = h.seen.lock().unwrap();
+    assert!(log[0].0.contains("id=a"));
+    assert_eq!(log[1].0, "/api/song?q=test");
+}
+
+#[tokio::test]
+async fn http_hydration_requires_complete_caller_scope() {
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+    let h = Harness::new(Fake::default(), vec![1]).await;
+    let hook = NativeHook::new(
+        Arc::new(SingleIndex),
+        &h.config,
+        vec![1],
+        vec![Kind::Song],
+        false,
+    );
+    let app = crate::http::router(h.config.clone(), hook).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Client::builder(TokioExecutor::new()).build_http::<Body>();
+    let row = r#"[{"id":"a","title":"test"}]"#;
+    for (ids, status) in [
+        (vec![1, 2], 503),
+        (vec![], 503),
+        (vec![2], 503),
+        (vec![1], 200),
+    ] {
+        h.push(reply(200, row));
+        let folders: Vec<_> = ids
+            .into_iter()
+            .map(|id| serde_json::json!({"id":id}))
+            .collect();
+        h.push(reply(200,serde_json::json!({"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":folders}}}).to_string()));
+        if status == 200 {
+            h.push(reply(200, row))
+        }
+        let r = Request::get(format!("http://{address}/api/song?q=test&library_id=1"))
+            .header("x-nd-authorization", "Bearer caller")
+            .body(Body::empty())
+            .unwrap();
+        let response = client.request(r).await.unwrap();
+        assert_eq!(response.status(), status);
+        let log = std::mem::take(&mut *h.seen.lock().unwrap());
+        assert!(log[1].0.starts_with("/rest/getMusicFolders.view?"));
+        assert_eq!(log[1].1["x-nd-authorization"], "Bearer caller");
+    }
+    server.abort();
+}
+
+#[test]
+fn native_truncation_includes_empty_extensions() {
+    let set = |cut| CandidateSet {
+        stamp: stamp(),
+        hits: vec![],
+        cut,
+    };
+    for cut in [Cut::Hard, Cut::Soft, Cut::Forms] {
+        assert!(recall::truncated(
+            &set(vec![]),
+            &mut vec![set(vec![cut]), set(vec![])]
+        ));
+        assert!(recall::truncated(&set(vec![cut]), &mut vec![set(vec![])]));
+    }
+}

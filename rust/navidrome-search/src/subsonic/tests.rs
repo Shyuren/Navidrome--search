@@ -1259,3 +1259,174 @@ async fn narrow_wan_empty_commit_follows_slow_final_authorization() {
     assert!(body(response).await.contains("searchResult3"));
     server.abort();
 }
+
+#[derive(Clone)]
+struct MergeRuntime {
+    stamp: ReadStamp,
+    main: Option<Cut>,
+    extra: Option<Cut>,
+}
+impl Runtime for MergeRuntime {
+    type Session = Self;
+    type Guard = ();
+    fn current(&self) -> (ReadStamp, RoutingEpoch) {
+        (self.stamp(), RoutingEpoch(1))
+    }
+    fn acquire(&self, _: &Budget) -> Result<Self, SearchError> {
+        Ok(self.clone())
+    }
+    fn instance(&self, _: &ReadStamp, _: &str, _: &EntityRef, _: Option<&str>) -> bool {
+        true
+    }
+    fn guard(&self, _: &ReadStamp, _: RoutingEpoch, _: &[EntityRef]) -> Option<()> {
+        Some(())
+    }
+    fn approval(&self, _: &ReadStamp, _: &str, _: &EntityRef) -> Option<Approval> {
+        None
+    }
+}
+impl SearchSession for MergeRuntime {
+    fn stamp(&self) -> ReadStamp {
+        self.stamp.clone()
+    }
+    fn search(&self, p: SearchPlan, _: &Budget) -> Result<CandidateSet, SearchError> {
+        let mut set = CandidateSet {
+            stamp: self.stamp(),
+            hits: vec![],
+            cut: vec![],
+        };
+        if p.q != "gundamAB" {
+            set.cut.extend(self.extra);
+            if self.extra.is_none() && p.kinds == [Song] {
+                let mut hit = candidate(Song, 99999).hit;
+                hit.evidence = serde_json::from_str(
+                    r#"[{"lane":"work_kb","role":"title","start":0,"end":1,"confidence":1}]"#,
+                )
+                .unwrap();
+                set.hits.push(hit);
+            }
+        } else if self.main == Some(Cut::Quota) && p.kinds.len() == 1 {
+            if p.kinds == [Song] {
+                let evidence: Vec<_> = serde_json::from_str(
+                    r#"[{"lane":"typo","role":"title","start":0,"end":1,"confidence":1}]"#,
+                )
+                .unwrap();
+                for i in 0..p.limit {
+                    let mut hit = candidate(Song, i).hit;
+                    hit.evidence = evidence.clone();
+                    set.hits.push(hit);
+                }
+            }
+        } else {
+            set.cut.extend(self.main);
+            set.hits.push(candidate(Song, 0).hit);
+        }
+        Ok(set)
+    }
+    fn rank(&self, _: VerifiedHits, _: &Budget) -> Result<RankedSet, SearchError> {
+        unreachable!()
+    }
+    fn check(&self, _: &[EntityRef]) -> Result<(), SearchError> {
+        Ok(())
+    }
+}
+fn merged_page(main: Option<Cut>, extra: Option<Cut>, offset: usize) -> Flow<Vec<String>> {
+    let base = hook(Fixture::default());
+    let h = Hook::new(
+        MergeRuntime {
+            stamp: base.runtime.current().0,
+            main,
+            extra,
+        },
+        base.expander,
+        base.config,
+    );
+    let mut s = spec();
+    s.query = "gundamAB".into();
+    s.pages[0].count = 1;
+    s.pages[0].offset = offset;
+    if main == Some(Cut::Quota) {
+        s.pages.push(Page {
+            kind: Album,
+            count: 1,
+            offset: 0,
+        });
+    }
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)?;
+    let catalog = h.recall(&s, &scope, true, Instant::now() + Duration::from_secs(2))?;
+    Ok(catalog
+        .plan(&s, 64)?
+        .items
+        .into_iter()
+        .map(|c| c.hit.key.id.clone())
+        .collect())
+}
+#[test]
+fn empty_extension_cut_blocks_short_page() {
+    for cut in [Cut::Hard, Cut::Soft] {
+        assert!(matches!(merged_page(None, Some(cut), 1), Err(Unavailable)));
+        assert!(merged_page(None, Some(cut), 0).is_ok());
+    }
+}
+#[test]
+fn primary_cut_survives_extension_hits() {
+    for cut in [Cut::Forms, Cut::Soft] {
+        assert!(matches!(merged_page(Some(cut), None, 2), Err(Unavailable)));
+        assert!(merged_page(Some(cut), None, 1).is_ok());
+    }
+}
+#[test]
+fn quota_song_window_ranks_extension_before_typo() {
+    assert_eq!(
+        merged_page(Some(Cut::Quota), None, 0).ok().unwrap()[0],
+        "99999"
+    );
+}
+
+struct SlowCommit;
+impl crate::http::Control for SlowCommit {
+    type Lease = CommitProof;
+    fn acquire(&self) -> Option<CommitProof> {
+        Some(CommitProof::default())
+    }
+    fn bind(&self, lease: &CommitProof, request: &mut Request) {
+        request.extensions_mut().insert(lease.clone());
+    }
+    async fn commit(&self, lease: CommitProof) -> bool {
+        assert!(lease.0.get().unwrap().deadline.unwrap() > Instant::now());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        true
+    }
+}
+async fn delayed_commit(empty: bool) {
+    let (config, upstream) = serve(Router::new().fallback(move |_: Request| async move {
+        if empty {
+            r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[]}}}"#
+        } else {
+            FOLDERS
+        }
+    }))
+    .await;
+    let mut h = hook(Fixture::default());
+    h.config.wan = true;
+    let app = crate::http::managed_router(config, h, SlowCommit).unwrap();
+    let (edge, server) = serve(app).await;
+    let response = send(
+        &Pool::new(edge).unwrap(),
+        Method::GET,
+        "/rest/search3?query=test&songCount=1&f=json",
+        "",
+    )
+    .await;
+    assert_eq!(response.status(), 503);
+    server.abort();
+    upstream.abort();
+}
+#[tokio::test]
+async fn wan_outer_commit_shares_local_window() {
+    delayed_commit(false).await
+}
+#[tokio::test]
+async fn empty_scope_has_same_commit_window() {
+    delayed_commit(true).await
+}

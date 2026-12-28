@@ -10,7 +10,7 @@ use axum::{
 };
 pub use pool::{healthy, strip_entity, Pool};
 use std::{future::Future, sync::Arc, time::Duration};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{timeout_at, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Endpoint {
@@ -20,6 +20,13 @@ pub enum Endpoint {
     Song,
     Album,
     Artist,
+}
+// Resolve with the original caller credentials only when a row needs inference.
+// Explicit library rows need no additional WAN round trip.
+#[derive(Clone)]
+pub(crate) enum NativeScope {
+    Upstream,
+    Verified(Vec<i32>),
 }
 pub struct Search {
     pub endpoint: Endpoint,
@@ -178,10 +185,21 @@ pub(crate) fn pooled(
                         return failure(503);
                     };
                     control.bind(&lease, &mut request);
+                    let proof = request
+                        .extensions()
+                        .get::<crate::subsonic::CommitProof>()
+                        .cloned();
                     let response = dispatch(request, &path, pool, &*hook).await;
-                    if !timeout(Duration::from_millis(300), control.commit(lease))
-                        .await
-                        .unwrap_or(false)
+                    let deadline = proof
+                        .as_ref()
+                        .and_then(|p| p.0.get()?.deadline)
+                        .map(Instant::from_std)
+                        .unwrap_or_else(|| Instant::now() + Duration::from_millis(300));
+                    if Instant::now() >= deadline
+                        || !timeout_at(deadline, control.commit(lease))
+                            .await
+                            .unwrap_or(false)
+                        || Instant::now() >= deadline
                     {
                         diagnostics::Event::outer_503_commit.record();
                         return failure(503);
@@ -205,7 +223,8 @@ async fn dispatch(
     let search = if let Some(endpoint) = native(path.strip_suffix('/').unwrap_or(path))
         .filter(|_| request.method() == Method::GET && config.native != Mode::Passthrough)
     {
-        match classify::native_params(&request, endpoint, config.native) {
+        request.extensions_mut().insert(NativeScope::Upstream);
+        match classify::native_params(&mut request, endpoint, config.native) {
             Ok(input) => input,
             Err(code) => return failure(code),
         }

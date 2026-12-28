@@ -231,12 +231,17 @@ struct Ticket {
     peer: OnceLock<Peer>,
 }
 struct Submission {
+    deadline: Option<std::time::Instant>,
     source: Source,
     route: Arc<RouteSnapshot>,
     stamp: ReadStamp,
     refs: Vec<InstanceRef>,
 }
 impl Submission {
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|end| std::time::Instant::now() >= end)
+    }
     fn commit(&self, send: impl FnOnce() -> io::Result<()>) -> bool {
         let Ok(lease) = self.source.lease() else {
             return false;
@@ -248,7 +253,13 @@ impl Submission {
                     Arc::ptr_eq(&self.route, &self.source.route())
                         && self.source.aliases.snapshot().alias_version == self.stamp.alias_version
                 },
-                send,
+                || {
+                    if self.expired() {
+                        Err(io::ErrorKind::TimedOut.into())
+                    } else {
+                        send()
+                    }
+                },
             )
             .is_ok()
     }
@@ -290,6 +301,7 @@ impl http::Control for Source {
             }
         }
         let submission = Submission {
+            deadline: ticket.proof.0.get().and_then(|proof| proof.deadline),
             source: self.clone(),
             route: ticket.route,
             stamp: ticket.stamp,
@@ -349,7 +361,12 @@ impl SearchHook for Hooks {
             };
             if proof
                 .0
-                .set(subsonic::CommitGuard { stamp, route, refs })
+                .set(subsonic::CommitGuard {
+                    stamp,
+                    route,
+                    refs,
+                    deadline: None,
+                })
                 .is_err()
             {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();

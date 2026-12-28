@@ -39,6 +39,19 @@ use Kind::*;
 const LIMIT: usize = 4 << 20;
 const AUTH: [&str; 9] = ["u", "t", "s", "p", "c", "v", "f", "format", "player"];
 const GROUPS: [Kind; 3] = [Artist, Album, Song];
+pub(crate) fn caller_libraries(body: &[u8]) -> Option<Vec<i32>> {
+    let root = decode(body)?;
+    if root.get("status")?.string()? != "ok" || root.contains_key("error") {
+        return None;
+    }
+    Some(
+        directories(&root, &[], true)
+            .ok()?
+            .allowed
+            .into_iter()
+            .collect(),
+    )
+}
 fn name(k: Kind) -> &'static str {
     match k {
         Artist => "artist",
@@ -91,6 +104,7 @@ pub trait Runtime: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct CommitProof(pub Arc<std::sync::OnceLock<CommitGuard>>);
 pub struct CommitGuard {
+    pub deadline: Option<Instant>,
     pub stamp: ReadStamp,
     pub route: RoutingEpoch,
     pub refs: Vec<EntityRef>,
@@ -343,15 +357,17 @@ impl<R: Runtime> Hook<R> {
         let rtt = auth_start.elapsed();
         let meta = &scope.meta;
         if scope.target.is_empty() {
+            let deadline = (Instant::now() + Budget::HARD).min(c.deadline.into_std());
             let (stamp, route) = self.runtime.current();
             let _guard = self.runtime.guard(&stamp, route, &[]).ok_or(Stale)?;
             let response = render(s, meta, vec![])?;
-            if tokio::time::Instant::now() >= c.deadline {
+            if Instant::now() >= deadline {
                 return Err(Stale);
             }
             proof
                 .0
                 .set(CommitGuard {
+                    deadline: Some(deadline),
                     stamp,
                     route,
                     refs: vec![],
@@ -468,6 +484,7 @@ impl<R: Runtime> Hook<R> {
         proof
             .0
             .set(CommitGuard {
+                deadline: Some(commit.hard_deadline()),
                 stamp: catalog.stamp.clone(),
                 route: catalog.route,
                 refs,

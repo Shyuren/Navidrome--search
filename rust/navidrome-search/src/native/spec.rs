@@ -34,7 +34,7 @@ fn component(raw: &str) -> String {
     }
     out
 }
-fn query(params: &Params) -> String {
+pub(crate) fn query(params: &Params) -> String {
     params
         .iter()
         .map(|(key, value)| format!("{}={}", component(key), component(value)))

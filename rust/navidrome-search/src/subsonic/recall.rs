@@ -59,8 +59,6 @@ fn merge(mut main: Vec<Candidate>, extra: Vec<Hit>, limit: usize) -> Vec<Candida
                 continue;
             }
             main.remove(i);
-        } else if main.len() + added.len() >= limit {
-            continue;
         }
         added.push(Candidate { hit, index: None })
     }
@@ -68,9 +66,10 @@ fn merge(mut main: Vec<Candidate>, extra: Vec<Hit>, limit: usize) -> Vec<Candida
         return main;
     }
     let (mut strong, weak): (Vec<_>, Vec<_>) = main.into_iter().partition(|c| !weak(&c.hit));
-    Metric::extensions_merged.add(added.len());
+    Metric::extensions_merged.add(added.len().min(limit.saturating_sub(strong.len())));
     strong.extend(added);
     strong.extend(weak);
+    strong.truncate(limit);
     strong
 }
 fn weak(hit: &Hit) -> bool {
@@ -160,7 +159,9 @@ impl<R: Runtime> Hook<R> {
         let optional_budget = Budget::default().stage(until, Budget::SOFT);
         let mut extra = vec![];
         let mut truncated = HashSet::new();
-        for (q, k) in aliases.expand(&s.query, &kinds, &stamp).map_err(engine)? {
+        let expansions = aliases.expand(&s.query, &kinds, &stamp).map_err(engine)?;
+        let merging = !expansions.is_empty();
+        for (q, k) in expansions {
             if until
                 .min(optional_budget.hard_deadline())
                 .saturating_duration_since(Instant::now())
@@ -169,13 +170,13 @@ impl<R: Runtime> Hook<R> {
                 break;
             }
             if let Ok((lease, set)) = fetch(q, vec![k], &optional_budget) {
+                if !set.cut.is_empty() {
+                    truncated.insert(k);
+                }
                 if !set.cut.contains(&Cut::Hard)
                     && Instant::now() < until
                     && lease.check(&[]).is_ok()
                 {
-                    if !set.hits.is_empty() && !set.cut.is_empty() {
-                        truncated.insert(k);
-                    }
                     extra.extend(set.hits)
                 }
             }
@@ -200,6 +201,9 @@ impl<R: Runtime> Hook<R> {
             .cut
             .iter()
             .any(|cut| !matches!(cut, Cut::Soft | Cut::Forms));
+        if !set.cut.is_empty() && merging {
+            strict = true;
+        }
         let mut sessions = vec![main];
         let mut items = vec![];
         let mut append = |hits: Vec<Hit>, part| {

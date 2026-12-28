@@ -220,6 +220,10 @@ pub fn entities(bytes: &[u8], selected: &HashSet<String>) -> Option<Vec<Object>>
     }
     Some(rows)
 }
+const LIBRARY_FIELDS: [&str; 3] = ["musicFolderId", "libraryId", "library_id"];
+pub(super) fn missing_library(row: &Object) -> bool {
+    !LIBRARY_FIELDS.iter().any(|key| row.contains_key(*key))
+}
 fn library(row: &Object, hit: &Hit) -> Option<bool> {
     fn nested(v: &Value, hit: &Hit) -> Option<()> {
         match v {
@@ -251,10 +255,7 @@ fn library(row: &Object, hit: &Hit) -> Option<bool> {
         return None;
     }
     let mut found = false;
-    for value in ["musicFolderId", "libraryId", "library_id"]
-        .iter()
-        .filter_map(|key| row.get(*key))
-    {
+    for value in LIBRARY_FIELDS.iter().filter_map(|key| row.get(*key)) {
         if value.scalar()? != hit.library {
             return None;
         }
@@ -360,7 +361,7 @@ impl Verified {
         spec: &NativeSpec,
         stamp: &ReadStamp,
         records: &[Approval],
-        single: bool,
+        inferred: Option<&str>,
         hits: &[Candidate],
         rows: &[Object],
         source: &impl super::Backend,
@@ -389,7 +390,7 @@ impl Verified {
                     }
                 }
             }
-            if !explicit && !single {
+            if !explicit && inferred != Some(hit.library.as_str()) {
                 return None;
             }
             if (instance.is_some() || !explicit && hit.key.kind != Kind::Artist)

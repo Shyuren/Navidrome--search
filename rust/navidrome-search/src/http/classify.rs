@@ -43,7 +43,7 @@ fn jsonp_format(params: &Pairs) -> bool {
 }
 
 pub(super) fn native_params(
-    request: &Request,
+    request: &mut Request,
     endpoint: Endpoint,
     mode: Mode,
 ) -> Result<Option<(Pairs, String)>, u16> {
@@ -51,18 +51,43 @@ pub(super) fn native_params(
         return Ok(None);
     };
     if mode == Mode::Ids {
-        // Collapse equivalent aliases before classifying a single text source.
-        let mut aliases = params
-            .iter()
-            .filter(|(key, _)| matches!(key.as_str(), "q" | "query"));
-        if let Some((_, first)) = aliases.next() {
-            if aliases.any(|(_, value)| value != first) {
+        let field = if endpoint == Endpoint::Song {
+            "title"
+        } else {
+            "name"
+        };
+        // Canonicalize before any classification bypass (including unsupported filters).
+        let text = |key: &str| {
+            ["q", "query", field]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+        };
+        let mut value = None;
+        for (key, raw) in &params {
+            if !text(key) || raw.trim().trim_matches('"').trim().is_empty() {
+                continue;
+            }
+            if value.replace(raw).is_some_and(|previous| previous != raw) {
                 return Err(400);
             }
-            let mut seen = false;
-            params.retain(|(key, _)| {
-                !matches!(key.as_str(), "q" | "query") || !std::mem::replace(&mut seen, true)
+        }
+        if let Some(raw) = value.cloned() {
+            let mut first = Some(raw);
+            params.retain_mut(|(key, value)| {
+                if !text(key) {
+                    return true;
+                }
+                let Some(raw) = first.take() else {
+                    return false;
+                };
+                *key = field.into();
+                *value = raw;
+                true
             });
+            let query = crate::native::query(&params);
+            *request.uri_mut() = format!("{}?{query}", request.uri().path())
+                .parse()
+                .map_err(|_| 400u16)?;
         }
     }
     if jsonp_format(&params)
@@ -326,4 +351,31 @@ pub(super) async fn classify(
         libraries,
         deadline,
     }))
+}
+
+#[test]
+fn native_aliases_canonicalize_before_fallback() {
+    for (key, field, endpoint) in [
+        ("title=&q=demo&q=demo", "title", Endpoint::Song),
+        ("Q=demo&%71=demo", "title", Endpoint::Song),
+        ("%54itle=+&q=&Q=demo", "title", Endpoint::Song),
+        ("NaMe=&%71=demo", "name", Endpoint::Artist),
+        ("q=demo&%4Eame=demo", "name", Endpoint::Album),
+    ] {
+        let mut req = Request::get(format!("/?{key}&_start=64&_end=65"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, term) = native_params(&mut req, endpoint, Mode::Ids)
+            .unwrap()
+            .unwrap();
+        assert_eq!(term, "demo");
+        assert_eq!(
+            req.uri().query().unwrap(),
+            format!("{field}=demo&_start=64&_end=65")
+        );
+    }
+    let mut req = Request::get("/?TITLE=other&%71=demo")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(native_params(&mut req, Endpoint::Song, Mode::Ids), Err(400));
 }
