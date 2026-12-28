@@ -630,7 +630,7 @@ struct Reader {
 pub struct WorkKbHandle(Option<Arc<Reader>>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
-    recording_rid: Option<String>,
+    pub(crate) recording_rid: Option<String>,
     segment: usize,
     offset: usize,
     pub key: Key,

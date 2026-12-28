@@ -95,6 +95,12 @@ fn field(kind: Kind, key: &str) -> bool {
             )
 }
 impl Verified {
+    pub fn song_id(&self) -> Option<&str> {
+        if self.kind != Song {
+            return None;
+        }
+        self.row.get("id")?.string()
+    }
     pub fn check_caller(&self, c: &Caller) -> Flow<()> {
         require(self.row.values().all(|v| c.safe_fallback(v)))
     }

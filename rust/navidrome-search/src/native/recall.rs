@@ -1,4 +1,5 @@
 use super::{verify::Candidate, Backend, NativeHook, NativeSpec, Stop};
+use search_runtime::search_sidecar::recall::{with_recordings, Recordings};
 use search_runtime::{
     knowledge::aliases::AliasSnapshot, Budget, CandidateSet, Cut, ReadStamp, SearchSession,
 };
@@ -77,6 +78,7 @@ pub struct Recall<Session> {
     pub session: Arc<Session>,
     pub stamp: ReadStamp,
     pub hits: Vec<Candidate>,
+    pub recordings: Recordings,
     pub truncated: bool,
     pub primary_only: bool,
     pub aliases: Arc<AliasSnapshot>,
@@ -88,7 +90,7 @@ impl<Source: Backend> NativeHook<Source> {
         libraries: Vec<String>,
         budget: Budget,
         deadline: Instant,
-    ) -> (Vec<CandidateSet>, bool) {
+    ) -> (Vec<(CandidateSet, Recordings)>, bool) {
         let now = Instant::now();
         let stop = budget
             .soft_deadline()
@@ -126,8 +128,9 @@ impl<Source: Backend> NativeHook<Source> {
                 if stamp.alias_version != aliases.alias_version || Instant::now() >= end {
                     return false;
                 }
-                let Ok(mut part) = session.search(spec.plan(&libraries, term.clone()), &child)
-                else {
+                let (result, metadata) =
+                    with_recordings(|| session.search(spec.plan(&libraries, term.clone()), &child));
+                let Ok(mut part) = result else {
                     return false;
                 };
                 if Instant::now() >= end
@@ -143,7 +146,7 @@ impl<Source: Backend> NativeHook<Source> {
                 if part.cut.contains(&Cut::Hard) {
                     part.hits.clear();
                 }
-                if send.send(part).is_err() {
+                if send.send((part, metadata)).is_err() {
                     return false;
                 }
             }
@@ -172,12 +175,21 @@ impl<Source: Backend> NativeHook<Source> {
             let _permit = permit;
             let session = source.acquire(&control)?;
             let aliases = source.aliases();
-            let set = session.search(plan, &control)?;
-            Ok::<_, search_runtime::SearchError>((session, aliases, set))
+            let (set, metadata) = with_recordings(|| session.search(plan, &control));
+            Ok::<_, search_runtime::SearchError>((session, aliases, set?, metadata))
         });
         let optional = self.extensions(spec.clone(), libraries.clone(), budget.clone(), deadline);
-        let (result, (mut parts, complete)) = tokio::join!(main, optional);
-        let (session, aliases, set) = result.map_err(|_| Stop::Unavailable)??;
+        let (result, (extensions, complete)) = tokio::join!(main, optional);
+        let (session, aliases, set, primary) = result.map_err(|_| Stop::Unavailable)??;
+        let mut recordings = Recordings::new();
+        let mut parts = vec![];
+        for (part, metadata) in extensions {
+            if part.stamp == set.stamp && !part.hits.is_empty() {
+                recordings.extend(metadata)
+            }
+            parts.push(part)
+        }
+        recordings.extend(primary);
         budget.check(Instant::now())?;
         if set.stamp.generation.is_empty() || set.cut.contains(&Cut::Hard) {
             return Err(Stop::Fallback);
@@ -203,6 +215,7 @@ impl<Source: Backend> NativeHook<Source> {
         Ok(Recall {
             session: Arc::new(session),
             stamp: set.stamp,
+            recordings,
             hits: merge(hits, parts, &mut truncated),
             truncated,
             primary_only,

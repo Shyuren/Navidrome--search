@@ -310,7 +310,7 @@ fn xml(raw: &str) -> Option<Obj> {
                     let v = if k == "musicFolderId" && m.is_empty() {
                         V::Str(t)
                     } else {
-                        if !clean(&t) {
+                        if !crate::native::metadata(&t) {
                             return None;
                         }
                         // Keep mixed content alongside attributes and children for fallback scanning.

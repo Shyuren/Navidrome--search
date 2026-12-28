@@ -1700,3 +1700,213 @@ async fn repeated_native_aliases_reach_field_only_upstream() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn parity_adr09_authorized_http_pages() {
+    use std::collections::{HashMap, HashSet};
+    let root = Temp::new("parity-adr09");
+    let db = Connection::open(root.0.join("music.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;
+    CREATE TABLE property(key,value);INSERT INTO property VALUES('InstanceUUID','fixture'),('IDGeneration','1');
+    CREATE TABLE library(id INTEGER PRIMARY KEY);INSERT INTO library VALUES(1);
+    CREATE TABLE media_file(id TEXT PRIMARY KEY,title,library_id,updated_at,genre,year,duration_ms,recording_mbid,isrc,missing);
+    CREATE TABLE artist(id TEXT PRIMARY KEY,name,library_id,updated_at);
+    CREATE TABLE album(id TEXT PRIMARY KEY,name,library_id,updated_at);").unwrap();
+    let inserts = ["焰之扉", "Meteor", "水の証", "望郷"];
+    let mut songs = HashMap::new();
+    for i in 0..20 {
+        let title = if i >= 16 {
+            inserts[i - 16].to_string()
+        } else {
+            format!("Theme {i}")
+        };
+        for copy in 0..if i < 15 { 2 } else { 1 } {
+            songs.insert(format!("s{i:02}-{copy}"), title.clone());
+        }
+    }
+    assert_eq!(songs.len(), 35);
+    let mut docs = vec![];
+    for (id, name) in &songs {
+        db.execute("INSERT INTO media_file VALUES(?,?,1,'2026-12-27T10:00:00Z','Anime',2002,123456,'mb','isrc',0)",[id,name]).unwrap();
+    }
+    for (id, name) in songs.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(
+        [
+            "pin-zero",
+            "pin-absent",
+            "album-null-rid",
+            "album-empty-rid",
+        ]
+        .map(|k| (k, k)),
+    ) {
+        docs.push(serde_json::from_value::<search_runtime::search_sidecar::wire::Doc>(json!({"key":{"kind":"song","id":id},"name":name,"instance":id,"library":"1","version":"unknown","aliases":[],"genres":[],"edges":[],"year":null,"duration_ms":null,"isrc":null,"mbid":null})).unwrap());
+    }
+    let mut oracle = Command::new("python3")
+        .args(["-B", "tests/disk/sealed.py"])
+        .arg(&root.0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(oracle.stdin.take().unwrap(), &docs).unwrap();
+    assert!(oracle.wait().unwrap().success());
+    let private = Connection::open_with_flags(
+        root.0.join("bindings.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let rid = |id: &str| {
+        private
+            .query_row("SELECT rid FROM binding WHERE song=?", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let omit_library = Arc::new(AtomicBool::new(false));
+    let omit = omit_library.clone();
+    let counter = calls.clone();
+    let songs = Arc::new(songs);
+    let router = axum::Router::new().fallback(move |req: Request| {
+        let songs = songs.clone();
+        let counter = counter.clone();
+        let missing = omit.load(Ordering::Acquire);
+        async move {
+            let ids: Vec<_> = req
+                .uri()
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter_map(|p| p.strip_prefix("id="))
+                .collect();
+            counter.fetch_add(ids.len(), Ordering::Relaxed);
+            let mut envelope = json!({"status":"ok","serverVersion":"0.64.2 (10114574)"});
+            match req.uri().path() {
+                "/rest/getMusicFolders.view" => {
+                    envelope["musicFolders"] = json!({"musicFolder":[{"id":1}]})
+                }
+                "/rest/getSong.view" => {
+                    envelope["song"] = json!({"id":ids[0],"musicFolderId":1,"title":songs[ids[0]]})
+                }
+                "/api/song" if !ids.is_empty() => {
+                    return json!(ids
+                        .iter()
+                        .rev()
+                        .map(|id| if missing {
+                            json!({"id":id,"title":songs[*id]})
+                        } else {
+                            json!({"id":id,"title":songs[*id],"libraryId":1})
+                        })
+                        .collect::<Vec<_>>())
+                    .to_string()
+                }
+                _ => return "unexpected fallback".into(),
+            }
+            json!({"subsonic-response":envelope}).to_string()
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_navidrome-search"))
+        .env_clear()
+        .env("LISTEN_ADDR", addr.to_string())
+        .env("SONARA_URL", url)
+        .env("SONARA_SYNC_USER", "reader")
+        .env("NAVIDROME_PASSWORD", "secret-value")
+        .env("NAVIDROME_DB_PATH", root.0.join("music.db"))
+        .env("M3_STOCK_VERIFIED_VERSION", "0.64.2")
+        .env("M3_LIBRARY_IDS", "1")
+        .env("WORK_KB_SNAPSHOT_DIR", &root.0)
+        .env("WORK_KB_VERSION", "a".repeat(64))
+        .env("WORK_KB_SOURCE_INSTANCE", "fixture")
+        .env("WORK_KB_BINDINGS_PATH", root.0.join("bindings.db"))
+        .env("SEARCH_STATE_DIR", root.0.join("state"))
+        .spawn()
+        .unwrap();
+    let mut edge = Edge(child, addr);
+    timeout(Duration::from_secs(5), async {
+        while TcpStream::connect(addr).await.is_err() {
+            assert!(edge.0.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    edge.wait("ready", json!(true)).await;
+    for fmt in ["json", "xml", "native"] {
+        let term = "%E9%AB%98%E8%BE%BEseed";
+        let path = if fmt == "native" {
+            format!("/api/song?q={term}&_start=0&_end=20")
+        } else {
+            format!(
+                "/rest/search3.view?query={term}&songCount=20&albumCount=0&artistCount=0&f={fmt}"
+            )
+        };
+        let raw = edge.get(&path).await;
+        assert!(
+            raw.starts_with("HTTP/1.1 200"),
+            "{raw} {}",
+            edge.status().await
+        );
+        let body = raw.split_once("\r\n\r\n").unwrap().1;
+        for field in ["recording:", "rid", "is_insert"] {
+            assert!(!body.contains(field))
+        }
+        for title in inserts {
+            assert!(body.contains(title), "{fmt} {body}")
+        }
+        let ids: Vec<String> = if fmt == "xml" {
+            let mut reader = quick_xml::Reader::from_str(body);
+            let mut ids = vec![];
+            loop {
+                use quick_xml::events::Event;
+                match reader.read_event().unwrap() {
+                    Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"song" => ids.push(
+                        e.try_get_attribute("id")
+                            .unwrap()
+                            .unwrap()
+                            .unescape_value()
+                            .unwrap()
+                            .into_owned(),
+                    ),
+                    Event::Eof => break,
+                    _ => (),
+                }
+            }
+            ids
+        } else {
+            let data: Value = serde_json::from_str(body).unwrap();
+            let rows = if fmt == "native" {
+                &data
+            } else {
+                &data["subsonic-response"]["searchResult3"]["song"]
+            };
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids.len(), 20);
+        assert_eq!(
+            ids.iter().map(|id| rid(id)).collect::<HashSet<_>>().len(),
+            20
+        );
+        assert_eq!(
+            calls.swap(0, Ordering::Relaxed),
+            if fmt == "native" { 70 } else { 35 }
+        );
+    }
+    omit_library.store(true, Ordering::Release);
+    let response = edge.get("/api/song?q=Meteor&_end=1").await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert_eq!(
+        edge.status().await["search_counts"]["native_503_library_missing"],
+        1
+    );
+    server.abort();
+}

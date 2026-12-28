@@ -445,29 +445,25 @@ impl Caller {
         let m = self.frame(b.resolve(peer, form).await).await?;
         batch_rows(&m, scope, plan)
     }
-    pub(super) fn safe_fallback(&self, v: &V) -> bool {
+    fn inspect(&self, v: &V) -> Result<(), Metric> {
         match v {
-            V::Obj(m) => m.iter().all(|(k, v)| {
-                clean(k)
-                    && !matches!(
-                        k.to_ascii_lowercase().as_str(),
-                        "password"
-                            | "token"
-                            | "secret"
-                            | "authorization"
-                            | "cookie"
-                            | "apikey"
-                            | "access_token"
-                            | "p"
-                            | "t"
-                            | "s"
-                    )
-                    && self.safe_fallback(v)
+            V::Obj(m) => m.iter().try_for_each(|(k, v)| {
+                if !crate::native::public_key(k) {
+                    return Err(Metric::subsonic_502_fallback_key);
+                }
+                if self.echo(k) {
+                    return Err(Metric::subsonic_502_fallback_echo);
+                }
+                self.inspect(v)
             }),
-            V::Array(a) => a.iter().all(|v| self.safe_fallback(v)),
-            V::Str(x) => clean(x) && !self.echo(x),
-            _ => true,
+            V::Array(a) => a.iter().try_for_each(|v| self.inspect(v)),
+            V::Str(x) if !crate::native::metadata(x) => Err(Metric::subsonic_502_fallback_value),
+            V::Str(x) if self.echo(x) => Err(Metric::subsonic_502_fallback_echo),
+            _ => Ok(()),
         }
+    }
+    pub(super) fn safe_fallback(&self, v: &V) -> bool {
+        self.inspect(v).is_ok()
     }
     pub async fn fallback(&self, r: Request) -> Response {
         let r = self.pool.search(r, self.deadline).await;
@@ -475,25 +471,34 @@ impl Caller {
             return denial(r);
         }
         let status = r.status();
-        let Ok(bytes) = self.bytes(r).await else {
-            return StatusCode::BAD_GATEWAY.into_response();
+        let reject = |reason: Metric| {
+            reason.record();
+            StatusCode::BAD_GATEWAY.into_response()
         };
-        if status != StatusCode::OK
-            || !decode(&bytes).is_some_and(|m| {
-                let envelope = match m.get("status").and_then(V::string) {
-                    Some("ok") => {
-                        !m.contains_key("error")
-                            && ["searchResult2", "searchResult3"]
-                                .iter()
-                                .any(|k| m.get(*k).and_then(V::object).is_some())
-                    }
-                    Some("failed") => m.get("error").and_then(V::object).is_some(),
-                    _ => false,
-                };
-                envelope && self.safe_fallback(&V::Obj(m))
-            })
-        {
-            return StatusCode::BAD_GATEWAY.into_response();
+        let Ok(bytes) = self.bytes(r).await else {
+            return reject(Metric::subsonic_502_fallback_read);
+        };
+        if status != StatusCode::OK {
+            return reject(Metric::subsonic_502_fallback_status);
+        }
+        let Some(m) = decode(&bytes) else {
+            return reject(Metric::subsonic_502_fallback_decode);
+        };
+        let envelope = match m.get("status").and_then(V::string) {
+            Some("ok") => {
+                !m.contains_key("error")
+                    && ["searchResult2", "searchResult3"]
+                        .iter()
+                        .any(|k| m.get(*k).and_then(V::object).is_some())
+            }
+            Some("failed") => m.get("error").and_then(V::object).is_some(),
+            _ => false,
+        };
+        if !envelope {
+            return reject(Metric::subsonic_502_fallback_envelope);
+        }
+        if let Err(reason) = self.inspect(&V::Obj(m)) {
+            return reject(reason);
         }
         wire(self.json, 200, bytes)
     }

@@ -75,6 +75,29 @@ pub fn render(
     result
 }
 
+pub fn secrets(headers: &HeaderMap) -> Vec<String> {
+    let mut values = vec![];
+    for (key, value) in headers {
+        let Ok(value) = value.to_str() else { continue };
+        match key.as_str() {
+            "authorization" | "x-nd-authorization" => values.push(
+                value
+                    .split_once(' ')
+                    .map_or(value, |(_, v)| v)
+                    .trim()
+                    .to_owned(),
+            ),
+            "cookie" => values.extend(
+                value
+                    .split(';')
+                    .filter_map(|v| v.split_once('=').map(|(_, v)| v.trim().to_owned())),
+            ),
+            _ => (),
+        }
+    }
+    values.retain(|v| !v.is_empty());
+    values
+}
 pub struct Caller<'a> {
     pub pool: &'a Pool,
     pub headers: &'a HeaderMap,
@@ -114,6 +137,7 @@ impl Caller<'_> {
     }
 }
 pub async fn fallback(pool: &Pool, request: Request, end: Instant) -> Response {
+    let secrets = secrets(request.headers());
     let result = pool.search(request, end).await;
     if result.status() != StatusCode::OK {
         return result.status().into_response();
@@ -125,7 +149,9 @@ pub async fn fallback(pool: &Pool, request: Request, end: Instant) -> Response {
                 .ok()
                 .and_then(Value::parse)
                 .is_some_and(|value| {
-                    matches!(value, Value::Array(_) | Value::Object(_)) && public(&value)
+                    matches!(value, Value::Array(_) | Value::Object(_))
+                        && public(&value)
+                        && !super::verify::echoes(&value, &secrets)
                 })
             {
                 return Response::from_parts(parts, Body::from(data));

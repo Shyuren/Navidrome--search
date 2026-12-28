@@ -1539,3 +1539,65 @@ fn narrow_extension_deadline_blocks_empty_enumeration() {
     let (catalog, s) = narrow_catalog(true);
     assert!(matches!(catalog.plan(&s, 64), Err(Unavailable)));
 }
+
+#[test]
+fn parity_stock_build_pin() {
+    assert!(stock_matches("0.64.2", "0.64.2 (10114574)"));
+    for other in [
+        "0.64.3",
+        "0.64.20",
+        "0.64.2 (invalid)",
+        "0.64.2 (10114574) extra",
+    ] {
+        assert!(!stock_matches("0.64.2", other));
+    }
+    assert!(!stock_matches("0.64.2 (10114574)", "0.64.2 (10114575)"));
+}
+
+#[test]
+fn parity_song_quota_requires_complete_prefix() {
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)
+        .ok()
+        .unwrap();
+    for (n, cut, ok) in [
+        (35, vec![Cut::Quota], true),
+        (19, vec![Cut::Quota], false),
+        (35, vec![Cut::Quota, Cut::Hard], false),
+    ] {
+        let h = hook(Fixture {
+            n,
+            cut,
+            ..Default::default()
+        });
+        let s = spec();
+        let result = h.recall(&s, &scope, false, Instant::now() + Duration::from_secs(1));
+        assert_eq!(result.is_ok(), ok);
+        if let Ok(catalog) = result {
+            let plan = catalog.plan(&s, 24).ok().unwrap();
+            assert_eq!(plan.items.len(), 22);
+            assert!(plan.complete(&[]).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn parity_rich_fallback_json_xml() {
+    let comment = "歌曲".repeat(1200);
+    for (fmt,payload) in [
+ ("json",serde_json::json!({"subsonic-response":{"status":"ok","searchResult3":{"song":[{"title":"周杰伦","comment":comment,"artists":[{"name":"YOASOBI","role":null}]}]}}}).to_string()),
+ ("xml",format!(r#"<subsonic-response status="ok"><searchResult3><song title="望郷" comment="{comment}"><artists name="YOASOBI"/></song></searchResult3></subsonic-response>"#))]{
+ let expected=payload.clone();
+ let (config,server)=serve(Router::new().fallback(move |r:Request|{
+ let data=payload.clone();
+ async move{if r.uri().path().contains("getMusicFolders"){FOLDERS.into()}else{data}}
+ })).await;
+ let mut h=hook(Fixture::default());
+ h.config.stock_version=None;
+ let mut s=search();
+ s.params[0].1=fmt.into();
+ let r=h.handle(s,Request::get("/rest/search3").body(Body::empty()).unwrap(),Pool::new(config).unwrap()).await;
+ assert_eq!(r.status(),200);
+ assert_eq!(body(r).await,expected);
+ server.abort();
+ }
+}

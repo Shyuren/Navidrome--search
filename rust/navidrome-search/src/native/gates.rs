@@ -518,3 +518,77 @@ async fn auth_denials_discard_upstream_credentials_without_fallback() {
         assert_eq!(seen[0].0 == "/api/keepalive/", count == 0);
     }
 }
+
+#[tokio::test]
+async fn parity_artist_scope_without_subsonic_probe() {
+    for (libs, nested, status) in [
+        (vec![1], 1, 200),
+        (vec![1, 2], 1, 503),
+        (vec![], 1, 503),
+        (vec![1], 2, 503),
+    ] {
+        let h = Harness::new(Fake::default(), vec![1]).await;
+        let hook = NativeHook::new(
+            Arc::new(SingleIndex),
+            &h.config,
+            libs,
+            vec![Kind::Artist],
+            false,
+        );
+        for _ in 0..2 {
+            h.push(reply(
+                200,
+                serde_json::json!([{"id":"a","name":"test","meta":{"libraryId":nested}}])
+                    .to_string(),
+            ));
+        }
+        let mut req = Request::get("/api/artist?q=test")
+            .header("x-nd-authorization", "Bearer verified-caller")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(crate::http::NativeScope::Upstream);
+        let r = hook
+            .handle(
+                Search {
+                    endpoint: Endpoint::Artist,
+                    mode: Mode::Ids,
+                    term: "test".into(),
+                    params: params("q=test"),
+                    form: vec![],
+                    libraries: vec![],
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+                },
+                req,
+                h.pool.clone(),
+            )
+            .await;
+        assert_eq!(r.status(), status);
+        let log = h.seen.lock().unwrap();
+        assert_eq!(log.len(), if status == 200 { 2 } else { 1 });
+        assert!(log
+            .iter()
+            .all(|(uri, _)| uri.starts_with("/api/artist") && uri.contains("id=a")));
+    }
+}
+
+#[tokio::test]
+async fn parity_optional_song_and_relation_safety() {
+    for (comment, status) in [
+        ("ordinary", 200),
+        ("fixture", 503),
+        ("control\u{7}", 503),
+        ("token:private", 503),
+    ] {
+        let h = fixture(1).await;
+        let row=serde_json::json!([{"id":"a","title":"test","libraryId":1,"lyrics":"歌".repeat(2500),"comment":comment,"path":"普通/歌曲","albumId":23,"artistId":"45","artists":[{"id":45,"role":null},{"id":"46"}],"extension":{"colorToken":"blue"}}]).to_string();
+        for _ in 0..2 {
+            h.push(reply(200, row.clone()));
+        }
+        let response = h.run(SONG, "q=test").await;
+        assert_eq!(response.status(), status, "{comment}");
+        if status == 200 {
+            assert!(body(response).await.contains("colorToken"))
+        }
+    }
+}

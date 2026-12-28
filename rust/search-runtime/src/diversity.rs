@@ -42,6 +42,35 @@ impl WorkKbDiversityPolicy {
             && !rid.chars().any(|c| c.is_whitespace() || c.is_control())
     }
 
+    /// Reapply ADR-09 after authorization and alias merging. Preserve the slots
+    /// of unrelated literal hits and other kinds. Only permute verified KB songs.
+    pub fn interleave<T>(
+        &self,
+        rows: &mut [T],
+        recordings: &search_sidecar::recall::Recordings,
+        id: impl Fn(&T) -> Option<&str>,
+    ) -> Option<()> {
+        let (positions, ranked): (Vec<_>, Vec<_>) = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let (rid, insert) = recordings.get(id(row)?)?;
+                Some((i, (rid.as_str(), *insert)))
+            })
+            .unzip();
+        let order = self.page(&ranked, 0, ranked.len())?;
+        if order.len() != positions.len() {
+            return None;
+        }
+        let mut current: Vec<_> = (0..order.len()).collect();
+        for (dest, source) in order.into_iter().enumerate() {
+            let pos = current.iter().position(|&v| v == source)?;
+            current.swap(dest, pos);
+            rows.swap(positions[dest], positions[pos]);
+        }
+        Some(())
+    }
+
     /// Input is the full ranked stream of (canonical rid, is_insert).
     /// Return indices into that stream. Paginate only after interleaving.
     pub fn page(&self, ranked: &[(&str, bool)], offset: usize, limit: usize) -> Option<Vec<usize>> {
@@ -162,4 +191,20 @@ mod tests {
             Some(vec![0, 1])
         );
     }
+}
+
+#[test]
+fn interleave_restarts_passes_after_authorization() {
+    let recordings = search_sidecar::recall::Recordings::from([
+        ("denied".into(), ("one".into(), false)),
+        ("a".into(), ("one".into(), false)),
+        ("b".into(), ("one".into(), false)),
+        ("c".into(), ("two".into(), false)),
+        ("d".into(), ("three".into(), true)),
+    ]);
+    let mut rows = ["a", "literal", "b", "c", "d"];
+    WorkKbDiversityPolicy::default()
+        .interleave(&mut rows, &recordings, |id| Some(*id))
+        .unwrap();
+    assert_eq!(rows, ["a", "literal", "d", "c", "b"]);
 }

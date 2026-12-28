@@ -36,6 +36,23 @@ use tantivy::{
     schema::IndexRecordOption,
     DocAddress, DocSet, Index, Searcher, Term, TERMINATED,
 };
+// In-process only. The synchronous search returns wire hits unchanged. Keep
+// metadata scoped to the calling search, including on unwind or nested calls.
+pub type Recordings = HashMap<String, (String, bool)>;
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<Recordings>> = const {std::cell::RefCell::new(None)};
+}
+pub fn with_recordings<T>(search: impl FnOnce() -> T) -> (T, Recordings) {
+    struct Restore(Option<Recordings>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE.set(self.0.take());
+        }
+    }
+    let _restore = Restore(CAPTURE.replace(Some(Recordings::new())));
+    let result = search();
+    (result, CAPTURE.take().unwrap_or_default())
+}
 pub const QUOTAS: [(usize, usize); 5] = [(100, 128), (80, 128), (60, 112), (40, 96), (30, 48)];
 const KINDS: [Kind; 3] = [Kind::Album, Kind::Artist, Kind::Song];
 const LANES: [Lane; 5] = [
@@ -646,6 +663,19 @@ impl Engine {
         }
         match result {
             Ok((ctx, cut, hits)) => {
+                CAPTURE.with_borrow_mut(|slot| {
+                    if let Some(map) = slot {
+                        for row in &ctx.rows {
+                            if let Some(kb) = &row.kb {
+                                let rid = kb.recording_rid.as_ref().map_or_else(
+                                    || format!("file:{}", row.hit.key.id),
+                                    |id| format!("known:{id}"),
+                                );
+                                map.insert(row.hit.key.id.clone(), (rid, kb.code == 3));
+                            }
+                        }
+                    }
+                });
                 *c.get_mut(&r.lease).ok_or(Error::Stale)? = Slot::Ready(ctx);
                 Ok(SearchReply {
                     v: 1,

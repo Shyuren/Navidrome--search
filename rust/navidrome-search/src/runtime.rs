@@ -117,6 +117,11 @@ impl Source {
     }
 }
 impl native::Backend for Source {
+    // Offline publishers can supply a sealed instance in place of a library
+    // field. The full caller scope and each instance are still checked.
+    fn allows_media_instance_proof(&self, explicit: bool) -> bool {
+        explicit && self.factory.activity().0 == "off"
+    }
     type Session = SnapshotSession;
     type CommitGuard<'guard> = SnapshotSession;
     fn libraries(&self) -> Option<Vec<i32>> {

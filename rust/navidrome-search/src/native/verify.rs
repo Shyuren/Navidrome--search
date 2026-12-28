@@ -1,3 +1,4 @@
+use super::Event;
 use super::{
     json::{Object, Value},
     spec::valid_id,
@@ -36,8 +37,27 @@ fn approval<'a>(
 fn clean(raw: &str) -> bool {
     !raw.chars().any(char::is_control) && (raw.trim().is_empty() || safe(raw))
 }
+// Scan metadata under the response byte cap, without the indexed name length limit.
+// Overlap UTF-8 windows so credential markers crossing a boundary are checked too.
+pub(crate) fn metadata(mut raw: &str) -> bool {
+    while raw.len() > 4096 {
+        let mut end = 4096;
+        while !raw.is_char_boundary(end) {
+            end -= 1
+        }
+        if !clean(&raw[..end]) {
+            return false;
+        }
+        let mut start = end - 512;
+        while !raw.is_char_boundary(start) {
+            start -= 1
+        }
+        raw = &raw[start..];
+    }
+    clean(raw)
+}
 pub fn public_key(key: &str) -> bool {
-    if !clean(key) {
+    if !metadata(key) {
         return false;
     }
     let normalized = key.trim().to_ascii_lowercase().replace(['_', '-', ' '], "");
@@ -52,12 +72,37 @@ pub fn public_key(key: &str) -> bool {
         "apikey",
         "sessionid",
     ];
-    !sensitive.iter().any(|suffix| normalized.ends_with(suffix))
-        && !matches!(normalized.as_str(), "auth" | "session" | "p" | "t" | "s")
+    !sensitive.contains(&normalized.as_str())
+        && !matches!(
+            normalized.as_str(),
+            "accesstoken"
+                | "refreshtoken"
+                | "clientsecret"
+                | "authtoken"
+                | "bearertoken"
+                | "auth"
+                | "session"
+                | "p"
+                | "t"
+                | "s"
+        )
+}
+pub fn echoes(value: &Value, secrets: &[String]) -> bool {
+    let contains = |s: &str| {
+        secrets
+            .iter()
+            .any(|v| s == v || v.len() >= 6 && s.contains(v))
+    };
+    match value {
+        Value::Text(t) => contains(t),
+        Value::Object(m) => m.iter().any(|(k, v)| contains(k) || echoes(v, secrets)),
+        Value::Array(a) => a.iter().any(|v| echoes(v, secrets)),
+        _ => false,
+    }
 }
 pub fn public(value: &Value) -> bool {
     match value {
-        Value::Text(raw) => clean(raw),
+        Value::Text(raw) => metadata(raw),
         Value::Array(items) => items.iter().all(public),
         Value::Object(fields) => fields
             .iter()
@@ -132,7 +177,9 @@ fn sanitize(
     term: &str,
     stamp: &ReadStamp,
     records: &[Approval],
+    detail: &mut Event,
 ) -> Option<()> {
+    *detail = Event::native_503_projection_title;
     let kind = hit.key.kind;
     let field = if kind == Kind::Song { "title" } else { "name" };
     let (name, approved) = display(
@@ -142,10 +189,11 @@ fn sanitize(
         approval(records, stamp, &hit.library, &hit.key),
     )?;
     row.insert(field.into(), Value::Text(name));
-    let album = row.get("albumId").and_then(Value::text).map(str::to_owned);
+    let album = row.get("albumId").and_then(relation_id).map(str::to_owned);
     let mut remove = vec![];
     for (key, value) in row.iter_mut() {
         if !public_key(key) {
+            *detail = Event::native_503_projection_key;
             return None;
         }
         if public(value) {
@@ -166,6 +214,7 @@ fn sanitize(
         {
             remove.push(key.clone())
         } else if matches!(key.as_str(), "album" | "albums" | "sortAlbumName") {
+            *detail = Event::native_503_projection_album_copy;
             let record = approval(
                 records,
                 stamp,
@@ -186,6 +235,11 @@ fn sanitize(
         } else if approved && key.starts_with("sort") {
             remove.push(key.clone())
         } else {
+            *detail = if matches!(value, Value::Array(_) | Value::Object(_)) {
+                Event::native_503_projection_nested
+            } else {
+                Event::native_503_projection_optional_text
+            };
             return None;
         }
     }
@@ -263,7 +317,19 @@ fn library(row: &Object, hit: &Hit) -> Option<bool> {
     }
     Some(found)
 }
-fn proofs(row: &Object, hit: &Hit, refs: &mut HashSet<(Kind, String)>) -> Option<Vec<u64>> {
+fn relation_id(value: &Value) -> Option<&str> {
+    match value {
+        Value::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => Some(n),
+        _ => value.text(),
+    }
+}
+fn proofs(
+    row: &Object,
+    hit: &Hit,
+    refs: &mut HashSet<(Kind, String)>,
+    detail: &mut Event,
+) -> Option<Vec<u64>> {
+    *detail = Event::native_503_projection_relation_id;
     refs.insert((hit.key.kind, hit.key.id.clone()));
     for (field, kind) in [
         ("artistId", Kind::Artist),
@@ -274,7 +340,7 @@ fn proofs(row: &Object, hit: &Hit, refs: &mut HashSet<(Kind, String)>) -> Option
             if matches!(value, Value::Null) || value.text() == Some("") {
                 continue;
             }
-            let id = value.text()?;
+            let id = relation_id(value)?;
             if !valid_id(id) {
                 return None;
             }
@@ -288,16 +354,19 @@ fn proofs(row: &Object, hit: &Hit, refs: &mut HashSet<(Kind, String)>) -> Option
         };
         for item in items {
             let artist = item.object()?;
-            let id = artist.get("id")?.text()?;
+            let id = relation_id(artist.get("id")?)?;
             if !valid_id(id) {
                 return None;
             }
             refs.insert((Kind::Artist, id.into()));
-            if let Some(role) = artist.get("role") {
+            if let Some(role) = artist.get("role").filter(|v| !matches!(v, Value::Null)) {
+                *detail = Event::native_503_projection_artist_role;
                 roles.insert((id, role.text()?));
+                *detail = Event::native_503_projection_relation_id;
             }
         }
     }
+    *detail = Event::native_503_projection_evidence;
     let mut proof = vec![];
     for (index, evidence) in hit.evidence.iter().enumerate() {
         let role = format!("{:?}", evidence.role);
@@ -312,7 +381,7 @@ fn proofs(row: &Object, hit: &Hit, refs: &mut HashSet<(Kind, String)>) -> Option
             }
             (Some(key), Some(id)) if key.id == *id => match key.kind {
                 Kind::Album if hit.key.kind == Kind::Song && role == "Album" => {
-                    row.get("albumId").and_then(Value::text) == Some(id)
+                    row.get("albumId").and_then(relation_id) == Some(id)
                 }
                 Kind::Artist if hit.key.kind != Kind::Artist => {
                     let name = match role.as_str() {
@@ -366,6 +435,7 @@ impl Verified {
         rows: &[Object],
         source: &impl super::Backend,
         stage: &mut super::Event,
+        secrets: &[String],
     ) -> Option<Self> {
         let mut accepted = vec![];
         let mut refs = HashSet::new();
@@ -380,28 +450,51 @@ impl Verified {
                 .find(|(_, candidate)| candidate.hit.key.id == id)?;
             let hit = &candidate.hit;
             *stage = super::Event::native_503_library;
-            let explicit = library(row, hit)?;
+            let explicit = library(row, hit).or_else(|| {
+                Event::native_503_library_conflict.record();
+                None
+            })?;
             let mut instance = None;
             for field in ["instance", "instanceId"] {
                 if let Some(v) = row.get(field) {
-                    let id = v.text().filter(|s| valid_id(s))?;
+                    let id = v.text().filter(|s| valid_id(s)).or_else(|| {
+                        Event::native_503_library_instance.record();
+                        None
+                    })?;
                     if instance.replace(id).is_some_and(|prev| prev != id) {
+                        Event::native_503_library_instance.record();
                         return None;
                     }
                 }
             }
             if !explicit && inferred != Some(hit.library.as_str()) {
+                Event::native_503_library_missing.record();
                 return None;
             }
             if (instance.is_some() || !explicit && hit.key.kind != Kind::Artist)
                 && !source.instance(stamp, &hit.library, &hit.key, instance)
             {
+                Event::native_503_library_instance.record();
                 return None;
             }
             *stage = super::Event::native_503_projection;
             let mut clean = row.clone();
-            sanitize(&mut clean, hit, &spec.term, stamp, records)?;
-            let proof = proofs(&clean, hit, &mut refs)?;
+            let mut detail = Event::native_503_projection_title;
+            let proof = sanitize(&mut clean, hit, &spec.term, stamp, records, &mut detail)
+                .and_then(|()| proofs(&clean, hit, &mut refs, &mut detail))
+                .or_else(|| {
+                    detail.record();
+                    None
+                })?;
+            if clean.iter().any(|(k, v)| {
+                echoes(v, secrets)
+                    || secrets
+                        .iter()
+                        .any(|s| k == s || s.len() >= 6 && k.contains(s))
+            }) {
+                Event::native_503_projection_optional_text.record();
+                return None;
+            }
             if let Some(index) = candidate.index {
                 let weak = proof
                     .iter()
@@ -463,5 +556,37 @@ impl Verified {
         }
         let mut rows: HashMap<_, _> = self.rows.into_iter().collect();
         order.iter().map(|id| rows.remove(id)).collect()
+    }
+}
+
+#[cfg(test)]
+mod parity {
+    use super::*;
+    #[test]
+    fn omitted_or_null_role_never_grants_main_credit() {
+        let hit = Hit {
+            key: EntityRef { kind:Kind::Song,id:"song".into() },
+            library:"1".into(),score:1,mask:0,
+            evidence:serde_json::from_value(serde_json::json!([{"lane":"literal","role":"main","start":0,"end":1,"confidence":1,"relation":"42","related":{"kind":"artist","id":"42"}}])).unwrap()
+        };
+        for (artist, expected) in [
+            (r#"{"id":42}"#, 0),
+            (r#"{"id":"42","role":null}"#, 0),
+            (r#"{"id":42,"role":"main"}"#, 1),
+        ] {
+            let row = Value::parse(&format!(r#"{{"artists":[{artist}]}}"#)).unwrap();
+            let mut detail = Event::native_503_projection_evidence;
+            assert_eq!(
+                proofs(
+                    row.object().unwrap(),
+                    &hit,
+                    &mut HashSet::new(),
+                    &mut detail
+                )
+                .unwrap()
+                .len(),
+                expected
+            );
+        }
     }
 }

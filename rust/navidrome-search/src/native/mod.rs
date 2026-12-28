@@ -29,6 +29,7 @@ use tokio::sync::Semaphore;
 use transport::{render, Caller};
 pub use verify::Approval;
 use verify::{entities, Verified};
+pub(crate) use verify::{metadata, public_key};
 
 impl crate::http::NativeScope {
     async fn resolve(self, caller: &Caller<'_>) -> Result<Vec<i32>, Stop> {
@@ -52,6 +53,9 @@ pub trait Backend: Send + Sync + 'static {
     type CommitGuard<'guard>: Send + 'static
     where
         Self: 'guard;
+    fn allows_media_instance_proof(&self, _explicit: bool) -> bool {
+        true
+    }
     fn libraries(&self) -> Option<Vec<i32>> {
         None
     }
@@ -177,6 +181,7 @@ impl<Source: Backend> NativeHook<Source> {
             session,
             stamp,
             hits,
+            recordings,
             mut truncated,
             primary_only,
             aliases,
@@ -208,34 +213,63 @@ impl<Source: Backend> NativeHook<Source> {
                 .work(move || entities(&initial, &selected).ok_or(Stop::Unavailable))
                 .await?;
             let inferred = if infer && initial.iter().any(verify::missing_library) {
-                // Standalone hooks without a scope provider cannot authorize
-                // hydration. Discard the batch and issue a fresh text search
-                // only if the local instance binding is otherwise sound.
-                if matches!(&scope, crate::http::NativeScope::Verified(ids) if ids.is_empty()) {
-                    for row in initial.iter().filter(|row| verify::missing_library(row)) {
-                        let id = row
-                            .get("id")
-                            .and_then(json::Value::text)
-                            .ok_or(Stop::Unavailable)?;
-                        let hit = &hits
-                            .iter()
-                            .find(|c| c.hit.key.id == id)
-                            .ok_or(Stop::Unavailable)?
-                            .hit;
-                        if hit.key.kind != Kind::Artist
-                            && !self.source.instance(&stamp, &hit.library, &hit.key, None)
-                        {
-                            return Err(Stop::Failed(Event::native_503_library));
-                        }
+                // A successful same-pool Native ID read proves caller access. Only
+                // an artist may omit its library in the managed catalog.
+                if spec.kind == Kind::Artist && matches!(scope, crate::http::NativeScope::Upstream)
+                {
+                    if !["authorization", "x-nd-authorization", "cookie"]
+                        .iter()
+                        .any(|k| {
+                            caller
+                                .headers
+                                .get(*k)
+                                .is_some_and(|v| !v.as_bytes().trim_ascii().is_empty())
+                        })
+                    {
+                        Event::native_503_library_scope.record();
+                        return Err(Stop::Failed(Event::native_503_library));
                     }
-                    return Err(Stop::Fallback);
-                }
-                *stage = Event::native_503_library;
-                let ids = scope.resolve(&caller).await?;
-                if ids != allowed {
+                    Some(allowed[0].to_string())
+                } else if spec.kind != Kind::Artist
+                    && !self.source.allows_media_instance_proof(
+                        initial
+                            .iter()
+                            .filter(|r| verify::missing_library(r))
+                            .all(|r| r.contains_key("instance") || r.contains_key("instanceId")),
+                    )
+                {
+                    Event::native_503_library_missing.record();
                     return Err(Stop::Failed(Event::native_503_library));
+                } else {
+                    // Standalone hooks without a scope provider cannot authorize
+                    // hydration. Discard the batch and issue a fresh text search
+                    // only if the local instance binding is otherwise sound.
+                    if matches!(&scope, crate::http::NativeScope::Verified(ids) if ids.is_empty()) {
+                        for row in initial.iter().filter(|row| verify::missing_library(row)) {
+                            let id = row
+                                .get("id")
+                                .and_then(json::Value::text)
+                                .ok_or(Stop::Unavailable)?;
+                            let hit = &hits
+                                .iter()
+                                .find(|c| c.hit.key.id == id)
+                                .ok_or(Stop::Unavailable)?
+                                .hit;
+                            if hit.key.kind != Kind::Artist
+                                && !self.source.instance(&stamp, &hit.library, &hit.key, None)
+                            {
+                                return Err(Stop::Failed(Event::native_503_library));
+                            }
+                        }
+                        return Err(Stop::Fallback);
+                    }
+                    *stage = Event::native_503_library;
+                    let ids = scope.resolve(&caller).await?;
+                    if ids != allowed {
+                        return Err(Stop::Failed(Event::native_503_library));
+                    }
+                    Some(ids[0].to_string())
                 }
-                Some(ids[0].to_string())
             } else {
                 None
             };
@@ -245,6 +279,7 @@ impl<Source: Backend> NativeHook<Source> {
             let source = self.source.clone();
             let rank_control = budget.clone();
             let outer = caller.end.into_std();
+            let secrets = transport::secrets(caller.headers);
             let request = spec.clone();
             let (initial, verified, ranked, upstream, refs) = self
                 .work(move || {
@@ -258,6 +293,7 @@ impl<Source: Backend> NativeHook<Source> {
                         &initial,
                         &*source,
                         &mut stage,
+                        &secrets,
                     )
                     .ok_or(Stop::Failed(stage))?;
                     let accepted = std::mem::take(&mut verified.accepted);
@@ -280,6 +316,7 @@ impl<Source: Backend> NativeHook<Source> {
                 })
                 .await?;
             *stage = Event::native_503_second;
+            let request_kind = spec.kind;
             let (headers, data) = caller.get(&batch.uri).await?;
             let rows = self
                 .work(move || {
@@ -293,6 +330,12 @@ impl<Source: Backend> NativeHook<Source> {
                             return Err(Stop::Unavailable);
                         }
                         return Err(Stop::Fallback);
+                    }
+                    let mut ranked = ranked;
+                    if !upstream && request_kind == Kind::Song {
+                        search_runtime::WorkKbDiversityPolicy::default()
+                            .interleave(&mut ranked, &recordings, |id| Some(id.as_str()))
+                            .ok_or(Stop::Unavailable)?;
                     }
                     verified.ordered(ranked, upstream).ok_or(Stop::Unavailable)
                 })

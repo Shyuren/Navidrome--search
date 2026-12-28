@@ -13,7 +13,7 @@ macro_rules! counters {
             pub(crate) fn add(self,n:usize){self.counter().fetch_add(n as u64,Relaxed);}
         }
         pub(crate) fn snapshot()->serde_json::Value{
-            serde_json::json!({$(stringify!($id): Event::$id.counter().load(Relaxed)),*})
+            serde_json::Value::Object([$( (stringify!($id).into(), Event::$id.counter().load(Relaxed).into()) ),*].into_iter().collect())
         }
     }
 }
@@ -53,5 +53,30 @@ counters!(
     outer_503_commit,
     work_candidates,
     recall_cuts,
+    subsonic_stock_unset,
+    subsonic_stock_mismatch,
+    subsonic_atomic_acl,
+    subsonic_scope,
+    subsonic_unsupported,
+    subsonic_quota,
+    subsonic_502_fallback_read,
+    subsonic_502_fallback_status,
+    subsonic_502_fallback_decode,
+    subsonic_502_fallback_envelope,
+    subsonic_502_fallback_key,
+    subsonic_502_fallback_value,
+    subsonic_502_fallback_echo,
+    native_503_library_conflict,
+    native_503_library_instance,
+    native_503_library_scope,
+    native_503_library_missing,
+    native_503_projection_title,
+    native_503_projection_optional_text,
+    native_503_projection_nested,
+    native_503_projection_key,
+    native_503_projection_album_copy,
+    native_503_projection_relation_id,
+    native_503_projection_artist_role,
+    native_503_projection_evidence,
     extensions_merged
 );

@@ -349,6 +349,24 @@ impl<R: Runtime> SearchHook for Hook<R> {
         }
     }
 }
+fn stock_matches(pin: &str, reported: &str) -> bool {
+    if pin == reported {
+        return !pin.trim().is_empty();
+    }
+    let Some(hash) = reported
+        .strip_prefix(pin)
+        .and_then(|s| s.strip_prefix(" ("))
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    pin.split('.').count() == 3
+        && pin
+            .split('.')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && (7..=64).contains(&hash.len())
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
 impl<R: Runtime> Hook<R> {
     async fn execute(&self, s: &Spec, c: &Arc<Caller>, proof: CommitProof) -> Flow<Response> {
         let _slot = self.searches.acquire().await.map_err(|_| Cancelled)?;
@@ -384,24 +402,37 @@ impl<R: Runtime> Hook<R> {
                 "Verification window incomplete",
             ));
         }
-        if !s.supported
-            || s.pages.iter().all(|p| p.count == 0)
-            || self
-                .config
-                .libraries
-                .as_ref()
-                .is_some_and(|set| !scope.target.is_subset(set))
-        {
-            return Err(Unavailable);
-        }
         let batch = self.config.batch.as_ref();
-        if batch.is_none()
-            && (self.config.require_atomic_acl
-                || scope.allowed != scope.target
-                || self.config.stock_version.as_ref().is_none_or(|v| {
-                    v.trim().is_empty() || meta.get("serverVersion").and_then(V::string) != Some(v)
-                }))
+        let blocked = if !s.supported || s.pages.iter().all(|p| p.count == 0) {
+            Some(Metric::subsonic_unsupported)
+        } else if self
+            .config
+            .libraries
+            .as_ref()
+            .is_some_and(|set| !scope.target.is_subset(set))
+            || batch.is_none() && scope.allowed != scope.target
         {
+            Some(Metric::subsonic_scope)
+        } else if batch.is_some() {
+            None
+        } else if self.config.require_atomic_acl {
+            Some(Metric::subsonic_atomic_acl)
+        } else if let Some(pin) = self
+            .config
+            .stock_version
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            (!meta
+                .get("serverVersion")
+                .and_then(V::string)
+                .is_some_and(|v| stock_matches(pin, v)))
+            .then_some(Metric::subsonic_stock_mismatch)
+        } else {
+            Some(Metric::subsonic_stock_unset)
+        };
+        if let Some(reason) = blocked {
+            reason.record();
             return Err(Unavailable);
         }
         let wide = batch.is_none()
@@ -419,7 +450,7 @@ impl<R: Runtime> Hook<R> {
                 .saturating_sub(Budget::HARD);
             let rounds = remaining.as_millis() / rtt.as_millis().max(1);
             ((rounds.saturating_sub(3) / 2) * 12).min(64) as usize
-        } else if batch.is_some() {
+        } else if batch.is_some() || catalog.work_songs() {
             64
         } else {
             24

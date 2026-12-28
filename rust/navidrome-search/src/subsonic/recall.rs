@@ -1,5 +1,6 @@
 use super::*;
 use search_runtime::knowledge::aliases::AliasSnapshot;
+use search_runtime::search_sidecar::recall::{with_recordings, Recordings};
 pub(super) struct Candidate {
     pub hit: Hit,
     pub index: Option<(usize, u64)>,
@@ -25,6 +26,7 @@ pub(super) struct Catalog<S> {
     pub route: RoutingEpoch,
     pub aliases: Arc<AliasSnapshot>,
     sessions: Vec<S>,
+    recordings: Recordings,
     budget: Budget,
     end: Instant,
     items: Vec<Candidate>,
@@ -76,7 +78,12 @@ fn merge(
     strong.extend(weak);
     // Keep the ranked prefix for each entity independently, including verification spares.
     for page in pages {
-        let limit = if wide {
+        let limit = if wide
+            || page.kind == Song
+                && strong
+                    .iter()
+                    .any(|c| c.hit.key.kind == Song && c.hit.mask & 32 != 0)
+        {
             WorkKbDiversityPolicy::MAX_LIMIT
         } else {
             (page.end() + 2).min(WorkKbDiversityPolicy::MAX_LIMIT)
@@ -120,7 +127,7 @@ impl<R: Runtime> Hook<R> {
         let aliases = self.expander.snapshot();
         let pages: Vec<_> = s.pages.iter().filter(|p| p.count > 0).collect();
         let kinds: Vec<_> = pages.iter().map(|p| p.kind).collect();
-        let limit = if wide {
+        let limit = if wide || kinds == [Song] {
             WorkKbDiversityPolicy::MAX_LIMIT
         } else {
             pages
@@ -137,8 +144,8 @@ impl<R: Runtime> Hook<R> {
             if session.stamp() != stamp {
                 return Err(Stale);
             }
-            let set = session
-                .search(
+            let (result, recordings) = with_recordings(|| {
+                session.search(
                     SearchPlan {
                         q,
                         kinds: kinds.clone(),
@@ -156,7 +163,8 @@ impl<R: Runtime> Hook<R> {
                     },
                     budget,
                 )
-                .map_err(engine)?;
+            });
+            let set = result.map_err(engine)?;
             budget.check(Instant::now()).map_err(engine)?;
             if Instant::now() >= end {
                 return Err(Unavailable);
@@ -173,7 +181,7 @@ impl<R: Runtime> Hook<R> {
                     }),
             )?;
             crate::http::diagnostics::recall(&set);
-            Ok((session, set))
+            Ok((session, set, recordings))
         };
         let start = Instant::now();
         let until = start
@@ -183,6 +191,7 @@ impl<R: Runtime> Hook<R> {
             );
         let optional_budget = Budget::default().stage(until, Budget::SOFT);
         let mut extra = vec![];
+        let mut recordings = Recordings::new();
         let mut truncated = HashSet::new();
         let expansions = aliases.expand(&s.query, &kinds, &stamp).map_err(engine)?;
         let merging = !expansions.is_empty();
@@ -195,7 +204,7 @@ impl<R: Runtime> Hook<R> {
                 truncated.insert(k);
                 continue;
             }
-            let Ok((lease, set)) = fetch(q, vec![k], &optional_budget) else {
+            let Ok((lease, set, metadata)) = fetch(q, vec![k], &optional_budget) else {
                 truncated.insert(k);
                 continue;
             };
@@ -207,11 +216,13 @@ impl<R: Runtime> Hook<R> {
                 truncated.insert(k);
                 continue;
             }
+            recordings.extend(metadata);
             extra.extend(set.hits);
         }
         let optional = start.elapsed();
         let budget = Budget::default().stage(end, Budget::HARD);
-        let (main, set) = fetch(s.query.clone(), kinds.clone(), &budget)?;
+        let (main, set, primary) = fetch(s.query.clone(), kinds.clone(), &budget)?;
+        recordings.extend(primary);
         // Aggregate exhaustion may discard speculative rows but never a
         // validated work/literal prefix. The primary deadline still fails closed.
         if !keep_extras(start.elapsed(), optional)? {
@@ -221,10 +232,14 @@ impl<R: Runtime> Hook<R> {
                     .any(|e| matches!(format!("{:?}", e.lane).as_str(), "Literal" | "WorkKb"))
             });
         }
-        if !set.cut.is_empty() && (!wide || set.hits.is_empty()) {
+        let quota = set.cut == [Cut::Quota];
+        if quota {
+            Metric::subsonic_quota.record()
+        }
+        let prefix = quota && kinds == [Song] && set.hits.len() >= pages[0].end();
+        if !set.cut.is_empty() && (!wide || set.hits.is_empty()) && !prefix {
             return Err(Unavailable);
         }
-        let quota = set.cut == [Cut::Quota];
         let mut strict = set
             .cut
             .iter()
@@ -253,7 +268,7 @@ impl<R: Runtime> Hook<R> {
                 return Err(Unavailable);
             }
             for song in [true, false] {
-                let (session, split) = fetch(
+                let (session, split, metadata) = fetch(
                     s.query.clone(),
                     kinds
                         .iter()
@@ -265,6 +280,7 @@ impl<R: Runtime> Hook<R> {
                 if !split.cut.is_empty() {
                     return Err(Unavailable);
                 }
+                recordings.extend(metadata);
                 append(split.hits, sessions.len());
                 sessions.push(session)
             }
@@ -293,6 +309,7 @@ impl<R: Runtime> Hook<R> {
             route,
             aliases,
             sessions,
+            recordings,
             budget,
             end,
             items,
@@ -323,6 +340,9 @@ impl<S: SearchSession> Catalog<S> {
         }
         Ok(())
     }
+    pub fn work_songs(&self) -> bool {
+        !self.recordings.is_empty()
+    }
     pub fn plan(&self, s: &Spec, cap: usize) -> Flow<Plan<'_>> {
         let mut items = vec![];
         let mut required = vec![];
@@ -342,7 +362,12 @@ impl<S: SearchSession> Catalog<S> {
             loop {
                 let before = items.len();
                 for (p, rows, n) in &mut groups {
-                    if *n < rows.len().min(p.end() + extra) {
+                    let window = if extra > 0 && p.kind == Song && self.work_songs() {
+                        cap
+                    } else {
+                        p.end() + extra
+                    };
+                    if *n < rows.len().min(window) {
                         if items.len() == cap {
                             if extra == 0 {
                                 return Err(Unavailable);
@@ -417,6 +442,9 @@ impl<S: SearchSession> Catalog<S> {
         }
         strong.extend(rows.into_iter().filter(|r| r.accepted.is_none()));
         strong.extend(weak);
+        WorkKbDiversityPolicy::default()
+            .interleave(&mut strong, &self.recordings, Verified::song_id)
+            .ok_or(Unsafe)?;
         Ok(strong)
     }
 }
