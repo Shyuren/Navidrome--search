@@ -124,12 +124,11 @@ impl Checkpoint {
         isolation::project(&mut new.rows, policy, true)?;
         let present = counts(&new.rows);
         let expected = present.checked_add(&self.proof.missing_counts)?;
-        // A visible addition can replace a missing key outside the page
-        // without changing the physical total.
-        let missing = &self.proof.missing_counts;
-        if (missing.song > 0 && expected.song > total.song)
-            || (missing.album > 0 && expected.album > total.album)
-            || (missing.artist > 0 && expected.artist > total.artist)
+        // A new key can mask deletion of a visible or missing key even
+        // when the physical total is unchanged. Confirm with both passes.
+        if expected.song > total.song
+            || expected.album > total.album
+            || expected.artist > total.artist
         {
             return Err(Error::InventoryDue);
         }

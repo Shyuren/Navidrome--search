@@ -695,3 +695,27 @@ fn local_quarantined_album_is_filtered_even_with_zero_dangling_allowance() {
     assert!(stage.events.is_empty());
     assert_eq!(stage.checkpoint.signatures, cp.signatures);
 }
+
+#[test]
+fn last_song_deletion_requires_inventory_but_storage_failure_does_not() {
+    struct Broken;
+    impl Source for Broken {
+        fn scan(&mut self, lo: Option<i64>) -> Result<Scan> {
+            assert!(lo.is_some(), "unexpected full scan");
+            Err(Error::Storage)
+        }
+    }
+    let p = policy();
+    let a = row(Kind::Song, "a");
+    let mut src = Fake(vec![a.clone()]);
+    let (cp, db) = setup(&mut src, &p);
+    assert_eq!(db.poll(&cp, &mut Broken, &p, 10), Err(Error::Storage));
+    src.0.clear();
+    assert_eq!(db.poll(&cp, &mut src, &p, 10), Err(Error::InventoryDue));
+    let removed = BTreeSet::from([Identity::of(&a.doc)]);
+    let change = db
+        .inventory(&cp, &mut src, &p, 10, removed.clone())
+        .unwrap();
+    assert_eq!(change.removed, removed);
+    assert!(change.checkpoint.rows.is_empty());
+}

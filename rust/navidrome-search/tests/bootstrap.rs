@@ -1408,3 +1408,68 @@ async fn first_page_missing(known: bool) {
     edge.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn equal_total_song_replacement_confirms_deletion_and_searches_new_generation() {
+    let root = Temp::new("equal-total-replacement");
+    let library = Arc::new(Origin::default());
+    let state = library.clone();
+    let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", sock.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move |req: Request| {
+        let state = state.clone();
+        async move {
+            let query = req.uri().query().unwrap_or_default();
+            if req.uri().path() != "/api/song" || !query.contains("_sort=") {
+                return state.respond(req).await;
+            }
+            if query.contains("_sort=created_at") {
+                state.full_requests.fetch_add(1, Ordering::SeqCst);
+            }
+            let rows = if state.added.load(Ordering::SeqCst) {
+                json!([{"id":"second","title":"Nimbus","libraryId":1,"updatedAt":"2026-12-27T10:00:01Z"}])
+            } else {
+                json!([{"id":"first","title":"Aurora","libraryId":1,"updatedAt":"2026-12-27T10:00:00Z"}])
+            };
+            ([("x-total-count","1")],rows.to_string()).into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(sock, router).await.unwrap() });
+    let edge = Edge::launch(&root, &url, false, false).await;
+    edge.wait("ready", json!(true)).await;
+    let initial = edge.status().await;
+    assert_eq!(library.full_requests.load(Ordering::SeqCst), 2);
+    assert!(edge.get("/api/song?q=Aurora").await.contains("Aurora"));
+    library.added.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let status = edge.status().await;
+            assert_eq!(status["errors"], 0, "{status}");
+            if status["ready"] != true {
+                assert_eq!(status["poll_stage"], "publish", "{status}");
+                assert_eq!(status["view_installed"], true);
+            }
+            if status["generation"] != initial["generation"] && status["last_poll"] == "ok" {
+                assert_eq!(status["ready"], true);
+                assert_eq!(status["publish_expected_docs"], 1);
+                assert_eq!(library.full_requests.load(Ordering::SeqCst), 4);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let hit = edge.get("/api/song?q=Nimbus").await;
+    assert!(
+        hit.starts_with("HTTP/1.1 200") && hit.contains("Nimbus"),
+        "{hit}"
+    );
+    let miss = edge.get("/api/song?q=Aurora").await;
+    assert!(
+        miss.starts_with("HTTP/1.1 200") && !miss.contains("Aurora"),
+        "{miss}"
+    );
+    edge.shutdown().await;
+    server.abort();
+}
