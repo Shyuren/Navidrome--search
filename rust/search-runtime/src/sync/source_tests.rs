@@ -654,3 +654,44 @@ fn m6_hidden_sources_with_unknown_targets_do_not_block_public_songs() {
         vec![edge(Kind::Album, "visible")]
     );
 }
+
+fn quarantined_album_source(library: &str, valid: usize) -> Fake {
+    let mut album = row(Kind::Album, "D");
+    album.doc.library = library.into();
+    album.doc.name = "A \u{90}B".into();
+    let mut rows = vec![row(Kind::Song, "probe"), album, row(Kind::Album, "valid")];
+    for i in 0..valid {
+        let mut song = row(Kind::Song, &format!("s{i}"));
+        song.doc.edges.push(edge(Kind::Album, "valid"));
+        rows.push(song);
+    }
+    Fake(rows)
+}
+
+#[test]
+fn foreign_quarantined_album_rejects_inventory_and_delta_at_budget_boundary() {
+    let p = policy();
+    let mut src = quarantined_album_source("2", 199);
+    let (cp, db) = setup(&mut src, &p);
+    src.0[0].doc.edges.push(edge(Kind::Album, "D"));
+    assert!(matches!(
+        InventoryPair::read(&mut src, &p),
+        Err(Error::CrossLibrary)
+    ));
+    assert_eq!(db.poll(&cp, &mut src, &p, 1), Err(Error::CrossLibrary));
+}
+
+#[test]
+fn local_quarantined_album_is_filtered_even_with_zero_dangling_allowance() {
+    let p = policy();
+    let mut src = quarantined_album_source("1", 0);
+    let (cp, db) = setup(&mut src, &p);
+    src.0[0].doc.edges.push(edge(Kind::Album, "D"));
+    let pair = InventoryPair::read(&mut src, &p).unwrap();
+    let docs = pair.passes().0.public();
+    let probe = docs.iter().find(|d| d.key.id == "probe").unwrap();
+    assert!(probe.edges.is_empty());
+    let stage = db.poll(&cp, &mut src, &p, 1).unwrap();
+    assert!(stage.events.is_empty());
+    assert_eq!(stage.checkpoint.signatures, cp.signatures);
+}

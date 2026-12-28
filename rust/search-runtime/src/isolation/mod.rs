@@ -424,10 +424,10 @@ pub(crate) fn project(rows: &mut [Member], policy: &Policy, incremental: bool) -
                     let start = rows.partition_point(|m| {
                         (m.identity.kind.as_str(), m.identity.id.as_str()) < (key.0, key.1)
                     });
-                    if rows[start..]
-                        .iter()
-                        .take_while(|m| m.identity.kind == key.0 && m.identity.id == key.1)
-                        .any(|m| m.state.public())
+                    // A foreign membership blocks the edge even when quarantined.
+                    if rows
+                        .get(start)
+                        .is_some_and(|m| m.identity.kind == key.0 && m.identity.id == key.1)
                     {
                         return Err(Error::CrossLibrary);
                     }
