@@ -139,6 +139,24 @@ pub struct Counts {
     pub album: usize,
     pub artist: usize,
 }
+impl Counts {
+    fn is_zero(&self) -> bool {
+        self == &Self::default()
+    }
+    fn checked_add(&self, other: &Self) -> Result<Self> {
+        Ok(Self {
+            song: self.song.checked_add(other.song).ok_or(Error::Inventory)?,
+            album: self
+                .album
+                .checked_add(other.album)
+                .ok_or(Error::Inventory)?,
+            artist: self
+                .artist
+                .checked_add(other.artist)
+                .ok_or(Error::Inventory)?,
+        })
+    }
+}
 fn counts(rows: &[Member]) -> Counts {
     let mut c = Counts::default();
     let mut previous = None;
@@ -161,6 +179,9 @@ pub struct SourceProof {
     pub scope: Scope,
     pub counts: Counts,
     pub authoritative_counts: Counts,
+    /// Unique physical keys excluded by both inventory passes.
+    #[serde(default, skip_serializing_if = "Counts::is_zero")]
+    pub missing_counts: Counts,
     /// Opaque physical source scan evidence, independent of the public projection.
     pub scan: String,
     pub inventory_digest: String,
@@ -170,6 +191,8 @@ pub struct Scan {
     pub after: Scope,
     pub complete: bool,
     pub stable: bool,
+    /// Full scans exclude missing keys. Partial scans report physical totals
+    /// because missing keys outside the lookback are not enumerated.
     pub authoritative_counts: Counts,
     pub scan: String,
     pub rows: Vec<Record>,
@@ -285,6 +308,7 @@ fn proof(
         scope,
         counts,
         authoritative_counts,
+        missing_counts: Counts::default(),
         scan,
         inventory_digest,
     })
@@ -366,7 +390,16 @@ impl InventoryPair {
         {
             return Err(Error::Inventory);
         }
-        let first = Inventory::from_scan(a, policy, &cancel)?;
+        let mut first = Inventory::from_scan(a, policy, &cancel)?;
+        let excluded = &mut first.proof.missing_counts;
+        for (kind, _) in missing.keys() {
+            match kind.as_str() {
+                "song" => excluded.song += 1,
+                "album" => excluded.album += 1,
+                "artist" => excluded.artist += 1,
+                _ => return Err(Error::Inventory),
+            }
+        }
         Ok(Self { first, cancel })
     }
     pub fn passes(&self) -> (&Inventory, &Inventory) {

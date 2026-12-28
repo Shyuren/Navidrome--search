@@ -112,10 +112,24 @@ impl Checkpoint {
         if !suspected.is_empty() {
             return Err(Error::Inventory);
         }
+        // A physical drop cannot identify the deleted key from a partial page.
+        // Reconcile both passes before publishing a replacement.
+        let prior = self.physical_counts()?;
+        let total = s.authoritative_counts;
+        if total.song < prior.song || total.album < prior.album || total.artist < prior.artist {
+            return Err(Error::InventoryDue);
+        }
         new.rows = merged.into_values().collect();
         new.rows.sort_by(|a, b| a.identity.cmp(&b.identity));
         isolation::project(&mut new.rows, policy, true)?;
-        new.proof = proof(s.before, s.authoritative_counts, s.scan, &new.rows)?;
+        let present = counts(&new.rows);
+        if present.checked_add(&self.proof.missing_counts)? != total {
+            return Err(Error::Inventory);
+        }
+        new.proof = proof(s.before, present, s.scan, &new.rows)?;
+        new.proof
+            .missing_counts
+            .clone_from(&self.proof.missing_counts);
         Ok(new)
     }
     pub(super) fn lower(&self) -> Result<i64> {
@@ -308,7 +322,7 @@ pub(crate) struct Window {
     groups: Vec<Fingerprint>,
     pub scope: Scope,
     pub lower: i64,
-    counts: Counts,
+    physical_counts: Counts,
     policy: String,
     pub last_full: i64,
     pub scan: String,
@@ -318,6 +332,11 @@ fn group_hash(group: &[Member]) -> Result<Fingerprint> {
     fingerprint(&group)
 }
 impl Checkpoint {
+    fn physical_counts(&self) -> Result<Counts> {
+        self.proof
+            .authoritative_counts
+            .checked_add(&self.proof.missing_counts)
+    }
     pub(crate) fn progress_key(&self) -> Result<String> {
         digest(&(
             &self.position,
@@ -357,7 +376,7 @@ impl Checkpoint {
             groups,
             lower,
             scope: self.proof.scope.clone(),
-            counts: self.proof.counts.clone(),
+            physical_counts: self.physical_counts()?,
             policy: self.policy_digest.clone(),
             last_full: self.last_full_inventory_at,
             scan: self.proof.scan.clone(),
@@ -374,7 +393,7 @@ impl Window {
         if s.before != self.scope
             || digest(policy)? != self.policy
             || s.rows.len() > MAX_CLOSURE
-            || s.authoritative_counts != self.counts
+            || s.authoritative_counts != self.physical_counts
         {
             return Ok(false);
         }

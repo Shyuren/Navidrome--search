@@ -1180,3 +1180,125 @@ async fn m6_sealed_restart_serves_before_increment_and_rejects_tampering() {
     }
     task.abort();
 }
+
+#[tokio::test]
+async fn physical_totals_with_missing_beyond_lookback_preserve_ready_and_detect_changes() {
+    #[derive(Default)]
+    struct Library {
+        full: AtomicUsize,
+        polls: AtomicUsize,
+        added: AtomicBool,
+    }
+    let root = Temp::new("missing-tail");
+    let library = Arc::new(Library::default());
+    let state = library.clone();
+    let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", sock.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move |req: Request| {
+        let state = state.clone();
+        async move {
+            let query = req.uri().query().unwrap_or_default();
+            match req.uri().path() {
+                "/auth/login" => json!({"token":"secret-value","instanceUuid":"fixture"})
+                    .to_string()
+                    .into_response(),
+                "/rest/getMusicFolders.view" => {
+                    let folders = json!({"musicFolder":[{"id":1}]});
+                    json!({"subsonic-response":{"status":"ok","musicFolders":folders}})
+                        .to_string()
+                        .into_response()
+                }
+                "/api/album" | "/api/artist" => ([("x-total-count", "0")], "[]").into_response(),
+                "/api/song" => {
+                    let full = query.contains("_sort=created_at");
+                    let start = if query.contains("_start=500") { 500 } else { 0 };
+                    if full {
+                        state.full.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        assert_eq!(start, 0);
+                        state.polls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let added = state.added.load(Ordering::SeqCst);
+                    let total = 501 + usize::from(added);
+                    let rows: Vec<_> = (start..total.min(start + 500))
+                        .map(|i| {
+                            let id = if added && i == 0 {
+                                501
+                            } else {
+                                i - usize::from(added)
+                            };
+                            let stamp = match id {
+                                501 => "2026-12-27T10:00:01Z",
+                                0 => "2026-12-27T10:00:00Z",
+                                _ => "2026-12-27T09:54:57Z",
+                            };
+                            json!({
+                                "id":format!("track{id:04}"), "title":format!("Aurora {id}"),
+                                "libraryId":1, "updatedAt":stamp, "missing":id==500
+                            })
+                        })
+                        .collect();
+                    (
+                        [("x-total-count", total.to_string())],
+                        Value::Array(rows).to_string(),
+                    )
+                        .into_response()
+                }
+                _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(sock, router).await.unwrap() });
+    let edge = Edge::launch(&root, &url, false, false).await;
+    edge.wait("ready", json!(true)).await;
+    edge.wait("last_poll", json!("ok")).await;
+    let initial = edge.status().await;
+    assert_eq!(initial["publish_expected_docs"], 500);
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let polls = library.polls.load(Ordering::SeqCst);
+            let status = edge.status().await;
+            assert_eq!(status["ready"], true, "{status}");
+            assert_eq!(status["errors"], 0);
+            assert_eq!(status["generation"], initial["generation"]);
+            assert_eq!(status["seq"], initial["seq"]);
+            assert_eq!(library.full.load(Ordering::SeqCst), 4);
+            if polls >= 2 && status["last_poll"] == "ok" {
+                assert_eq!(status["scan_mode"], "incremental");
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    library.added.store(true, Ordering::SeqCst);
+    edge.wait("seq", json!(1)).await;
+    assert_eq!(edge.status().await["generation"], initial["generation"]);
+    assert_eq!(library.full.load(Ordering::SeqCst), 4);
+    library.added.store(false, Ordering::SeqCst);
+    timeout(Duration::from_secs(40), async {
+        loop {
+            let status = edge.status().await;
+            // Once deletion is confirmed, publication fences the obsolete
+            // view until the new generation and its view have matching stamps.
+            if status["ready"] != true {
+                assert_eq!(status["poll_stage"], "publish", "{status}");
+                assert_eq!(status["view_installed"], true);
+                assert_eq!(status["last_poll"], "running");
+            }
+            assert_eq!(status["errors"], 0);
+            if status["generation"] != initial["generation"] && status["last_poll"] == "ok" {
+                assert_eq!(status["ready"], true);
+                assert_eq!(status["publish_expected_docs"], 500);
+                assert_eq!(library.full.load(Ordering::SeqCst), 8);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    edge.shutdown().await;
+    server.abort();
+}
