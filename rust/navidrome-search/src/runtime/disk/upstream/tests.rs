@@ -303,3 +303,142 @@ fn wal_missing_blank_artist_is_rejected_before_filtering() {
         Err(Error::Isolation("member.blank", "artist"))
     ));
 }
+
+#[test]
+fn wal_missing_album_and_artist_are_pruned_at_exact_budget() {
+    let root = Temp::new();
+    let path = root.0.join("media.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE library(id INTEGER PRIMARY KEY);
+         INSERT INTO library VALUES(1);
+         CREATE TABLE property(key,value);
+         INSERT INTO property VALUES('InstanceUUID','fixture'),('IDGeneration','1');
+         CREATE TABLE media_file(id TEXT PRIMARY KEY,title,library_id,updated_at,artist_id,album_id);
+         CREATE TABLE album(id TEXT PRIMARY KEY,name,library_id,updated_at,missing);
+         CREATE TABLE artist(id TEXT PRIMARY KEY,name,library_id,updated_at,missing);
+         INSERT INTO artist VALUES('ar','Artist',1,'2026-12-27T10:00:00Z',0),('gone-ar','Retired',1,'2026-12-27T10:00:00Z',1);
+         INSERT INTO album VALUES('al','Album',1,'2026-12-27T10:00:00Z',0),('gone-al','Removed',1,'2026-12-27T10:00:00Z',1);
+         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<200)
+         INSERT INTO media_file SELECT 's'||n,'Song',1,'2026-12-27T10:00:00Z',
+         CASE WHEN n=1 THEN 'gone-ar' ELSE 'ar' END, CASE WHEN n=1 THEN 'gone-al' ELSE 'al' END FROM seq;"
+    ).unwrap();
+    let (mut source, _stop) = upstream(
+        SyncConfig {
+            mode: "db",
+            db: Some(path),
+            ..Default::default()
+        },
+        "http://127.0.0.1:1".into(),
+    );
+    let policy = Policy {
+        version: "v3".into(),
+        ..Default::default()
+    };
+    let pair = sync::InventoryPair::read(&mut source, &policy).unwrap();
+    let docs = pair.passes().0.public();
+    assert_eq!(docs.len(), 202);
+    assert!(docs
+        .iter()
+        .find(|doc| doc.key.id == "s1")
+        .unwrap()
+        .edges
+        .is_empty());
+    assert_eq!(docs.iter().map(|doc| doc.edges.len()).sum::<usize>(), 398);
+    db.execute("DELETE FROM media_file WHERE id='s2'", [])
+        .unwrap();
+    assert!(matches!(
+        sync::InventoryPair::read(&mut source, &policy),
+        Err(Error::Closure)
+    ));
+}
+
+#[test]
+fn api_participants_are_not_role_edges_and_wal_allows_scalar_lists() {
+    let mut data = json!({"participants":{"artist":[{"id":"unknown"}]},"artistId":"ar","albumArtistId":"ar","albumId":"al","writerIds":["ar","ar"]});
+    let projected = record(Kind::Song, "song", "Song", "1", 0, &data, SourceKind::Api).unwrap();
+    assert_eq!(projected.doc.edges.len(), 4);
+    assert!(projected
+        .doc
+        .edges
+        .iter()
+        .all(|e| e.to.id == "al" || e.to.id == "ar"));
+    data["writerIds"] = json!("ar");
+    assert!(matches!(
+        record(Kind::Song, "song", "Song", "1", 0, &data, SourceKind::Api),
+        Err(Error::Invalid)
+    ));
+    assert_eq!(
+        record(Kind::Song, "song", "Song", "1", 0, &data, SourceKind::Db)
+            .unwrap()
+            .doc
+            .edges,
+        projected.doc.edges
+    );
+}
+
+#[test]
+fn closure_diagnostics_have_fixed_subcodes() {
+    for (error, code) in [
+        (Error::Closure, "closure.song.album.missing_target"),
+        (
+            Error::MissingSongArtist,
+            "closure.song.artist.missing_target",
+        ),
+        (
+            Error::MissingAlbumArtist,
+            "closure.album.artist.missing_target",
+        ),
+        (Error::CrossLibrary, "closure.cross_library"),
+    ] {
+        let mut diag = Diagnostic::default();
+        diag.stage("inventory");
+        diag.error(&error);
+        let fields = diag.fields();
+        assert_eq!(fields["last_error_kind"], "closure");
+        assert_eq!(fields["last_error_subcode"], code);
+        assert!(fields["last_error_entity"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn transport_honors_retry_after_and_retries_service_unavailable() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = times.clone();
+    let app = Router::new().fallback(move || {
+        let mut starts = observed.lock().unwrap();
+        starts.push(Instant::now());
+        let call = starts.len();
+        async move {
+            match call {
+                1 => (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "1")],
+                )
+                    .into_response(),
+                2 => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                _ => "[]".into_response(),
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (mut source, _stop) = upstream(SyncConfig::default(), url);
+    tokio::task::spawn_blocking(move || {
+        source
+            .fetch(
+                Request::get("/api/song").body(Body::empty()).unwrap(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let starts = times.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert!(starts[1] - starts[0] >= Duration::from_secs(1));
+    assert!(starts[2] - starts[1] >= Duration::from_millis(40));
+}

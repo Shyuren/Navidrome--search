@@ -12,7 +12,10 @@ pub struct Page {
     pub rows: Vec<Record>,
 }
 pub enum Response {
+    /// Opaque transports retain the original adaptive pacing contract.
     Page(Page),
+    /// HTTP transport already handled retries and returned a successful page.
+    Http200(Page),
     RetryAfter(Duration),
 }
 /// Transport authenticates if needed, checks the instance and parses folders
@@ -65,8 +68,10 @@ impl<A: Api> Requests<'_, A> {
         if self.next >= self.deadline {
             return Err(Error::Deadline);
         }
-        self.api
-            .sleep(self.next.saturating_duration_since(self.api.now()));
+        let delay = self.next.saturating_duration_since(self.api.now());
+        if !delay.is_zero() {
+            self.api.sleep(delay);
+        }
         let now = self.api.now();
         if now >= self.deadline {
             return Err(Error::Deadline);
@@ -87,7 +92,12 @@ impl<A: Api> Requests<'_, A> {
                 return Err(Error::Deadline);
             }
             if let Some(floor) = self.floor {
-                if self.api.take_throttled()
+                // HTTP retries are handled by the transport. For a 200 the
+                // floor is start-to-start, including time spent in the request.
+                if matches!(reply, Response::Http200(_)) {
+                    self.interval = floor;
+                    self.next = started.checked_add(floor).ok_or(Error::Deadline)?;
+                } else if self.api.take_throttled()
                     || matches!(reply, Response::RetryAfter(_))
                     || self.api.now().saturating_duration_since(started)
                         >= Duration::from_millis(500)
@@ -108,7 +118,7 @@ impl<A: Api> Requests<'_, A> {
                 }
             }
             match reply {
-                Response::Page(p) => return Ok(p),
+                Response::Page(p) | Response::Http200(p) => return Ok(p),
                 Response::RetryAfter(d) => {
                     if d >= self.deadline.saturating_duration_since(self.api.now()) {
                         return Err(Error::Deadline);

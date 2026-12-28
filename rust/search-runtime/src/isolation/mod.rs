@@ -386,8 +386,21 @@ pub(crate) fn project(rows: &mut [Member], policy: &Policy, incremental: bool) -
             return Err(Error::Isolation("project.native_set", "inventory"));
         }
     }
+    // docs.preflight_edges: the same 50 bps limit applies to every
+    // (source kind, library), hence also to their weighted global sum.
+    #[derive(Default)]
+    struct Budget {
+        total: usize,
+        missing: usize,
+        first_target: Option<Kind>,
+    }
+    let mut groups: BTreeMap<_, Budget> = BTreeMap::new();
     for i in 0..rows.len() {
         let r = &rows[i];
+        let Some(doc) = &r.public else { continue };
+        let budget = groups
+            .entry((kind(doc.key.kind), r.identity.library.clone()))
+            .or_default();
         let mut edges = vec![];
         for e in &r.source_edges {
             let key = (
@@ -395,12 +408,34 @@ pub(crate) fn project(rows: &mut [Member], policy: &Policy, incremental: bool) -
                 e.to.id.as_str(),
                 r.identity.library.as_str(),
             );
-            let target = rows
-                .binary_search_by(|m| slot(m).cmp(&key))
-                .map_err(|_| Error::Closure)?;
-            if rows[target].state.public() && r.state.public() {
-                edges.push(e.clone())
+            match rows.binary_search_by(|m| slot(m).cmp(&key)) {
+                Ok(index) => {
+                    let target = &rows[index];
+                    // M6 already knows the native D set from the proof pass.
+                    // Its gate prunes hidden links before preflight counts them.
+                    if policy.m6.is_some() && !target.state.public() {
+                        continue;
+                    }
+                    if target.state.public() {
+                        edges.push(e.clone());
+                    }
+                }
+                Err(_) => {
+                    let start = rows.partition_point(|m| {
+                        (m.identity.kind.as_str(), m.identity.id.as_str()) < (key.0, key.1)
+                    });
+                    if rows[start..]
+                        .iter()
+                        .take_while(|m| m.identity.kind == key.0 && m.identity.id == key.1)
+                        .any(|m| m.state.public())
+                    {
+                        return Err(Error::CrossLibrary);
+                    }
+                    budget.missing += 1;
+                    budget.first_target.get_or_insert(e.to.kind);
+                }
             }
+            budget.total += 1;
         }
         if let Some(d) = &mut rows[i].public {
             d.edges = edges;
@@ -408,6 +443,15 @@ pub(crate) fn project(rows: &mut [Member], policy: &Policy, incremental: bool) -
                 return Err(Error::Limit("edges"));
             }
             crate::canonical_base(d).map_err(|_| Error::Invalid)?;
+        }
+    }
+    for ((source, _), budget) in groups {
+        if budget.missing > budget.total / 200 {
+            return Err(match (source, budget.first_target) {
+                ("song", Some(Kind::Artist)) => Error::MissingSongArtist,
+                ("album", Some(Kind::Artist)) => Error::MissingAlbumArtist,
+                _ => Error::Closure,
+            });
         }
     }
     Ok(())

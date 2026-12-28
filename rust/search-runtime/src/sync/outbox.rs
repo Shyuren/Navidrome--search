@@ -165,7 +165,14 @@ impl Outbox {
             let result = old
                 .incremental(s, policy, &mut suspected, &cancel)
                 .inspect_err(|e| {
-                    if matches!(e, Error::Isolation(..)) {
+                    if matches!(
+                        e,
+                        Error::Isolation(..)
+                            | Error::Closure
+                            | Error::MissingSongArtist
+                            | Error::MissingAlbumArtist
+                            | Error::CrossLibrary
+                    ) {
                         source.isolation_error(e)
                     }
                 });

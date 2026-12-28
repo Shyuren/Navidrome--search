@@ -511,3 +511,146 @@ fn m6_private_edges_never_enter_a_public_document() {
         Err(Error::Isolation("project.manual_count", _))
     ));
 }
+
+#[test]
+fn http_success_is_start_to_start_even_after_throttle() {
+    struct Remote {
+        now: Instant,
+        starts: Vec<Instant>,
+        rtt: Duration,
+    }
+    impl Api for Remote {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.now += d
+        }
+        fn probe(&mut self, _: Instant) -> Result<(Scope, String)> {
+            Ok((scope(), "stable".into()))
+        }
+        fn descending(&mut self, _: Kind, _: usize, _: usize, _: Instant) -> Result<Response> {
+            self.starts.push(self.now);
+            if self.starts.len() == 2 {
+                return Ok(Response::RetryAfter(Duration::from_secs(3)));
+            }
+            self.now += self.rtt;
+            Ok(Response::Http200(Page {
+                total: 0,
+                rows: vec![],
+            }))
+        }
+    }
+    for ms in [5, 150, 600, 1500] {
+        let mut source = ApiSource {
+            api: Remote {
+                now: Instant::now(),
+                starts: vec![],
+                rtt: Duration::from_millis(ms),
+            },
+            page_size: 500,
+        };
+        source.scan(None).unwrap();
+        let starts = source.api.starts;
+        let step = Duration::from_millis(ms.max(20));
+        assert_eq!(starts.len(), 4);
+        assert_eq!(starts[1] - starts[0], step);
+        assert_eq!(starts[2] - starts[1], Duration::from_secs(3));
+        assert_eq!(starts[3] - starts[2], step);
+        assert_eq!(source.api.now - starts[3], step);
+    }
+}
+
+#[test]
+fn dangling_budget_is_per_source_kind_and_library_and_never_allows_cross_library() {
+    let mut rows = vec![row(Kind::Artist, "present")];
+    for i in 0..400 {
+        let mut song = row(Kind::Song, &format!("s{i}"));
+        song.doc.edges.push(edge(
+            Kind::Artist,
+            if i == 0 { "absent" } else { "present" },
+        ));
+        rows.push(song);
+    }
+    let mut src = Fake(rows);
+    let p = policy();
+    let pair = InventoryPair::read(&mut src, &p).unwrap();
+    let public = pair.passes().0.public();
+    assert!(public
+        .iter()
+        .find(|r| r.key.id == "s0")
+        .unwrap()
+        .edges
+        .is_empty());
+    let mut album = row(Kind::Album, "album");
+    album.doc.edges.push(edge(Kind::Artist, "absent"));
+    src.0.push(album);
+    assert!(matches!(
+        InventoryPair::read(&mut src, &p),
+        Err(Error::MissingAlbumArtist)
+    ));
+    src.0.pop();
+    src.0[1].doc.library = "2".into();
+    assert!(matches!(
+        InventoryPair::read(&mut src, &p),
+        Err(Error::MissingSongArtist)
+    ));
+    src.0[1].doc.edges[0] = edge(Kind::Artist, "present");
+    assert!(matches!(
+        InventoryPair::read(&mut src, &p),
+        Err(Error::CrossLibrary)
+    ));
+}
+
+#[test]
+fn m6_hidden_sources_with_unknown_targets_do_not_block_public_songs() {
+    let mut m = isolation::M6 {
+        decision: "A_modified_offline_only".into(),
+        songs: Default::default(),
+        artists: Default::default(),
+        native_d_keys: Default::default(),
+    };
+    let mut rows = vec![];
+    for (kind, id, name) in [
+        (Kind::Artist, "blank", " "),
+        (Kind::Song, "a", "Example secret:abcdef"),
+        (Kind::Song, "b", "Example secret:ghijkl"),
+    ] {
+        let mut r = row(kind, id);
+        r.doc.name = name.into();
+        let key = format!("api|1|{}|{id}", isolation::kind(kind));
+        let map = if kind == Kind::Song {
+            r.doc.edges.push(edge(Kind::Album, "unknown"));
+            &mut m.songs
+        } else {
+            &mut m.artists
+        };
+        map.insert(
+            hash(key.as_bytes()),
+            hash(format!("{key}|{name}").as_bytes()),
+        );
+        rows.push(r);
+    }
+    let mut native = row(Kind::Song, "native");
+    native.doc.name = "\u{92}Hidden".into();
+    native.doc.edges.push(edge(Kind::Artist, "unknown"));
+    rows.push(native);
+    let mut live = row(Kind::Song, "live");
+    live.doc.edges.push(edge(Kind::Artist, "blank"));
+    live.doc.edges.push(edge(Kind::Album, "visible"));
+    rows.extend([live, row(Kind::Album, "visible")]);
+    let pair = InventoryPair::read(
+        &mut Fake(rows),
+        &Policy {
+            m6: Some(m),
+            ..policy()
+        },
+    )
+    .unwrap();
+    let docs = pair.passes().0.public();
+    assert_eq!(docs.len(), 2);
+    assert_eq!(
+        docs.iter().find(|d| d.key.id == "live").unwrap().edges,
+        vec![edge(Kind::Album, "visible")]
+    );
+}

@@ -251,6 +251,7 @@ impl Upstream {
                                 &library.to_string(),
                                 updated,
                                 &data,
+                                sync::SourceKind::Db,
                             )?;
                             self.policy
                                 .validate_missing(&self.binding.source_key, row)?;
@@ -269,8 +270,15 @@ impl Upstream {
                     }
                     for library in libraries {
                         self.cancel.check()?;
-                        let row =
-                            record(kind, &cursor, &title, &library.to_string(), updated, &data)?;
+                        let row = record(
+                            kind,
+                            &cursor,
+                            &title,
+                            &library.to_string(),
+                            updated,
+                            &data,
+                            sync::SourceKind::Db,
+                        )?;
                         if let Some(m) = matched.as_deref_mut() {
                             m.accept(row)?
                         } else {

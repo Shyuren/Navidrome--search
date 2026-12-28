@@ -69,6 +69,7 @@ pub(super) fn record(
     library: &str,
     updated_at: i64,
     row: &Value,
+    source: SourceKind,
 ) -> Result<Record> {
     if id.trim().is_empty() || !library.parse::<i32>().is_ok_and(|value| value > 0) {
         return Err(Error::Invalid);
@@ -136,6 +137,7 @@ pub(super) fn record(
             }
         }
         if kind != Kind::Artist {
+            // sync_sources.role_edges only consumes explicit IDs, never participants.
             let mut edges = BTreeSet::new();
             for (camel, snake, role) in [
                 ("albumId", "album_id", "album"),
@@ -155,7 +157,11 @@ pub(super) fn record(
                 let items = value
                     .as_array()
                     .map_or(std::slice::from_ref(value), Vec::as_slice);
-                if items.len() > 32 || value.is_array() && !snake.ends_with("_ids") {
+                let plural = snake.ends_with("_ids");
+                if items.len() > 32
+                    || value.is_array() && !plural
+                    || plural && !value.is_array() && source == SourceKind::Api
+                {
                     return Err(Error::Invalid);
                 }
                 for item in items {
@@ -164,7 +170,7 @@ pub(super) fn record(
                     } else {
                         item.as_str().ok_or(Error::Invalid)?.to_owned()
                     };
-                    if target.trim().is_empty() {
+                    if target.trim().is_empty() || target.chars().count() > 255 {
                         return Err(Error::Invalid);
                     }
                     edges.insert((

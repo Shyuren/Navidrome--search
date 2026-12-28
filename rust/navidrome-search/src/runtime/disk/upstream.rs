@@ -41,6 +41,16 @@ fn retry_delay(value: &str) -> Option<Duration> {
     Some(at.saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH).ok()?))
 }
 
+async fn retry_wait(backoff: &mut Duration, minimum: Duration, deadline: Instant) -> Result<()> {
+    *backoff = (*backoff * 2).min(Duration::from_secs(2));
+    let delay = minimum.max(*backoff);
+    if delay >= deadline.saturating_duration_since(Instant::now()) {
+        return Err(Error::Deadline);
+    }
+    tokio::time::sleep(delay).await;
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Diagnostic {
     pub stage: &'static str,
@@ -67,7 +77,18 @@ impl Diagnostic {
             Error::Unauthorized => "unauthorized",
             Error::Forbidden => "forbidden",
             Error::Storage => "storage",
-            Error::Closure => "closure",
+            Error::Closure
+            | Error::MissingSongArtist
+            | Error::MissingAlbumArtist
+            | Error::CrossLibrary => {
+                self.subcode = Some(match error {
+                    Error::CrossLibrary => "closure.cross_library",
+                    Error::MissingSongArtist => "closure.song.artist.missing_target",
+                    Error::MissingAlbumArtist => "closure.album.artist.missing_target",
+                    _ => "closure.song.album.missing_target",
+                });
+                "closure"
+            }
             Error::Isolation(code, entity) => {
                 self.subcode = Some(code);
                 self.entity = Some(entity);
@@ -98,7 +119,6 @@ pub(super) struct Upstream {
     pub policy: super::Policy,
     pub gate: Option<super::quarantine::Gate>,
     pub bootstrap: bool,
-    throttled: bool,
     manual: BTreeSet<(String, String)>,
     pub diag: Diagnostic,
     full: bool,
@@ -135,7 +155,6 @@ impl Upstream {
             },
             gate: None,
             bootstrap: false,
-            throttled: false,
             manual: Default::default(),
             diag: Default::default(),
             full: false,
@@ -192,19 +211,19 @@ impl Upstream {
                 let status = response.status().as_u16();
                 self.diag.status = Some(status);
                 match status {
-                    429 => {
-                        self.throttled = true;
+                    // Pool maps transient connection failures/timeouts to 502.
+                    429 | 500 | 502..=504 => {
                         let delay = response
                             .headers()
                             .get("retry-after")
                             .and_then(|v| retry_delay(v.to_str().ok()?))
-                            .unwrap_or(Duration::from_secs(1));
-                        backoff = (backoff * 2).min(Duration::from_secs(2));
-                        let delay = delay.max(backoff);
-                        if delay >= deadline.saturating_duration_since(Instant::now()) {
-                            return Err(Error::Deadline);
-                        }
-                        tokio::time::sleep(delay).await;
+                            .unwrap_or(if status == 429 {
+                                Duration::from_secs(1)
+                            } else {
+                                Duration::ZERO
+                            });
+                        drop(response);
+                        retry_wait(&mut backoff, delay, deadline).await?;
                         return Ok(None);
                     }
                     200 => (),
@@ -217,7 +236,18 @@ impl Upstream {
                     .headers
                     .get("x-total-count")
                     .and_then(|value| value.to_str().ok()?.parse().ok());
-                let bytes = to_bytes(body, 16 << 20).await.map_err(|_| Error::Drift)?;
+                let bytes = match to_bytes(body, 16 << 20).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        if std::error::Error::source(&error)
+                            .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+                        {
+                            return Err(Error::Drift);
+                        }
+                        retry_wait(&mut backoff, Duration::ZERO, deadline).await?;
+                        return Ok(None);
+                    }
+                };
                 let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| Error::Invalid)?;
                 Ok(Some((parts.headers, body)))
             };
@@ -340,9 +370,6 @@ impl Api for &mut Upstream {
         self.manual.clear();
         self.missing.clear();
         self.created = None;
-    }
-    fn take_throttled(&mut self) -> bool {
-        std::mem::take(&mut self.throttled)
     }
     fn full_interval(&self) -> Duration {
         Duration::from_millis(
@@ -542,7 +569,7 @@ impl Api for &mut Upstream {
                         return Err(Error::Isolation("binding.duplicate", endpoint));
                     }
                 }
-                let projected = record(kind, id, raw, &library, updated, row)?;
+                let projected = record(kind, id, raw, &library, updated, row, SourceKind::Api)?;
                 if absent {
                     self.policy
                         .validate_missing(&self.binding.source_key, projected.clone())?;
@@ -557,6 +584,6 @@ impl Api for &mut Upstream {
                 Ok(projected)
             })
             .collect::<Result<_>>()?;
-        Ok(Response::Page(Page { total, rows }))
+        Ok(Response::Http200(Page { total, rows }))
     }
 }
