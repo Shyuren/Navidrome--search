@@ -541,11 +541,11 @@ impl Checkpoint {
                 .map(|r| r.updated_at)
                 .max()
                 .or_else(|| {
-                    // Only a verified empty replacement may start without a watermark.
+                    // A verified replacement with no visible rows has no source timestamp.
                     (replacing
                         && policy.m6.is_none()
                         && inv.proof.authoritative_counts == Counts::default()
-                        && inv.proof.missing_counts == Some(Counts::default()))
+                        && inv.proof.missing_counts.is_some())
                     .then_some(0)
                 })
                 .ok_or(Error::Inventory)?,
