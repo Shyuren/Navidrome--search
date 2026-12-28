@@ -46,9 +46,7 @@ impl PublishAuthority {
         Ok(c)
     }
     fn seal(&self, cp: Checkpoint, base: Option<Manifest>) -> Result<Candidate> {
-        let raw = bytes(&(&cp, &base))?;
-        let sealed = hash(&raw);
-        self.save(&sealed, &raw, false)?;
+        let sealed = self.save_json(&(&cp, &base))?;
         let staged_frozen = base.is_some() && self.rebuild_checkpoint()?.frozen;
         Ok(Candidate {
             cp,
@@ -62,6 +60,8 @@ impl PublishAuthority {
         candidate: Candidate,
         bundle: Option<(&CandidateVerifier<'_>, &Shard)>,
     ) -> Result<Receipt> {
+        self.reset_diagnostic();
+        self.trace.phase("publish.project", "candidate");
         hit(Cut::Bundle);
         let verified = if let Some((v, live)) = bundle {
             let id = &live.envelope.identity;
@@ -81,9 +81,11 @@ impl PublishAuthority {
                     && id.source_instance == s.source_instance
                     && id.owner_fingerprint == s.owner_fingerprint,
             )?;
-            let public = docs(&candidate.cp);
+
             for member in live.tasks.iter().flat_map(|task| task.members()) {
-                ensure(public.contains(&member.doc))?;
+                let id = Identity::of(&member.doc);
+                let i = checked(candidate.cp.rows.binary_search_by(|r| r.identity.cmp(&id)))?;
+                ensure(candidate.cp.rows[i].public.as_ref() == Some(&member.doc))?;
             }
             let task = &live.envelope.task_digest;
             let verified = checked(v.verify(task, live))?;
@@ -142,7 +144,9 @@ impl PublishAuthority {
         bundle: Option<Bundle>,
         recheck: impl FnOnce() -> Result<()>,
     ) -> Result<Receipt> {
-        ensure(load(&self.root, &c.sealed)? == bytes(&(&c.cp, &c.base))?)?;
+        self.trace.phase("publish.project", "seal");
+        stream::verify(&self.root, &c.sealed, &(&c.cp, &c.base))?;
+        self.trace.phase("publish.project", "candidate");
         hit(Cut::Catch);
         let active = self.active()?;
         let mut cp = c.cp;
@@ -196,8 +200,12 @@ impl PublishAuthority {
         };
         self.validate(&cp)?;
         hit(Cut::Caught);
+        if bundle.is_some() {
+            self.trace.phase("bindings.open", "identity");
+        }
         let kb = bundle.as_ref().map(|b| b.mount(&self.root)).transpose()?;
         checked(self.catalog.select_snapshot(kb.clone()))?;
+        self.trace.phase("publish.project", "begin");
         let through = checked(cp.position.wire())?.0;
         let rid = "0".repeat(32);
         let begin = wire::Begin {
@@ -214,6 +222,7 @@ impl PublishAuthority {
         let mut parts = vec![];
         let mut counts = vec![0; 3];
         let mut docs = cp.rows.iter().filter_map(|m| m.public.as_ref()).cloned();
+        self.trace.phase("publish.project", "projection");
         let verifier = verifier(&bundle)?;
         loop {
             let mut chunk: Vec<_> = docs.by_ref().take(sync::MAX_DOCS).collect();
@@ -222,8 +231,11 @@ impl PublishAuthority {
             }
             for d in &mut chunk {
                 counts[d.key.kind as usize] += 1;
-                project(&verifier, &kb, d)?;
+                project(&verifier, &kb, d, |code| {
+                    self.trace.phase("publish.project", code)
+                })?;
             }
+            self.trace.phase("publish.project", "batch");
             let part = parts.len();
             let sha = checked(part_sha256(&chunk))?;
             let batch = wire::Batch {
@@ -239,12 +251,16 @@ impl PublishAuthority {
             parts.push(sha);
         }
         let chain = chain_digest(&parts);
+        self.trace.phase("publish.project", "candidate");
         checked(self.catalog.verify_candidate(
             &gen,
             &chain,
             &counts,
             kb.as_ref().map(|h| h.identity()),
         ))?;
+        if bundle.is_some() {
+            self.trace.phase("bindings.open", "marks");
+        }
         recheck()?;
         let body = Body::Publish {
             tx: gen,
@@ -255,6 +271,7 @@ impl PublishAuthority {
         };
         // Never clear the parent. A crash leaves even the candidate fenced
         // until recovery can prove the active manifest and its receipt.
+        self.trace.phase("publish.outbox", "open");
         let held = rebuilding.then(|| Self::held(&cp));
         let out = self.outbox(held.as_ref().unwrap_or(&cp), true)?;
         let receipt = self.publish(
@@ -269,6 +286,7 @@ impl PublishAuthority {
             removed,
         )?;
         if rebuilding {
+            self.trace.phase("publish.outbox", "activate");
             self.activate_baseline(&cp, &out)?;
         }
         Ok(receipt)

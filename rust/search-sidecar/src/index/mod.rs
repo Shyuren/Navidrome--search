@@ -556,19 +556,41 @@ pub fn open_mmap(path: &Path) -> Result<Index, Error> {
     Ok(idx)
 }
 pub(crate) fn documents(idx: &Index) -> Result<Vec<Doc>, Error> {
-    let reader = idx.reader().map_err(|_| Error::Corrupt)?;
+    let mut docs = Vec::new();
+    visit_documents(idx, |d| {
+        docs.push(d);
+        Ok(())
+    })
+    .map_err(|_| Error::Corrupt)?;
+    Ok(docs)
+}
+#[derive(Clone, Copy, Debug)]
+pub enum DocumentError {
+    Reader,
+    Segment,
+    Record,
+    Decode,
+    Rejected,
+}
+pub(crate) fn visit_documents(
+    idx: &Index,
+    mut visit: impl FnMut(Doc) -> Result<(), DocumentError>,
+) -> Result<(), DocumentError> {
+    let reader = idx.reader().map_err(|_| DocumentError::Reader)?;
     let searcher = reader.searcher();
     let field = idx
         .schema()
         .get_field("record")
-        .map_err(|_| Error::Schema)?;
-    let mut docs = Vec::with_capacity(searcher.num_docs() as usize);
+        .map_err(|_| DocumentError::Reader)?;
+
     for segment in searcher.segment_readers() {
-        let store = segment.get_store_reader(1).map_err(|_| Error::Corrupt)?;
+        let store = segment
+            .get_store_reader(1)
+            .map_err(|_| DocumentError::Segment)?;
         for id in segment.doc_ids_alive() {
             let row = store
                 .get::<TantivyDocument>(id)
-                .map_err(|_| Error::Corrupt)?;
+                .map_err(|_| DocumentError::Segment)?;
             #[derive(Deserialize)]
             struct Stored {
                 doc: Doc,
@@ -576,15 +598,15 @@ pub(crate) fn documents(idx: &Index) -> Result<Vec<Doc>, Error> {
             let bytes = row
                 .get_first(field)
                 .and_then(|v| v.as_bytes())
-                .ok_or(Error::Corrupt)?;
-            docs.push(
+                .ok_or(DocumentError::Record)?;
+            visit(
                 serde_json::from_slice::<Stored>(bytes)
-                    .map_err(|_| Error::Corrupt)?
+                    .map_err(|_| DocumentError::Decode)?
                     .doc,
-            )
+            )?;
         }
     }
-    Ok(docs)
+    Ok(())
 }
 pub(crate) fn contains(idx: &Index, refs: &[Key]) -> Result<bool, Error> {
     use tantivy::{

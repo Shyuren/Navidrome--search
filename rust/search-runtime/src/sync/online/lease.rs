@@ -89,7 +89,7 @@ impl OnlineLease {
                 Acquire {
                     v: 1,
                     rid: "0".repeat(32),
-                    budget_ms: 100,
+                    budget_ms: budget.acquire_ms(),
                     gen: stamp.generation.clone(),
                 },
                 enhanced,
@@ -109,7 +109,14 @@ impl OnlineLease {
             budget: budget.clone(),
             searched: AtomicBool::new(false),
         };
+        #[cfg(test)]
+        if budget.acquire_ms() > 100 {
+            std::thread::sleep(std::time::Duration::from_millis(
+                crate::publish::READER_DELAY.replace(0),
+            ));
+        }
         session.validate()?;
+        budget.check(Instant::now())?;
         Ok(session)
     }
     fn validate(&self) -> Result<(), SearchError> {
@@ -125,6 +132,7 @@ impl OnlineLease {
         if g.closed
             || stamp != self.stamp
             || routing != self.routing
+            || stamp.generation != g.reader.gen
             || stamp.physical_revision.0 != g.reader.rev
             || stamp.visible_seq.0 != g.reader.seq
         {

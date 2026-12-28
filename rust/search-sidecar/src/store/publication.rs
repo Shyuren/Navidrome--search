@@ -46,12 +46,18 @@ impl Catalog {
         self.replacement_fences(&s.m, &spool, &mut s.deleted.clone())
     }
     pub fn readback(&self) -> R<Option<Readback>> {
+        self.readback_with(|_| {})
+    }
+    pub fn readback_with(&self, mut phase: impl FnMut(&'static str)) -> R<Option<Readback>> {
+        phase("active");
         let s = self.lock()?;
         let Some(g) = &s.m.active else {
             return Ok(None);
         };
         let t = s.m.gens.get(g).ok_or(Error::Corrupt)?;
+        phase("parts");
         self.visit_parts(t, |_| Ok(()))?;
+        phase("checksum");
         let index = s.index.as_ref().ok_or(Error::Corrupt)?;
         require(index.validate_checksum().map_err(bad)?.is_empty())?;
         if let Some(last) = s.m.log.last().filter(|d| d.gen == *g) {
@@ -60,7 +66,9 @@ impl Catalog {
                     == Some(hash(&serde_json::to_vec(&**last).map_err(bad)?)),
             )?;
         }
+        phase("kb_reader");
         require(t.kb.is_some() == s.kb.is_some())?;
+        phase("publication");
         Ok(Some(Readback {
             generation: g.clone(),
             revision: s.m.rev,

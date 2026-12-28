@@ -3,7 +3,7 @@ use crate::config::SyncConfig;
 use search_runtime::{
     isolation::Policy,
     journal::{self, hash},
-    publish::{PublishAuthority, SealedBindings},
+    publish::{Install, PublishAuthority, SealedBindings},
     sync::{self, InventoryPair, OnlineReader, Scope},
 };
 use std::{
@@ -43,6 +43,7 @@ impl Disk {
         self.cancel.check().map_err(|_| journal::Failure::Invalid)
     }
     fn install(&self, writer: &PublishAuthority) -> journal::Result<()> {
+        writer.installing(Install::Checkpoint);
         self.install_checkpoint(writer, writer.checkpoint()?)
     }
     fn install_checkpoint(
@@ -50,6 +51,7 @@ impl Disk {
         writer: &PublishAuthority,
         checkpoint: sync::Checkpoint,
     ) -> journal::Result<()> {
+        writer.installing(Install::View);
         let Some(manifest) = writer.active()? else {
             return Ok(());
         };
@@ -89,6 +91,7 @@ impl Disk {
             explicit,
             libraries,
         });
+        writer.installing(Install::Refresh);
         self.control().refresh(|route| self.probe(route))
     }
     fn invalidate(&self) {
@@ -175,6 +178,7 @@ struct Worker {
 }
 impl Worker {
     fn cycle(&mut self) -> journal::Result<bool> {
+        self.writer.reset_diagnostic();
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| journal::Failure::Invalid)?;
@@ -220,7 +224,11 @@ impl Worker {
             }
             self.disk.check_running()?;
             self.disk.invalidate();
-            if self.upstream.failed {
+            let publication = self.writer.diagnostic();
+            if self.upstream.failed
+                || publication.publish_observation == "unknown"
+                || publication.stage == "publish.finish"
+            {
                 return Err(journal::Failure::Invalid);
             }
             // Do not turn a frozen M6 increment into an implicit full rebuild.
@@ -278,7 +286,6 @@ impl Worker {
         self.disk.check_running()?;
         self.upstream.diag.stage("publish");
         if let Some(bindings) = &self.bindings {
-            self.upstream.diag.stage("bindings");
             self.writer.publish_sealed(candidate, bindings)?;
         } else {
             self.writer.publish_full(candidate, None)?;
@@ -296,6 +303,7 @@ impl Worker {
         while self.disk.cancel.check().is_ok() {
             self.disk.activity.write().unwrap().poll = "running";
             let result = self.cycle();
+            let diag = self.writer.diagnostic();
             if self.disk.cancel.check().is_err() {
                 break;
             }
@@ -305,7 +313,16 @@ impl Worker {
                     Ok(changed) => {
                         state.poll = "ok";
                         if changed {
-                            state.publish = "ok"
+                            state.publish = "ok";
+                            if let Ok(serde_json::Value::Object(metrics)) =
+                                serde_json::to_value(diag)
+                            {
+                                if let Some(fields) = state.diagnostic.as_object_mut() {
+                                    fields.extend(metrics)
+                                } else {
+                                    state.diagnostic = metrics.into()
+                                }
+                            }
                         }
                     }
                     Err(_) => {
@@ -314,6 +331,19 @@ impl Worker {
                         state.errors += 1;
                         state.publish = "unavailable";
                         state.diagnostic = self.upstream.diag.fields();
+                        if !diag.stage.is_empty()
+                            && (self.upstream.diag.stage == "publish"
+                                || matches!(diag.stage, "publish.install" | "publish.finish")
+                                || diag.publish_observation == "unknown")
+                        {
+                            state.diagnostic["last_error_stage"] = diag.stage.into();
+                            state.diagnostic["last_error_subcode"] = diag.subcode.into();
+                            if let (Some(fields), Ok(serde_json::Value::Object(metrics))) =
+                                (state.diagnostic.as_object_mut(), serde_json::to_value(diag))
+                            {
+                                fields.extend(metrics);
+                            }
+                        }
                         eprintln!("{}", state.diagnostic);
                     }
                 }

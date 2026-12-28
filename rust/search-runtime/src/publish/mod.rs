@@ -25,6 +25,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod compare;
+mod diagnostic;
+mod stream;
+pub use diagnostic::{Diagnostic, Install};
+#[cfg(test)]
+thread_local! {pub(crate) static READER_DELAY:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 mod delta;
 mod sealed;
 pub use sealed::SealedBindings;
@@ -184,8 +190,8 @@ fn entity(id: &Identity) -> Result<InstanceRef> {
         entity_instance: id.instance.clone(),
     })
 }
-fn docs(cp: &Checkpoint) -> Vec<Doc> {
-    cp.rows.iter().filter_map(|m| m.public.clone()).collect()
+fn docs(cp: &Checkpoint) -> impl Iterator<Item = &Doc> {
+    cp.rows.iter().filter_map(|m| m.public.as_ref())
 }
 fn verifier(bundle: &Option<Bundle>) -> Result<Option<sealed::Verifier>> {
     bundle
@@ -198,31 +204,21 @@ fn project(
     verifier: &Option<sealed::Verifier>,
     kb: &Option<Arc<dyn KbSnapshot>>,
     d: &mut Doc,
+    failed: impl Fn(&'static str),
 ) -> Result<()> {
     if let Some(h) = kb {
         if verifier.is_some() && d.key.kind == Kind::Song {
             d.instance.clone_from(&d.key.id);
         }
-        let projection = checked(h.lookup(d))?;
+        let projection = checked(h.lookup(d)).inspect_err(|_| failed("lookup"))?;
         if let Some(check) = verifier.as_ref().filter(|_| d.key.kind == Kind::Song) {
-            check.verify(d, &projection)?;
+            check
+                .verify(d, &projection)
+                .inspect_err(|_| failed("projection"))?;
         }
         projection.apply(d)
     }
     Ok(())
-}
-fn compare(cp: &Checkpoint, mut rows: Vec<Doc>, sealed: bool) -> Result<()> {
-    let mut expected = docs(cp);
-    if sealed {
-        for row in &mut expected {
-            if row.key.kind == Kind::Song {
-                row.instance.clone_from(&row.key.id);
-            }
-        }
-    }
-    expected.sort_by_cached_key(Identity::of);
-    rows.sort_by_cached_key(Identity::of);
-    ensure(expected == rows)
 }
 pub struct Candidate {
     staged_frozen: bool,
@@ -231,6 +227,7 @@ pub struct Candidate {
     base: Option<Manifest>,
 }
 pub struct PublishAuthority {
+    pub(crate) trace: diagnostic::Trace,
     pub(crate) root: PathBuf,
     pub(crate) control: Arc<CoordinatorControl>,
     pub(crate) catalog: Arc<Catalog>,
@@ -289,7 +286,7 @@ impl PublishAuthority {
         enhanced: bool,
         kb_source: Option<&str>,
         budget: &Budget,
-    ) -> Result<sync::SnapshotSession> {
+    ) -> std::result::Result<sync::SnapshotSession, SearchError> {
         let control = self.control.clone();
         let stamp = s.clone();
         let route = control.snapshot();
@@ -307,14 +304,7 @@ impl PublishAuthority {
                 }
             }),
         };
-        checked(sync::SnapshotSession::acquire(
-            self.catalog.clone(),
-            fence,
-            s,
-            kb_source,
-            enhanced,
-            budget,
-        ))
+        sync::SnapshotSession::acquire(self.catalog.clone(), fence, s, kb_source, enhanced, budget)
     }
     pub fn acquire(
         &self,
@@ -328,7 +318,7 @@ impl PublishAuthority {
         let source = self.binding_source(&m)?;
         self.control.acquire(|s| {
             ensure(s == &m.stamp)?;
-            self.session(s, enhanced, source.as_deref(), budget)
+            checked(self.session(s, enhanced, source.as_deref(), budget))
         })
     }
     pub fn binding_source(&self, manifest: &Manifest) -> Result<Option<String>> {
@@ -336,43 +326,105 @@ impl PublishAuthority {
             .bundle
             .map(|bundle| bundle.manifest.source_instance))
     }
-    pub(crate) fn evidence(&self, m: &Manifest) -> Result<Evidence> {
-        let disk = checked(self.catalog.readback())?.ok_or(Invalid)?;
+    pub(crate) fn evidence(&self, m: &Manifest) -> Result<Evidence<stream::VerifiedShadow>> {
+        self.confirm(m, None)
+    }
+    fn confirm(
+        &self,
+        m: &Manifest,
+        borrowed: Option<&Checkpoint>,
+    ) -> Result<Evidence<stream::VerifiedShadow>> {
+        let phase = |code| self.trace.phase("publish.readback", code);
+        let disk = checked(self.catalog.readback_with(phase))?.ok_or(Invalid)?;
         let active: Manifest = serde_json::from_str(&disk.publication)?;
-        let shadow = load(&self.root, &m.shadow_digest)?;
-        let cp: Checkpoint = serde_json::from_slice(&shadow)?;
+        let owned;
+        self.trace.phase("publish.shadow", "digest");
+        let (cp, shadow) = if let Some(cp) = borrowed {
+            (cp, stream::verify(&self.root, &m.shadow_digest, cp)?)
+        } else {
+            let (cp, proof) = stream::load(&self.root, &m.shadow_digest).inspect_err(|e| {
+                if matches!(e, journal::Failure::Json(_)) {
+                    self.trace.phase("publish.shadow", "decode")
+                }
+            })?;
+            owned = cp;
+            (&owned, proof)
+        };
+        self.trace.phase("publish.confirm", "source_digest");
         let private_source = load(&self.root, &m.source_digest)?;
         let src: Private = serde_json::from_slice(&private_source)?;
-        let s = stamp(&cp)?;
-        ensure(
-            src.scope == cp.proof
-                && s == m.stamp
-                && disk.generation == s.generation
-                && disk.revision == s.physical_revision.0
-                && disk.sequence == s.visible_seq.0
-                && disk.kb == src.bundle.as_ref().map(Bundle::identity),
+        self.trace.phase("publish.shadow", "scope");
+        ensure(src.scope == cp.proof)?;
+        let check = |ok, code| {
+            self.trace.phase("publish.stamp", code);
+            ensure(ok)
+        };
+        self.trace.phase("publish.stamp", "sequence");
+        let s = stamp(cp)?;
+        check(
+            disk.generation == s.generation && s.generation == m.stamp.generation,
+            "generation",
         )?;
-        if let Some(b) = &src.bundle {
-            ensure(
-                b.manifest.alias_version == s.alias_version
-                    && b.manifest.owner_fingerprint == s.owner_fingerprint,
-            )?;
-        }
-        compare(
-            &cp,
-            checked(self.catalog.documents())?,
-            src.bundle
-                .as_ref()
-                .is_some_and(|bundle| bundle.sealed.is_some()),
+        check(
+            disk.revision == s.physical_revision.0
+                && s.physical_revision == m.stamp.physical_revision
+                && s.logical_revision == m.stamp.logical_revision,
+            "revision",
         )?;
-        let reader = self
-            .session(
-                &s,
-                disk.kb.is_some(),
-                disk.kb.as_ref().map(|kb| kb.source_instance.as_str()),
-                &Budget::default(),
-            )?
+        check(
+            disk.sequence == s.visible_seq.0 && s.visible_seq == m.stamp.visible_seq,
+            "sequence",
+        )?;
+        check(
+            disk.kb == src.bundle.as_ref().map(Bundle::identity)
+                && s.kb_version == m.stamp.kb_version
+                && s.bindings_digest == m.stamp.bindings_digest,
+            "kb_identity",
+        )?;
+        check(
+            s.alias_version == m.stamp.alias_version
+                && src
+                    .bundle
+                    .as_ref()
+                    .is_none_or(|b| b.manifest.alias_version == s.alias_version),
+            "alias_version",
+        )?;
+        check(
+            s.owner_fingerprint == m.stamp.owner_fingerprint
+                && src
+                    .bundle
+                    .as_ref()
+                    .is_none_or(|b| b.manifest.owner_fingerprint == s.owner_fingerprint),
+            "owner",
+        )?;
+        check(s == m.stamp, "identity")?;
+        self.compare(cp, src.bundle.as_ref().is_some_and(|b| b.sealed.is_some()))?;
+        self.trace.phase("publish.reader", "identity");
+        let start = std::time::Instant::now();
+        let session = self.session(
+            &s,
+            disk.kb.is_some(),
+            disk.kb.as_ref().map(|kb| kb.source_instance.as_str()),
+            &Budget::publication(),
+        );
+        self.trace
+            .update(|d| d.publish_reader_acquire_ms = start.elapsed().as_millis() as u64);
+        let reader = session
+            .map_err(|error| {
+                self.trace.phase(
+                    "publish.reader",
+                    match error {
+                        SearchError::Deadline => "deadline",
+                        SearchError::Stale => "stale",
+                        SearchError::Engine(wire::Error::Unready | wire::Error::Busy)
+                        | SearchError::Cancelled => "unready",
+                        _ => "identity",
+                    },
+                );
+                Invalid
+            })?
             .stamp();
+        self.trace.phase("publish.confirm", "intent");
         let intent = self.intent(m)?;
         let e = Evidence {
             active,
@@ -382,7 +434,10 @@ impl PublishAuthority {
             parts: disk.parts,
             shadow,
         };
-        e.verify(m)?;
+        if let Some(code) = e.mismatch(m) {
+            self.trace.phase("publish.confirm", code);
+            return Err(Invalid);
+        }
         Ok(e)
     }
     pub(crate) fn intent(&self, m: &Manifest) -> Result<PublishIntent> {
@@ -419,6 +474,7 @@ impl PublishAuthority {
         chain_digest: String,
         removed: BTreeSet<Identity>,
     ) -> Result<Receipt> {
+        self.trace.phase("publish.prepare", "checkpoint");
         self.validate(cp)?;
         let stamp = stamp(cp)?;
         let mut fences = vec![];
@@ -439,15 +495,17 @@ impl PublishAuthority {
             }
         }
         hit(Cut::Private);
+        self.trace.phase("publish.prepare", "source_write");
+        let source_digest = digest(&src)?;
+        self.save(&source_digest, &bytes(&src)?, false)?;
+        hit(Cut::SourceSaved);
+        self.trace.phase("publish.prepare", "shadow_write");
         let target = Manifest {
             stamp,
-            source_digest: digest(&src)?,
-            shadow_digest: digest(cp)?,
+            source_digest,
+            shadow_digest: self.save_json(cp)?,
             chain_digest,
         };
-        self.save(&target.source_digest, &bytes(&src)?, false)?;
-        hit(Cut::SourceSaved);
-        self.save(&target.shadow_digest, &bytes(cp)?, false)?;
         hit(Cut::Written);
         let p = PublishIntent {
             target,
@@ -456,36 +514,54 @@ impl PublishAuthority {
             forward: None,
         };
         hit(Cut::Intent);
+        self.trace.phase("publish.prepare", "intent");
         self.save(&format!("intent-{}", digest(&p.target)?), &bytes(&p)?, true)?;
         hit(Cut::IntentSaved);
         if let Some(batch) = src.batch {
             self.save(&format!("batch-{batch}"), &bytes(&p.target)?, false)?;
         }
         hit(Cut::Synced);
+        self.trace.phase("publish.prepare", "journal");
         if let Some(r) = self.control.prepare(p)? {
             return Ok(r);
         }
         hit(Cut::Prepared);
-        self.execute()
+        self.execute(Some(cp))
     }
-    pub(crate) fn execute(&self) -> Result<Receipt> {
+    pub(crate) fn execute(&self, cp: Option<&Checkpoint>) -> Result<Receipt> {
+        self.trace.phase("publish.apply", "pending");
         let receipt = self
             .control
-            .publish(|p| match self.apply(p) {
-                Ok(e) => {
-                    hit(Cut::Receipt);
-                    Observation::Applied(Box::new(e), p.receipt())
-                }
-                Err(_) => Observation::Unknown,
-            })?
+            .publish_proof(
+                |p| match self.apply(p, cp) {
+                    Ok(e) => {
+                        hit(Cut::Receipt);
+                        self.trace.update(|d| d.publish_observation = "applied");
+                        self.trace.phase("publish.confirm", "receipt");
+                        Observation::Applied(Box::new(e), p.receipt())
+                    }
+                    Err(_) => {
+                        self.trace.update(|d| d.publish_observation = "unknown");
+                        Observation::Unknown
+                    }
+                },
+                |code| self.trace.finish(code),
+            )?
             .ok_or(Invalid)?;
         hit(Cut::Received);
         Ok(receipt)
     }
-    fn apply(&self, p: &PublishIntent) -> Result<Evidence> {
+    fn apply(
+        &self,
+        p: &PublishIntent,
+        cp: Option<&Checkpoint>,
+    ) -> Result<Evidence<stream::VerifiedShadow>> {
+        self.trace.phase("publish.apply", "intent");
         ensure(self.intent(&p.target)? == *p)?;
         let src = private(&self.root, &p.target)?;
+        self.trace.phase("publish.apply", "scope");
         ensure((self.probe)(&src.scope.scope))?;
+        self.trace.phase("publish.apply", "catalog_commit");
         checked(
             self.catalog
                 .arm_publication(serde_json::to_string(&p.target)?),
@@ -509,7 +585,11 @@ impl PublishAuthority {
                     counts: counts.clone(),
                     digest: digest.clone(),
                 }))?;
-                ensure(reply.gen == *tx && reply.visible == *through)?;
+                self.trace.update(|d| d.publish_catalog_applied = true);
+                self.trace.phase("publish.apply", "reply_generation");
+                ensure(reply.gen == *tx)?;
+                self.trace.phase("publish.apply", "reply_seq");
+                ensure(reply.visible == *through)?;
             }
             Body::Delta {
                 gen,
@@ -541,18 +621,17 @@ impl PublishAuthority {
                     from: *from,
                     events,
                 }))?;
+                self.trace.update(|d| d.publish_catalog_applied = true);
+                self.trace.phase("publish.apply", "reply_seq");
                 ensure(
                     reply.applied == count as u64 && reply.visible == p.target.stamp.visible_seq.0,
                 )?;
             }
         }
-        self.evidence(&p.target)
+        self.confirm(&p.target, cp)
     }
     fn shadow(&self, m: &Manifest) -> Result<Checkpoint> {
-        Ok(serde_json::from_slice(&load(
-            &self.root,
-            &m.shadow_digest,
-        )?)?)
+        Ok(stream::load(&self.root, &m.shadow_digest)?.0)
     }
 }
 const REBUILD: &str = "awaiting_full_receipt";

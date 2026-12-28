@@ -1394,6 +1394,17 @@ impl Catalog {
         }
         Ok(l.engine.clone())
     }
+    /// Visits live records under the catalog lock. The callback must not re-enter the catalog.
+    pub fn visit_documents(
+        &self,
+        visit: impl FnMut(Doc) -> Result<(), index::DocumentError>,
+    ) -> Result<(), index::DocumentError> {
+        let state = self.lock().map_err(|_| index::DocumentError::Reader)?;
+        index::visit_documents(
+            state.index.as_ref().ok_or(index::DocumentError::Reader)?,
+            visit,
+        )
+    }
     pub fn documents(&self) -> R<Vec<Doc>> {
         index::documents(self.lock()?.index.as_ref().ok_or(Error::Unready)?)
     }

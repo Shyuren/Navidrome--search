@@ -784,3 +784,165 @@ fn isolation_freeze_requires_receipted_full_before_delta() {
         verify(&dir.open(false), "child", 3, 1, 1, 1);
     }
 }
+
+#[test]
+fn streaming_comparison_rejects_slot_and_content_corruption() {
+    let dir = Temp::new(110001);
+    let mut w = dir.open(true);
+    let mut source = Source::new(&w, 1);
+    source.full(&mut w, "base");
+    let cp = w.checkpoint().unwrap();
+    let docs = w.catalog.documents().unwrap();
+    let compare = |cp: &Checkpoint, rows: Vec<Doc>, sealed: bool, code: &str| {
+        let result = w.compare_with(cp, sealed, |visit| rows.into_iter().try_for_each(visit));
+        if code.is_empty() {
+            result.unwrap();
+            return;
+        }
+        assert!(result.is_err());
+        let diag = w.diagnostic();
+        assert_eq!((diag.stage, diag.subcode), ("publish.compare", code));
+    };
+    let mut other = docs[0].clone();
+    other.key.id = "substitution".into();
+    compare(&cp, vec![other.clone(), docs[1].clone()], false, "extra");
+    compare(&cp, docs[..1].to_vec(), false, "missing");
+    compare(&cp, vec![docs[0].clone(); 2], false, "duplicate");
+    let mut more = docs.clone();
+    more.push(other);
+    compare(&cp, more, false, "extra");
+    let mut private = cp.clone();
+    private.rows[0].public = None;
+    compare(&private, docs.clone(), false, "extra");
+    let mut across = cp.clone();
+    let mut second = across.rows[0].clone();
+    second.identity.library = "2".into();
+    second.identity.instance = "second".into();
+    let d = second.public.as_mut().unwrap();
+    d.library = "2".into();
+    d.instance = "second".into();
+    across.rows.insert(1, second);
+    let mut rows: Vec<_> = super::docs(&across).cloned().collect();
+    compare(&across, rows.clone(), false, "");
+    rows[1].instance = rows[0].instance.clone();
+    compare(&across, rows, false, "instance");
+    compare(&cp, docs.clone(), true, "instance");
+    let mut canonical = docs.clone();
+    for d in &mut canonical {
+        d.instance.clone_from(&d.key.id);
+    }
+    compare(&cp, canonical, true, "");
+    let mut rows = docs.clone();
+    rows[0].edges.push(wire::Edge {
+        to: docs[1].key.clone(),
+        role: wire::EdgeRole::Primary,
+        relation: "changed".into(),
+    });
+    compare(&cp, rows, false, "edges");
+    let mut rows = docs.clone();
+    rows[0].aliases.push("changed".into());
+    compare(&cp, rows, false, "fields");
+    let mut rows = docs;
+    rows[0].year = Some(2000);
+    compare(&cp, rows, false, "fields");
+}
+
+#[test]
+fn reader_budget_unknown_and_cold_receipt_recovery() {
+    assert_eq!(Budget::HARD, std::time::Duration::from_millis(100));
+    let dir = Temp::new(110002);
+    let mut w = dir.open(true);
+    let mut src = Source::new(&w, 2);
+    READER_DELAY.set(150);
+    src.full(&mut w, "base");
+    let diag = w.diagnostic();
+    assert!(diag.publish_reader_acquire_ms >= 150 && diag.publish_finish_written);
+    let c = src.stage(&w, "next");
+    READER_DELAY.set(5010);
+    assert!(w.publish_full(c, None).is_err());
+    let d = w.diagnostic();
+    assert_eq!(
+        (d.stage, d.subcode, d.publish_observation),
+        ("publish.reader", "deadline", "unknown")
+    );
+    assert!(
+        d.publish_catalog_applied
+            && !d.publish_finish_written
+            && d.publish_reader_acquire_ms >= 5000
+    );
+    assert_eq!(
+        (
+            d.publish_expected_docs,
+            d.publish_readback_docs,
+            d.publish_compare_checked
+        ),
+        (2, 2, 2)
+    );
+    assert_eq!(w.catalog.reader_counts().unwrap().0, 0);
+    let pending = w.control.pending().unwrap().unwrap();
+    assert_eq!(w.catalog.readback().unwrap().unwrap().generation, "next");
+    assert_ne!(w.active().unwrap().unwrap(), pending.target);
+    drop(w);
+    for _ in 0..2 {
+        let w = dir.open(false);
+        assert!(w.control.pending().unwrap().is_none());
+        assert_eq!(w.active().unwrap().unwrap(), pending.target);
+        verify(&w, "next", 2, 0, 0, 0);
+    }
+}
+
+#[test]
+fn seal_and_shadow_byte_integrity() {
+    let dir = Temp::new(110003);
+    let mut w = dir.open(true);
+    let mut src = Source::new(&w, 3);
+    let c = src.stage(&w, "base");
+    let corrupt = |id: &str| {
+        let path = dir.0.join(id);
+        let mut data = fs::read(&path).unwrap();
+        let i = data.windows(9).position(|s| s == b"yesterday").unwrap();
+        data[i] = b'Y';
+        fs::write(path, data).unwrap();
+    };
+    corrupt(&c.sealed);
+    assert!(w.publish_full(c, None).is_err());
+    assert_eq!(w.diagnostic().subcode, "seal");
+    src.full(&mut w, "base");
+    let m = w.active().unwrap().unwrap();
+    let cp = w.checkpoint().unwrap();
+    corrupt(&m.shadow_digest);
+    assert!(w.confirm(&m, Some(&cp)).is_err());
+    assert_eq!(w.diagnostic().stage, "publish.shadow");
+    assert!(w.evidence(&m).is_err());
+}
+
+#[test]
+fn outbox_exact_baseline_and_scope_conflict() {
+    let dir = Temp::new(110004);
+    let w = dir.open(true);
+    let cp = Source::new(&w, 4).stage(&w, "base").cp;
+    let path = dir.0.join("baseline");
+    drop(Outbox::open(&path, &cp).unwrap());
+    let mut changed = cp.clone();
+    changed.updated_at += 1;
+    assert!(matches!(
+        Outbox::open_traced(&path, &changed, true, |_| {}),
+        Err(sync::Error::Conflict)
+    ));
+    assert_eq!(
+        Outbox::open(&path, &changed).unwrap().current().unwrap(),
+        cp
+    );
+    changed.proof.scope.source_key.push('x');
+    assert!(matches!(
+        Outbox::open(&path, &changed),
+        Err(sync::Error::Conflict)
+    ));
+    assert_eq!(
+        Outbox::open_traced(&path, &cp, true, |_| {})
+            .unwrap()
+            .current()
+            .unwrap(),
+        cp
+    );
+}

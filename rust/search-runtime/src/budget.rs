@@ -11,6 +11,7 @@ pub type Budget = QueryBudget;
 #[derive(Debug, Clone)]
 pub struct QueryBudget {
     start: Instant,
+    hard: Duration,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -18,6 +19,7 @@ impl Default for QueryBudget {
     fn default() -> Self {
         Self {
             start: Instant::now(),
+            hard: Self::HARD,
             cancelled: Arc::default(),
         }
     }
@@ -34,6 +36,15 @@ impl QueryBudget {
     pub const EXPAND: Duration = Duration::from_millis(35);
     pub const RESERVE_MAIN: Duration = Duration::from_millis(40);
 
+    pub(crate) fn publication() -> Self {
+        Self {
+            hard: Duration::from_secs(5),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn acquire_ms(&self) -> u64 {
+        self.hard.as_millis() as u64
+    }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -46,7 +57,7 @@ impl QueryBudget {
         self.start + Self::SOFT
     }
     pub fn hard_deadline(&self) -> Instant {
-        self.start + Self::HARD
+        self.start + self.hard
     }
     pub fn rank_deadline(&self, now: Instant) -> Instant {
         capped_deadline(now, Self::RANK, self.hard_deadline())

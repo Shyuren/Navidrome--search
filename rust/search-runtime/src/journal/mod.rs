@@ -127,26 +127,48 @@ impl Manifest {
 }
 /// All fields must be independently read back by the engine adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Evidence {
+pub struct Evidence<S = Vec<u8>> {
     pub active: Manifest,
     pub latest: Manifest,
     pub reader: ReadStamp,
     pub private_source: Vec<u8>,
     pub parts: Vec<[u8; 32]>,
-    pub shadow: Vec<u8>,
+    pub shadow: S,
 }
-impl Evidence {
-    pub(crate) fn verify(&self, m: &Manifest) -> Result<()> {
-        ensure(
-            self.active == *m
-                && self.latest == *m
-                && self.reader == m.stamp
-                && !self.private_source.is_empty()
-                && hash(&self.private_source) == m.source_digest
-                && chain_digest(&self.parts) == m.chain_digest
-                && !self.shadow.is_empty()
-                && hash(&self.shadow) == m.shadow_digest,
-        )
+pub(crate) trait ShadowProof {
+    fn matches(&self, id: &str) -> bool;
+}
+impl ShadowProof for Vec<u8> {
+    fn matches(&self, id: &str) -> bool {
+        !self.is_empty() && hash(self) == id
+    }
+}
+impl<S> Evidence<S> {
+    pub(crate) fn mismatch(&self, m: &Manifest) -> Option<&'static str>
+    where
+        S: ShadowProof,
+    {
+        if self.active != *m {
+            Some("active")
+        } else if self.latest != *m {
+            Some("intent")
+        } else if self.reader != m.stamp {
+            Some("reader_stamp")
+        } else if self.private_source.is_empty() || hash(&self.private_source) != m.source_digest {
+            Some("source_digest")
+        } else if chain_digest(&self.parts) != m.chain_digest {
+            Some("chain")
+        } else if !self.shadow.matches(&m.shadow_digest) {
+            Some("shadow_digest")
+        } else {
+            None
+        }
+    }
+    pub(crate) fn verify(&self, m: &Manifest) -> Result<()>
+    where
+        S: ShadowProof,
+    {
+        ensure(self.mismatch(m).is_none())
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -562,9 +584,12 @@ impl EventLog {
     pub(crate) fn pending_current(&self) -> Result<()> {
         ensure(!self.pending_stale()?)
     }
-    pub(crate) fn finish(&mut self, r: Receipt) -> Result<()> {
+    pub(crate) fn finish(&mut self, r: Receipt, mut phase: impl FnMut(&'static str)) -> Result<()> {
+        phase("pending_stale");
         self.pending_current()?;
+        phase("receipt");
         ensure(self.pending.as_ref().ok_or(Invalid)?.receipt() == r)?;
+        phase("journal_append");
         self.save(Record::Finish(r))
     }
 }

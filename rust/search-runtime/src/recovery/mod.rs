@@ -54,6 +54,7 @@ impl RecoveryCoordinator {
             checked(catalog.select_snapshot(next))?;
         }
         let writer = PublishAuthority {
+            trace: Default::default(),
             root,
             control,
             catalog,
@@ -78,15 +79,15 @@ impl RecoveryCoordinator {
                 )
             };
             hit(Cut::Reconcile);
-            writer.control.recover(|_| observation)?;
+            writer.control.recover_proof(|_| observation)?;
             if writer.control.pending()?.is_some() {
-                writer.execute()?;
+                writer.execute(None)?;
             }
             hit(Cut::Recovered);
         } else if let Some(m) = active {
             let p = writer.intent(&m)?;
             ensure(writer.control.inspect(|l| l.receipt(&p))?? == Some(p.receipt()))?;
-            writer.control.verify_active(&writer.evidence(&m)?)?;
+            writer.control.verify_proof(&writer.evidence(&m)?)?;
         } else if actual.is_some() {
             return Err(Invalid);
         }

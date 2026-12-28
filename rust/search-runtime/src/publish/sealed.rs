@@ -273,6 +273,8 @@ impl PublishAuthority {
         candidate: Candidate,
         configured: &SealedBindings,
     ) -> Result<Receipt> {
+        self.reset_diagnostic();
+        self.trace.phase("bindings.open", "identity");
         hit(Cut::Bundle);
         let mut bundle = configured.0.clone();
         let manifest = &mut bundle.manifest;
@@ -288,6 +290,7 @@ impl PublishAuthority {
             &manifest.kb_sha256,
             &manifest.source_instance,
         ))?;
+        self.trace.phase("bindings.open", "marks");
         bundle.recheck()?;
         hit(Cut::Checked);
         self.full(candidate, Some(bundle), || configured.0.recheck())

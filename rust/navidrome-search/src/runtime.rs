@@ -411,6 +411,14 @@ fn status_response(
         "actual_visible",
         "native_missing_by_kind",
         "visible_delta",
+        "publish_phase_elapsed_ms",
+        "publish_readback_docs",
+        "publish_expected_docs",
+        "publish_compare_checked",
+        "publish_reader_acquire_ms",
+        "publish_observation",
+        "publish_catalog_applied",
+        "publish_finish_written",
     ] {
         body[key] = diagnostics[key].clone();
     }

@@ -6,9 +6,14 @@ impl PublishAuthority {
             hash(cp.position.generation.as_bytes())
         ));
         ensure(create || path.is_file())?;
-        let out = checked(Outbox::open(&path, cp))?;
+        let out = if create {
+            checked(Outbox::open_traced(&path, cp, true, |code| {
+                self.trace.phase("publish.outbox", code)
+            }))?
+        } else {
+            checked(Outbox::open(&path, cp))?
+        };
         if create {
-            ensure(checked(out.current())? == *cp && checked(out.pending())?.is_none())?;
             File::open(&self.root)?.sync_all()?;
         }
         Ok(out)
@@ -148,7 +153,9 @@ impl PublishAuthority {
             event.seq = next(event.seq)?;
             for d in event.doc.iter_mut().flatten() {
                 let instance = d.instance.clone();
-                project(&verifier, &kb, d)?;
+                project(&verifier, &kb, d, |code| {
+                    self.trace.phase("publish.project", code)
+                })?;
                 d.instance = instance;
             }
         }
@@ -196,7 +203,7 @@ impl sync::Coordinator for Adapter<'_> {
             let stage = self.1.as_ref().ok_or(Invalid)?;
             if readback || stamp(cp)? == m.stamp {
                 self.0.validate(cp)?;
-                ensure(stamp(cp)? == m.stamp && docs(cp) == docs(&self.0.shadow(&m)?))?;
+                ensure(stamp(cp)? == m.stamp && docs(cp).eq(docs(&self.0.shadow(&m)?)))?;
                 self.0.evidence(&m)?;
             } else {
                 self.0.retry(stage)?;

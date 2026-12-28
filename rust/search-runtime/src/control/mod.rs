@@ -66,7 +66,7 @@ impl State {
         )?;
         self.log.owner.check()
     }
-    fn activate(&mut self, e: &Evidence) -> Result<()> {
+    fn activate<S: ShadowProof>(&mut self, e: &Evidence<S>) -> Result<()> {
         ensure(
             !self.log.route.blocked
                 && self.log.pending.is_none()
@@ -89,9 +89,9 @@ pub struct CoordinatorControl {
 }
 /// An unwritten operation must be explicitly proved against its predecessor.
 /// Historical Published alone never authorizes a response or a retry.
-pub enum Observation {
-    Applied(Box<Evidence>, Receipt),
-    Unwritten(Option<Box<Evidence>>),
+pub enum Observation<S = Vec<u8>> {
+    Applied(Box<Evidence<S>>, Receipt),
+    Unwritten(Option<Box<Evidence<S>>>),
     Unknown,
 }
 impl CoordinatorControl {
@@ -231,6 +231,9 @@ impl CoordinatorControl {
         })
     }
     pub fn verify_active(&self, e: &Evidence) -> Result<()> {
+        self.verify_proof(e)
+    }
+    pub(crate) fn verify_proof<S: ShadowProof>(&self, e: &Evidence<S>) -> Result<()> {
         self.write(|s, _| s.activate(e))
     }
     /// Persist before contacting the engine. Only a proved unwritten intent
@@ -254,25 +257,42 @@ impl CoordinatorControl {
         &self,
         execute: impl FnOnce(&PublishIntent) -> Observation,
     ) -> Result<Option<Receipt>> {
+        self.publish_proof(execute, |_| {})
+    }
+    pub(crate) fn publish_proof<S: ShadowProof>(
+        &self,
+        execute: impl FnOnce(&PublishIntent) -> Observation<S>,
+        finish: impl FnMut(&'static str),
+    ) -> Result<Option<Receipt>> {
         self.write(|s, start| {
             ensure(s.recovery == RecoveryState::Prepared)?;
             s.log.pending_current()?;
             s.recovery = RecoveryState::Publishing;
             self.drain(start)?;
             let observed = execute(s.log.pending.as_ref().ok_or(Invalid)?);
-            Self::resolve(s, observed)
+            Self::resolve(s, observed, finish)
         })
     }
     pub fn recover(
         &self,
         read_back: impl FnOnce(&PublishIntent) -> Observation,
     ) -> Result<Option<Receipt>> {
+        self.recover_proof(read_back)
+    }
+    pub(crate) fn recover_proof<S: ShadowProof>(
+        &self,
+        read_back: impl FnOnce(&PublishIntent) -> Observation<S>,
+    ) -> Result<Option<Receipt>> {
         self.write(|s, start| {
             self.drain(start)?;
-            Self::resolve(s, read_back(s.log.pending.as_ref().ok_or(Invalid)?))
+            Self::resolve(s, read_back(s.log.pending.as_ref().ok_or(Invalid)?), |_| {})
         })
     }
-    fn resolve(s: &mut State, observed: Observation) -> Result<Option<Receipt>> {
+    fn resolve<S: ShadowProof>(
+        s: &mut State,
+        observed: Observation<S>,
+        mut finish: impl FnMut(&'static str),
+    ) -> Result<Option<Receipt>> {
         let p = s.log.pending.as_ref().ok_or(Invalid)?;
         match observed {
             Observation::Unknown => {
@@ -309,7 +329,8 @@ impl CoordinatorControl {
             Observation::Applied(e, r) => {
                 ensure(!s.log.route.blocked)?;
                 e.verify(&p.target)?;
-                s.log.finish(r.clone())?;
+                s.log.finish(r.clone(), &mut finish)?;
+                finish("activate");
                 s.activate(&e)?;
                 s.healthy = None;
                 Ok(Some(r))

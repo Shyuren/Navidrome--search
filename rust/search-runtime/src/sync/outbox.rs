@@ -29,6 +29,15 @@ fn parse<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
 impl Outbox {
     /// The path is reserved for a single owner and source, never the media DB.
     pub fn open(path: &Path, baseline: &Checkpoint) -> Result<Self> {
+        Self::open_traced(path, baseline, false, |_| {})
+    }
+    pub(crate) fn open_traced(
+        path: &Path,
+        baseline: &Checkpoint,
+        exact: bool,
+        mut phase: impl FnMut(&'static str),
+    ) -> Result<Self> {
+        phase("open");
         let db = Db::open(path, false)?;
         db.query("PRAGMA synchronous=FULL", &[])?;
         let store = Self { db };
@@ -45,12 +54,29 @@ impl Outbox {
             for sql in SCHEMA {
                 store.db.query(sql, &[])?;
             }
-            store.db.query(
-                "INSERT OR IGNORE INTO checkpoint VALUES(1,?)",
-                &[&json(baseline)?],
+            phase("baseline");
+            let body = json(baseline)?;
+            store
+                .db
+                .query("INSERT OR IGNORE INTO checkpoint VALUES(1,?)", &[&body])?;
+            // Compare bytes inside SQLite. Older equivalent encodings still
+            // receive the original structural comparison, including scope.
+            let same = store.db.query(
+                "SELECT 1 FROM checkpoint WHERE singleton=1 AND CAST(body AS BLOB)=CAST(? AS BLOB)",
+                &[&body],
             )?;
-            if store.current()?.proof.scope != baseline.proof.scope {
-                return Err(Error::Conflict);
+            drop(body);
+            if same.len() != 1 {
+                let current = store.current()?;
+                if current.proof.scope != baseline.proof.scope || (exact && current != *baseline) {
+                    return Err(Error::Conflict);
+                }
+            }
+            if exact {
+                phase("pending");
+                if store.pending()?.is_some() {
+                    return Err(Error::Conflict);
+                }
             }
             Ok(())
         })?;
