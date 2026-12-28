@@ -60,11 +60,6 @@ impl Checkpoint {
         suspected: &mut BTreeSet<Identity>,
         cancel: &Cancellation,
     ) -> Result<Self> {
-        let missing = self
-            .proof
-            .missing_counts
-            .as_ref()
-            .ok_or(Error::InventoryDue)?;
         s.verify()?;
         if s.before != self.proof.scope {
             return Err(Error::Scope);
@@ -105,6 +100,13 @@ impl Checkpoint {
             }
             merged.insert(slot, r);
         }
+        // Legacy counts require inventory only after scope and row validation.
+        cancel.check()?;
+        let missing = self
+            .proof
+            .missing_counts
+            .as_ref()
+            .ok_or(Error::InventoryDue)?;
         // Each touched physical key supplies all its library memberships.
         // A missing slot requires independent proof before it can be fenced.
         let touched: BTreeSet<_> = seen.iter().map(|(_, key)| key).collect();

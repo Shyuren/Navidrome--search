@@ -1319,3 +1319,44 @@ fn legacy_missing_masks_deleted_song_until_double_inventory() {
     }
     assert_eq!((tail.passes, tail.polls), (2, 3));
 }
+
+#[test]
+fn legacy_unknown_counts_preserve_first_incremental_403_and_freeze() {
+    let dir = Temp::new(81603);
+    let mut w = dir.open(true);
+    let mut source = Source::new(&w, 1);
+    let mut candidate = source.stage(&w, "legacy");
+    candidate.cp.proof.missing_counts = None;
+    candidate.sealed = w.save_json(&(&candidate.cp, &candidate.base)).unwrap();
+    w.publish_full(candidate, None).unwrap();
+    drop(w);
+
+    let mut w = dir.open(false);
+    w.acquire(false, &Budget::default()).unwrap();
+    let (cp, mut cursor) = w
+        .current_checkpoint()
+        .unwrap()
+        .into_cursor(&w, &policy(), &Default::default())
+        .unwrap();
+    assert!(cp.proof.missing_counts.is_none());
+    // IncrementOnly rejects any full request. Forbidden is the API's HTTP 403.
+    let mut src = IncrementOnly(source, 0, Some(sync::Error::Forbidden));
+    assert!(matches!(
+        w.poll_incremental(
+            &mut cursor,
+            &mut src,
+            &policy(),
+            cp.last_full_inventory_at + 1
+        ),
+        Err(sync::Error::Forbidden)
+    ));
+    assert_eq!(src.1, 1);
+    assert!(w.acquire(false, &Budget::default()).is_err());
+    let out = w.outbox(&cp, false).unwrap();
+    let frozen = out.current().unwrap();
+    assert!(frozen.frozen && frozen.disabled);
+    assert_eq!(frozen.reason, "forbidden");
+    for row in &cp.rows {
+        assert!(out.fenced(&row.identity).unwrap());
+    }
+}
