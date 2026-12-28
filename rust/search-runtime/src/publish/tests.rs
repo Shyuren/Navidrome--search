@@ -1457,3 +1457,60 @@ fn restart_rejects_outbox_exclusion_corruption_before_poll() {
         .is_err());
     }
 }
+
+#[test]
+fn missing_only_inventory_replays_and_survives_idle_polls() {
+    struct WithMissing(Source);
+    impl sync::Source for WithMissing {
+        fn scan(&mut self, lower: Option<i64>) -> sync::Result<sync::Scan> {
+            let mut scan = self.0.scan(lower)?;
+            if lower.is_some() {
+                scan.authoritative_counts.song += 1;
+            }
+            Ok(scan)
+        }
+        fn take_missing_rows(&mut self) -> sync::MissingRows {
+            sync::MissingRows::from([(
+                ("song".into(), "absent".into()),
+                sync::MissingRow {
+                    libraries: vec!["1".into()],
+                    raw: serde_json::json!({"id":"absent","missing":true}),
+                },
+            )])
+        }
+    }
+    for interrupted in [false, true] {
+        let dir = Temp::new(118000 + usize::from(interrupted));
+        let mut w = dir.open(true);
+        let mut base = Source::new(&w, 0);
+        base.full(&mut w, "r8");
+        let cp = w.checkpoint().unwrap();
+        assert_eq!(cp.proof.counts.song, 2);
+        assert_eq!(cp.proof.missing_counts.as_ref().unwrap().song, 0);
+        let mut source = WithMissing(base);
+        if interrupted {
+            let out = w.outbox(&cp, false).unwrap();
+            let stage = out
+                .inventory(&cp, &mut source, &policy(), 1, BTreeSet::new())
+                .unwrap();
+            assert!(stage.events.is_empty());
+            assert!(out.pending().unwrap().is_some());
+            drop(out);
+            drop(w);
+            w = dir.open(false);
+        } else {
+            w.inventory(&mut source, &policy(), 1, BTreeSet::new())
+                .unwrap();
+        }
+        let live = w.checkpoint().unwrap();
+        assert_eq!(live.position, cp.position);
+        assert_eq!(live.proof.missing_counts.as_ref().unwrap().song, 1);
+        drop(w);
+        let mut w = dir.open(false);
+        assert_eq!(w.checkpoint().unwrap(), live);
+        for now in 2..=4 {
+            assert_eq!(w.poll(&mut source, &policy(), now).unwrap(), live);
+        }
+        assert_eq!(w.checkpoint().unwrap(), live);
+    }
+}

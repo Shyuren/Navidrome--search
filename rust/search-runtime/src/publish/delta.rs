@@ -39,7 +39,6 @@ impl PublishAuthority {
             let live = checked(out.current())?;
             ensure(
                 live.proof.scope == cp.proof.scope
-                    && live.same_exclusions(&cp)
                     && live.position == cp.position
                     && live.binding == cp.binding
                     && live.deletion_epoch == cp.deletion_epoch
@@ -57,15 +56,7 @@ impl PublishAuthority {
                 };
                 ensure(hidden(&live) == hidden(&cp))?;
             }
-            // Scan progress and freeze state are maintained by the Outbox.
-            let matches = |mut evidence: Checkpoint| {
-                evidence.proof.scan.clone_from(&live.proof.scan);
-                evidence.frozen = live.frozen;
-                evidence.disabled = live.disabled;
-                evidence.reason.clone_from(&live.reason);
-                evidence == live
-            };
-            ensure(matches(cp) || matches(checked(out.last_candidate())?))?;
+            ensure(live.matches_evidence(cp) || checked(out.attests(&live))?)?;
             live
         };
         ensure(!live.disabled || live.frozen)?;
@@ -165,7 +156,7 @@ impl PublishAuthority {
         checked(self.dispatch_checked(out))
     }
     fn dispatch_checked(&self, out: &Outbox) -> sync::Result<Checkpoint> {
-        let cp = out.dispatch(&mut Adapter(self, None))?;
+        let cp = out.dispatch(&mut Adapter(self, None, out))?;
         hit(Cut::Acked);
         Ok(cp)
     }
@@ -237,7 +228,7 @@ fn receipt(s: &StagedDelta) -> Result<sync::Receipt> {
         digest: s.digest.clone(),
     })
 }
-struct Adapter<'a>(&'a PublishAuthority, Option<StagedDelta>);
+struct Adapter<'a>(&'a PublishAuthority, Option<StagedDelta>, &'a Outbox);
 impl sync::Coordinator for Adapter<'_> {
     fn recover(&mut self, s: &StagedDelta) -> sync::Result<Position> {
         self.1 = Some(s.clone());
@@ -259,9 +250,20 @@ impl sync::Coordinator for Adapter<'_> {
             if readback || stamp(cp)? == m.stamp {
                 self.0.validate(cp)?;
                 let shadow = self.0.shadow(&m)?;
+                checked(cp.validate_missing())?;
+                checked(shadow.validate_missing())?;
+                // pending() rebuilt the candidate and checked its digest against
+                // the durable stage. Only zero-event readback skips publication.
+                let exclusions_ok = cp.same_exclusions(&shadow)
+                    || if readback {
+                        stage.events.is_empty() && cp == &stage.checkpoint
+                    } else {
+                        checked(self.2.attests(cp))?
+                    };
                 ensure(
                     stamp(cp)? == m.stamp
-                        && cp.same_exclusions(&shadow)
+                        && exclusions_ok
+                        && cp.proof.scope == shadow.proof.scope
                         && docs(cp).eq(docs(&shadow)),
                 )?;
                 self.0.evidence(&m)?;

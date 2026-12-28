@@ -56,7 +56,7 @@ impl Outbox {
             {
                 let current = store.current()?;
                 if current.proof.scope != baseline.proof.scope
-                    || !current.same_exclusions(baseline)
+                    || (!current.same_exclusions(baseline) && !store.attests(&current)?)
                     || (exact && current != *baseline)
                 {
                     return Err(Error::Conflict);
@@ -157,6 +157,9 @@ impl Outbox {
                 "SELECT candidate FROM outbox WHERE state='done' ORDER BY rowid DESC LIMIT 1",
             )?,
         )
+    }
+    pub(crate) fn attests(&self, cp: &Checkpoint) -> Result<bool> {
+        Ok(cp.matches_evidence(self.last_candidate()?))
     }
     pub(crate) fn matches_shadow(&self, id: &str) -> Result<bool> {
         self.idle()?;
@@ -561,5 +564,16 @@ impl Outbox {
         )?;
         self.replace(&s.checkpoint)?;
         Ok(s.checkpoint.clone())
+    }
+}
+
+impl Checkpoint {
+    // Scan progress and freeze state are maintained by the Outbox.
+    pub(crate) fn matches_evidence(&self, mut evidence: Self) -> bool {
+        evidence.proof.scan.clone_from(&self.proof.scan);
+        evidence.frozen = self.frozen;
+        evidence.disabled = self.disabled;
+        evidence.reason.clone_from(&self.reason);
+        evidence == *self
     }
 }
