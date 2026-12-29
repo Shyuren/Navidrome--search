@@ -302,7 +302,17 @@ fn xml(raw: &str) -> Option<Obj> {
                     if a.value.contains(&b'<') {
                         return None;
                     }
-                    let value = a.unescape_value().ok()?.into_owned();
+                    // XML 1.0 treats CRLF as one line break. Normalize literal
+                    // whitespace before expanding references so &#9; stays a tab.
+                    let raw = std::str::from_utf8(&a.value).ok()?;
+                    let normalized;
+                    let value = if raw.contains(['\t', '\r', '\n']) {
+                        normalized = raw.replace("\r\n", " ").replace(['\t', '\r', '\n'], " ");
+                        normalized.as_str()
+                    } else {
+                        raw
+                    };
+                    let value = quick_xml::escape::unescape(value).ok()?.into_owned();
                     if key.contains(':')
                         || key == "xmlns" && !stack.is_empty()
                         || value.contains('\x10')

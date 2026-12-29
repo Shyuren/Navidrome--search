@@ -1986,3 +1986,33 @@ async fn xml_fallback_preserves_legal_whitespace_between_entities() {
         assert_eq!(response.status(), 502, "{text}");
     }
 }
+
+#[tokio::test]
+async fn xml_fallback_normalizes_literal_attribute_whitespace_before_echo_check() {
+    for (separator, status) in [
+        ("\t", 502),
+        ("\r", 502),
+        ("\n", 502),
+        ("\r\n", 502),
+        ("&#9;", 200),
+    ] {
+        let (config, server) = serve(Router::new().fallback(move |r: Request| async move {
+            match r.uri().path() {
+                "/rest/getMusicFolders.view" => FOLDERS.to_owned(),
+                "/rest/search3" => format!(r#"<subsonic-response status="ok"><searchResult3><song title="orchid{separator}river 84"/></searchResult3></subsonic-response>"#),
+                _ => panic!("unexpected read"),
+            }
+        })).await;
+        let mut h = hook(Fixture::default());
+        h.config.stock_version = None;
+        let mut s = search();
+        s.params[0].1 = "xml".into();
+        s.params[2].1 = "orchid river 84".into();
+        let request = Request::get("/rest/search3?p=orchid%20river%2084")
+            .body(Body::empty())
+            .unwrap();
+        let response = h.handle(s, request, Pool::new(config).unwrap()).await;
+        server.abort();
+        assert_eq!(response.status(), status, "{separator:?}");
+    }
+}

@@ -105,22 +105,26 @@ pub fn secrets(headers: &HeaderMap) -> Vec<String> {
     values
 }
 
-// Drop every occurrence of a tainted header, including opaque byte values
+// Drop individual tainted header values, including opaque byte values
 // that cannot be checked as text. Check encoding before removing anything.
 pub(crate) fn filter_headers(headers: &mut HeaderMap, secrets: &[String]) {
+    filter_response_headers(headers, false, secrets);
+}
+
+fn filter_response_headers(headers: &mut HeaderMap, search: bool, secrets: &[String]) {
     // HeaderName is already ASCII-lowercased by http. Keep values case sensitive.
     let folded: Vec<_> = secrets.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let remove: Vec<_> = headers
-        .iter()
-        .filter_map(
-            |(name, value)| match std::str::from_utf8(value.as_bytes()) {
-                Ok(text) if !super::echo(name.as_str(), &folded) && !super::echo(text, secrets) => {
-                    None
-                }
-                _ => Some(name.clone()),
-            },
-        )
-        .collect();
+    // Search reads treat a repeated field as a unit, except for independent
+    // Set-Cookie lines. Direct passthrough preserves each clean value.
+    let mut remove = Vec::new();
+    headers.retain(|name, value| {
+        let clean = !super::echo(name.as_str(), &folded)
+            && std::str::from_utf8(value.as_bytes()).is_ok_and(|text| !super::echo(text, secrets));
+        if search && !clean && name != SET_COOKIE {
+            remove.push(name.clone());
+        }
+        clean
+    });
     for name in remove {
         headers.remove(name);
     }
@@ -155,7 +159,7 @@ impl Caller<'_> {
         } else {
             None
         };
-        filter_headers(&mut parts.headers, &secrets(self.headers));
+        filter_response_headers(&mut parts.headers, true, &secrets(self.headers));
         if denied {
             return Err(Stop::Denied(Box::new(response(
                 parts.headers,
@@ -199,7 +203,7 @@ pub async fn fallback(
                         && !super::verify::echoes(&value, &secrets)
                 })
             {
-                filter_headers(&mut parts.headers, &secrets);
+                filter_response_headers(&mut parts.headers, true, &secrets);
                 return Response::from_parts(parts, Body::from(data));
             }
         }

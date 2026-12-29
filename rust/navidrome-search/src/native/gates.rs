@@ -882,3 +882,42 @@ async fn short_cookie_flag_allows_deep_page_library_id() {
     headers.insert("cookie", "caller=12; session=123".parse().unwrap());
     assert_eq!(transport::secrets(&headers), ["123"]);
 }
+
+#[tokio::test]
+async fn native_passthrough_keeps_unrelated_set_cookie_after_echo() {
+    let h = fixture(1).await;
+    let session = "session=newvalue; Path=/";
+    let upstream = Response::builder()
+        .header("set-cookie", "theme=dark; Path=/")
+        .header("set-cookie", session)
+        .body(Body::from("[]"))
+        .unwrap();
+    h.push(upstream);
+    let hook = NativeHook::new(
+        h.hook.source.clone(),
+        &h.config,
+        vec![1],
+        vec![Kind::Song],
+        false,
+    );
+    let app = crate::http::router(h.config.clone(), hook).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        upstream: format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+        ..h.config.clone()
+    };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let request = Request::get(format!("{SONG}?q=test&unused=1"))
+        .header("cookie", "theme=dark")
+        .body(Body::empty())
+        .unwrap();
+    let response = Pool::new(config).unwrap().forward(request).await;
+    server.abort();
+    assert_eq!(response.status(), 200);
+    assert_eq!(h.seen.lock().unwrap()[0].1["cookie"], "theme=dark");
+    let mut cookies = response.headers().get_all("set-cookie").iter();
+    assert_eq!(cookies.next().unwrap(), session);
+    assert!(cookies.next().is_none());
+}
