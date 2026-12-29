@@ -3,16 +3,20 @@
 use super::*;
 
 impl Disk {
+    fn check_meta(&self, files: &index::VerifiedFiles) -> R<()> {
+        let meta = files
+            .file_path(Path::new("meta.json"))
+            .ok_or(Error::Corrupt)?;
+        require(file_hash(&meta)? == self.meta)
+    }
+
     pub(super) fn verified_files(
         &self,
         path: &Path,
         payload: Option<&str>,
     ) -> R<Arc<index::VerifiedFiles>> {
         let files = index::VerifiedFiles::pin(path, self.inode, &self.files)?;
-        let meta = files
-            .file_path(Path::new("meta.json"))
-            .ok_or(Error::Corrupt)?;
-        require(file_hash(&meta)? == self.meta)?;
+        self.check_meta(&files)?;
         let index = files.open(path)?;
         let metadata = index.load_metas().map_err(bad)?;
         require(metadata.schema == index.schema())?;
@@ -84,10 +88,7 @@ impl Catalog {
             require(proof.kb.is_some() == kb.is_some())?;
             // Only the writer follows future commits at this path.
             let writer = index::open_mmap(&proof.path)?;
-            proof.check_files()?;
-            // The first pass released its per-part descriptors before the
-            // reader and KB were opened. Rehash companions before installing.
-            self.recheck_companions(generation)?;
+            self.recheck_publication(&s, generation, proof)?;
             s.index = Some(writer);
             s.pins.push((g, Arc::downgrade(&engine)));
             s.engine = Some(engine);
@@ -95,52 +96,53 @@ impl Catalog {
         }
         require(proof.kb.is_some() == s.kb.is_some())
     }
-    fn recheck_parts(&self, generation: &Generation) -> R<()> {
-        let dir = self.dir(generation)?;
-        // Bound the descriptor count independently of the number of parts.
-        for (number, part) in generation.parts.iter().enumerate() {
-            let name = format!("{number}.json");
-            part.check(&dir.join(&name))?;
-            let mut nodes = BTreeMap::from([(name.clone(), part.inode)]);
-            if let Some(side) = &part.companion {
-                side.path(&dir)?;
-                nodes.insert(side.name.clone(), side.inode);
-            }
-            let files = index::VerifiedFiles::pin(&dir, generation.inode, &nodes)?;
-            let digest =
-                |name: &str| file_hash(&files.file_path(Path::new(name)).ok_or(Error::Corrupt)?);
-            require(digest(&name)? == hex(&part.base_sha.unwrap_or(part.sha)))?;
-            if let Some(side) = &part.companion {
-                require(digest(&side.name)? == side.sha)?;
-            }
-            files.check(&dir)?;
-        }
-        Ok(())
+    fn recheck_publication(&self, s: &Inner, generation: &Generation, proof: &Readback) -> R<()> {
+        let catalog = index::VerifiedFiles::pin(&self.root, s.m.root, &BTreeMap::new())?;
+        let dir = catalog.directory_path();
+        let verify = |name: &str, digest: &str| {
+            catalog.verify_cold_member(name, node(&dir.join(name), false)?, |path| {
+                require(file_hash(path)? == digest)
+            })
+        };
+        let manifest = verify("active.json", &s.stamp)?;
+        let fence = verify(&s.m.fence, &s.m.checksum)?;
+        generation
+            .disk
+            .as_ref()
+            .ok_or(Error::Corrupt)?
+            .check_meta(&proof.files)?;
+        self.recheck_parts(generation)?;
+        catalog.check_member("active.json", &manifest)?;
+        catalog.check_member(&s.m.fence, &fence)?;
+        catalog.check(&self.root)?;
+        // The online reader already uses these descriptors. Recheck the named
+        // Tantivy files after all hashing, immediately before installing it.
+        proof.check_files()
     }
-    fn recheck_companions(&self, generation: &Generation) -> R<()> {
-        let mut companions = generation
-            .parts
-            .iter()
-            .filter_map(|p| p.companion.as_ref())
-            .peekable();
-        if companions.peek().is_none() {
-            return Ok(());
-        }
+    fn recheck_parts(&self, generation: &Generation) -> R<()> {
         let dir = self.dir(generation)?;
         let files = index::VerifiedFiles::pin(&dir, generation.inode, &BTreeMap::new())?;
         let root = files.directory_path();
         let mut checked = Vec::new();
-        for side in companions {
-            side.path(&root)?;
-            let stamp = files.verify_cold_member(&side.name, side.inode, |path| {
-                require(file_hash(path)? == side.sha)
+        for (number, part) in generation.parts.iter().enumerate() {
+            let name = format!("{number}.json");
+            let stamp = files.verify_cold_member(&name, part.inode, |path| {
+                part.check(&root.join(&name))?;
+                require(file_hash(path)? == hex(&part.base_sha.unwrap_or(part.sha)))
             })?;
-            checked.push((&side.name, stamp));
+            checked.push((name, stamp));
+            if let Some(side) = &part.companion {
+                let stamp = files.verify_cold_member(&side.name, side.inode, |path| {
+                    side.path(&root)?;
+                    require(file_hash(path)? == side.sha)
+                })?;
+                checked.push((side.name.clone(), stamp));
+            }
         }
         // Catch changes during the final pass without keeping a descriptor for
-        // every companion or using metadata in place of the byte checks.
+        // every member or using metadata in place of the byte checks.
         for (name, stamp) in checked {
-            files.check_member(name, &stamp)?;
+            files.check_member(&name, &stamp)?;
         }
         files.check(&dir)
     }
@@ -282,5 +284,116 @@ pub(super) fn boundary(point: Boundary) {
         CUT.set(None);
         OBSERVE.replace(|| {})();
         std::panic::resume_unwind(Box::new(point));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    impl Fixture {
+        fn recover() -> (Self, Catalog, Readback) {
+            let path = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(nonce().unwrap());
+            fs::create_dir(&path).unwrap();
+            let fixture = Self(path);
+            let owner = "c".repeat(64);
+            let schema = "d".repeat(64);
+            let rid = "0".repeat(32);
+            let writer = Catalog::open(&fixture.0, &owner, &schema).unwrap();
+            writer
+                .begin(Begin {
+                    v: 1,
+                    rid: rid.clone(),
+                    budget_ms: 5000,
+                    gen: "g".into(),
+                    parent: None,
+                    base_seq: 0,
+                    owner: owner.clone(),
+                    schema: schema.clone(),
+                })
+                .unwrap();
+            let rows = vec![serde_json::from_value(json!({
+                "key": {"kind": "song", "id": "song1"}, "library": "lib",
+                "instance": "i", "name": "title", "version": "unknown",
+                "aliases": [], "genres": [], "edges": []
+            }))
+            .unwrap()];
+            let sha = batch_hash(&rows).unwrap();
+            writer
+                .batch(Batch {
+                    v: 1,
+                    rid: rid.clone(),
+                    budget_ms: 5000,
+                    tx: "g".into(),
+                    part: 0,
+                    sha256: hex(&sha),
+                    rows,
+                })
+                .unwrap();
+            writer.arm_publication(hash(b"publication")).unwrap();
+            writer
+                .publish(Publish {
+                    v: 1,
+                    rid,
+                    budget_ms: 5000,
+                    tx: "g".into(),
+                    parent: None,
+                    through: 0,
+                    counts: vec![1, 0, 0],
+                    digest: digest(&[sha]),
+                })
+                .unwrap();
+            drop(writer);
+            let (catalog, proof) =
+                Catalog::open_for_recovery(&fixture.0, &owner, &schema, None, None).unwrap();
+            (fixture, catalog, proof.unwrap())
+        }
+    }
+
+    #[test]
+    fn final_publication_check_rejects_base_digest_mismatch() {
+        let (_fixture, catalog, proof) = Fixture::recover();
+        let s = catalog.lock().unwrap();
+        let mut generation = s.m.gens[&proof.generation].clone();
+        catalog
+            .recheck_publication(&s, &generation, &proof)
+            .unwrap();
+        generation.parts[0].base_sha = Some([0; 32]);
+        assert_eq!(
+            catalog.recheck_publication(&s, &generation, &proof),
+            Err(Error::Conflict)
+        );
+    }
+
+    #[test]
+    fn final_publication_check_rejects_unbound_index_files() {
+        let (fixture, catalog, mut proof) = Fixture::recover();
+        let s = catalog.lock().unwrap();
+        let generation = &s.m.gens[&proof.generation];
+        catalog.recheck_publication(&s, generation, &proof).unwrap();
+
+        // Identical bytes from a separate directory do not bind the Reader
+        // to the installed generation.
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        for name in generation.disk.as_ref().unwrap().files.keys() {
+            fs::copy(proof.path.join(name), other.join(name)).unwrap();
+        }
+        let disk = Disk::capture(&other, "other".into()).unwrap();
+        proof.files = disk.verified_files(&other, None).unwrap();
+        assert_eq!(
+            catalog.recheck_publication(&s, generation, &proof),
+            Err(Error::Corrupt)
+        );
     }
 }
