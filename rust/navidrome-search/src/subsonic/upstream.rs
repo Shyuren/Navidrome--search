@@ -445,25 +445,25 @@ impl Caller {
         let m = self.frame(b.resolve(peer, form).await).await?;
         batch_rows(&m, scope, plan)
     }
-    fn inspect(&self, v: &V) -> Result<(), Metric> {
+    fn inspect(&self, v: &V, scope: crate::native::PublicScope) -> Result<(), Metric> {
         match v {
             V::Obj(m) => m.iter().try_for_each(|(k, v)| {
-                if !crate::native::public_key(k) {
+                if !scope.allows(k, v.string()) {
                     return Err(Metric::subsonic_502_fallback_key);
                 }
                 if self.echo(k) {
                     return Err(Metric::subsonic_502_fallback_echo);
                 }
-                self.inspect(v)
+                self.inspect(v, scope.field(k))
             }),
-            V::Array(a) => a.iter().try_for_each(|v| self.inspect(v)),
+            V::Array(a) => a.iter().try_for_each(|v| self.inspect(v, scope.item())),
             V::Str(x) if !crate::native::metadata(x) => Err(Metric::subsonic_502_fallback_value),
             V::Str(x) if self.echo(x) => Err(Metric::subsonic_502_fallback_echo),
             _ => Ok(()),
         }
     }
     pub(super) fn safe_fallback(&self, v: &V) -> bool {
-        self.inspect(v).is_ok()
+        self.inspect(v, crate::native::PublicScope::Other).is_ok()
     }
     pub async fn fallback(&self, r: Request) -> Response {
         let r = self.pool.search(r, self.deadline).await;
@@ -497,7 +497,7 @@ impl Caller {
         if !envelope {
             return reject(Metric::subsonic_502_fallback_envelope);
         }
-        if let Err(reason) = self.inspect(&V::Obj(m)) {
+        if let Err(reason) = self.inspect(&V::Obj(m), crate::native::PublicScope::Envelope) {
             return reject(reason);
         }
         wire(self.json, 200, bytes)

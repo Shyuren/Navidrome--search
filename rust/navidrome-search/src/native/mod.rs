@@ -29,7 +29,7 @@ use tokio::sync::Semaphore;
 use transport::{render, Caller};
 pub use verify::Approval;
 use verify::{entities, Verified};
-pub(crate) use verify::{metadata, public_key};
+pub(crate) use verify::{metadata, PublicScope};
 
 impl crate::http::NativeScope {
     async fn resolve(self, caller: &Caller<'_>) -> Result<Vec<i32>, Stop> {
@@ -322,11 +322,10 @@ impl<Source: Backend> NativeHook<Source> {
                 .work(move || {
                     let final_rows = entities(&data, &batch.selected).ok_or(Stop::Unavailable)?;
                     if initial != final_rows {
-                        if final_rows.iter().any(|row| {
-                            !row.iter().all(|(key, value)| {
-                                verify::public_key(key) && verify::public(value)
-                            })
-                        }) {
+                        if final_rows
+                            .iter()
+                            .any(|row| !PublicScope::row(request_kind).fields(row))
+                        {
                             return Err(Stop::Unavailable);
                         }
                         return Err(Stop::Fallback);
@@ -468,7 +467,8 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
                     *request.uri_mut() = uri
                 }
                 Event::native_fallback.record();
-                let response = transport::fallback(&pool, request, search.deadline).await;
+                let response =
+                    transport::fallback(&pool, request, search.deadline, spec.kind).await;
                 if response.status() == StatusCode::SERVICE_UNAVAILABLE {
                     Event::native_503_fallback.record();
                 }

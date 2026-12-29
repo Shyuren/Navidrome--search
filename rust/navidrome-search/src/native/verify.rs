@@ -95,13 +95,43 @@ pub fn echoes(value: &Value, secrets: &[String]) -> bool {
         _ => false,
     }
 }
-// Only the song extension can carry a CSS basic color keyword as colorToken.
-fn song_extension(value: &Value) -> bool {
-    value.object().is_some_and(|fields| {
-        fields.iter().all(|(key, value)| {
-            if key == "colorToken" {
-                matches!(
-                    value.text(),
+#[derive(Clone, Copy)]
+pub(crate) enum PublicScope {
+    Envelope,
+    SearchResult,
+    Song,
+    Extension,
+    Other,
+}
+impl PublicScope {
+    pub fn row(kind: Kind) -> Self {
+        if kind == Kind::Song {
+            Self::Song
+        } else {
+            Self::Other
+        }
+    }
+    pub fn field(self, key: &str) -> Self {
+        match (self, key) {
+            (Self::Envelope, "searchResult2" | "searchResult3") => Self::SearchResult,
+            (Self::SearchResult, "song") => Self::Song,
+            (Self::Song, "extension") => Self::Extension,
+            _ => Self::Other,
+        }
+    }
+    pub fn item(self) -> Self {
+        if matches!(self, Self::Song) {
+            self
+        } else {
+            Self::Other
+        }
+    }
+    pub fn allows(self, key: &str, text: Option<&str>) -> bool {
+        public_key(key)
+            || (matches!(self, Self::Extension)
+                && key == "colorToken"
+                && matches!(
+                    text,
                     Some(
                         "black"
                             | "silver"
@@ -120,21 +150,20 @@ fn song_extension(value: &Value) -> bool {
                             | "teal"
                             | "aqua"
                     )
-                )
-            } else {
-                public_key(key) && public(value)
-            }
-        })
-    })
-}
-pub fn public(value: &Value) -> bool {
-    match value {
-        Value::Text(raw) => metadata(raw),
-        Value::Array(items) => items.iter().all(public),
-        Value::Object(fields) => fields
+                ))
+    }
+    pub fn public(self, value: &Value) -> bool {
+        match value {
+            Value::Text(raw) => metadata(raw),
+            Value::Array(items) => items.iter().all(|v| self.item().public(v)),
+            Value::Object(fields) => self.fields(fields),
+            _ => true,
+        }
+    }
+    pub fn fields(self, fields: &Object) -> bool {
+        fields
             .iter()
-            .all(|(key, value)| public_key(key) && public(value)),
-        _ => true,
+            .all(|(key, value)| self.allows(key, value.text()) && self.field(key).public(value))
     }
 }
 fn private(raw: &str) -> bool {
@@ -223,7 +252,7 @@ fn sanitize(
             *detail = Event::native_503_projection_key;
             return None;
         }
-        if public(value) || (kind == Kind::Song && key == "extension" && song_extension(value)) {
+        if PublicScope::row(kind).field(key).public(value) {
             continue;
         }
         if kind == Kind::Album

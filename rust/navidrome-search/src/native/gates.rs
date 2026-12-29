@@ -629,3 +629,23 @@ async fn song_credential_suffixes_and_music_keys() {
         }
     }
 }
+
+#[tokio::test]
+async fn song_fallback_allows_only_public_extension_fields() {
+    for (key, status) in [
+        ("colorToken", 200),
+        ("db_password", 503),
+        ("myToken", 503),
+        ("api_key", 503),
+        ("client_secret", 503),
+    ] {
+        let h = fixture(1).await;
+        let row = serde_json::json!([{"extension":{(key):"blue"}}]).to_string();
+        h.push(reply(200, row.clone()));
+        let response = h.run(SONG, "q=test&_start=64&_end=65").await;
+        assert_eq!(response.status(), status, "{key}");
+        if status == 200 {
+            assert_eq!(body(response).await, row);
+        }
+    }
+}

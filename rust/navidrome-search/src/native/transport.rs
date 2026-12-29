@@ -1,7 +1,6 @@
 use super::{
     json::{encode_object, Object, Value},
-    verify::public,
-    Stop,
+    PublicScope, Stop,
 };
 use crate::http::{strip_entity, Pool};
 use axum::{
@@ -136,7 +135,12 @@ impl Caller<'_> {
         Ok((parts.headers, data.ok_or(Stop::Fallback)?))
     }
 }
-pub async fn fallback(pool: &Pool, request: Request, end: Instant) -> Response {
+pub async fn fallback(
+    pool: &Pool,
+    request: Request,
+    end: Instant,
+    kind: search_runtime::Kind,
+) -> Response {
     let secrets = secrets(request.headers());
     let result = pool.search(request, end).await;
     if result.status() != StatusCode::OK {
@@ -150,7 +154,7 @@ pub async fn fallback(pool: &Pool, request: Request, end: Instant) -> Response {
                 .and_then(Value::parse)
                 .is_some_and(|value| {
                     matches!(value, Value::Array(_) | Value::Object(_))
-                        && public(&value)
+                        && PublicScope::row(kind).public(&value)
                         && !super::verify::echoes(&value, &secrets)
                 })
             {
