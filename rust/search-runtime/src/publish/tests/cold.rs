@@ -283,3 +283,82 @@ fn cold_rejects_footer_patch_byte() {
     }
     verify(&dir.open(false), "footer", 1, 0, 0, 0);
 }
+
+#[test]
+fn pending_receipt_rejects_companion_write_after_part_recheck() {
+    use std::{cell::Cell, os::unix::fs::FileExt, rc::Rc};
+
+    let dir = Temp::new(711207);
+    let w = dir.open(true);
+    let src = Source::new(&w, 13);
+    bundle_trial(&dir, w, src, Cut::Receipt);
+    let mut w = dir.open(false);
+    let mut src = Source::new(&w, 13);
+    src.1.truncate(1);
+    runtime(Cut::Receipt, || src.delete(&mut w));
+    drop(w);
+
+    let source = || journal::Source {
+        key: "api",
+        url: "local",
+        user: "test",
+        index: "disk",
+    };
+    for name in ["control", "index"] {
+        File::open(dir.0.join(name)).unwrap().lock().unwrap();
+    }
+    let control_dir = dir.0.join("control");
+    let control = CoordinatorControl::open(&control_dir, source(), false).unwrap();
+    let pending = control.pending().unwrap().unwrap();
+    drop(control);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.0.join("index/active.json")).unwrap()).unwrap();
+    let companion = manifest[1]["gens"]["kb"]["parts"][0]["companion"]["name"]
+        .as_str()
+        .unwrap();
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(dir.0.join("index/generations/kb").join(companion))
+        .unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    let mut original = [0];
+    file.read_exact_at(&mut original, 0).unwrap();
+    let opened = file.try_clone().unwrap();
+    let changed = Rc::new(Cell::new(false));
+    let observed = changed.clone();
+    search_sidecar::store::observe_after_part_recheck(move || {
+        opened.write_all_at(&[original[0] ^ 1], 0).unwrap();
+        opened.set_modified(modified).unwrap();
+        assert_eq!(opened.metadata().unwrap().modified().unwrap(), modified);
+        observed.set(true);
+    });
+
+    let result = PublishAuthority::open(&dir.0, source(), &hash(b"schema"), false, |_| true);
+    assert!(changed.get(), "recovery did not reach the injection point");
+    assert!(result.is_err(), "recovery admitted the changed companion");
+    File::open(&control_dir).unwrap().lock().unwrap();
+    let control = CoordinatorControl::open(&control_dir, source(), false).unwrap();
+    assert_eq!(
+        control
+            .inspect(|log| log.receipt(&pending))
+            .unwrap()
+            .unwrap(),
+        None,
+        "recovery confirmed the receipt for the changed companion"
+    );
+    assert_eq!(control.pending().unwrap(), Some(pending.clone()));
+    drop(control);
+
+    file.write_all_at(&original, 0).unwrap();
+    file.set_modified(modified).unwrap();
+    let w = dir.open(false);
+    assert!(w.control.pending().unwrap().is_none());
+    assert_eq!(
+        w.control
+            .inspect(|log| log.receipt(&pending))
+            .unwrap()
+            .unwrap(),
+        Some(pending.receipt())
+    );
+}

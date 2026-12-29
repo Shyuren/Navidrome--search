@@ -15,7 +15,7 @@ use tantivy::HasLen;
 type Node = (u64, u64);
 
 #[derive(Debug, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     node: Node,
     len: u64,
     modified: (i64, i64),
@@ -36,6 +36,19 @@ impl Stamp {
 }
 fn bad(_: io::Error) -> Error {
     Error::Corrupt
+}
+
+fn open_member(root: &Path, name: &str, expected: Node) -> Result<(File, Stamp), Error> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(Error::Corrupt);
+    }
+    let path = root.join(name);
+    let stamp = Stamp::of(path.symlink_metadata().map_err(bad)?)?;
+    let file = File::open(path).map_err(bad)?;
+    if stamp.node != expected || Stamp::of(file.metadata().map_err(bad)?)? != stamp {
+        return Err(Error::Corrupt);
+    }
+    Ok((file, stamp))
 }
 
 #[derive(Debug)]
@@ -61,16 +74,7 @@ impl VerifiedFiles {
         let root = fd_path(&dir);
         let mut files = BTreeMap::new();
         for (name, expected) in expected {
-            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-                return Err(Error::Corrupt);
-            }
-            let path = root.join(name);
-            let stamp = Stamp::of(path.symlink_metadata().map_err(bad)?)?;
-            let file = File::open(path).map_err(bad)?;
-            if stamp.node != *expected || Stamp::of(file.metadata().map_err(bad)?)? != stamp {
-                return Err(Error::Corrupt);
-            }
-            files.insert(name.clone(), (file, stamp));
+            files.insert(name.clone(), open_member(&root, name, *expected)?);
         }
         let pinned = Arc::new(Self { dir, node, files });
         pinned.check(path)?;
@@ -95,6 +99,36 @@ impl VerifiedFiles {
 
     pub(crate) fn file_path(&self, path: &Path) -> Option<PathBuf> {
         self.files.get(path.to_str()?).map(|(f, _)| fd_path(f))
+    }
+
+    pub(crate) fn verify_cold_member(
+        &self,
+        name: &str,
+        node: Node,
+        verify: impl FnOnce(&Path) -> Result<(), Error>,
+    ) -> Result<Stamp, Error> {
+        let (file, stamp) = open_member(&self.directory_path(), name, node)?;
+        let result = verify(&fd_path(&file));
+        discard(&file);
+        result?;
+        if Stamp::of(file.metadata().map_err(bad)?)? != stamp {
+            return Err(Error::Corrupt);
+        }
+        self.check_member(name, &stamp)?;
+        Ok(stamp)
+    }
+
+    pub(crate) fn check_member(&self, name: &str, stamp: &Stamp) -> Result<(), Error> {
+        if Stamp::of(
+            self.directory_path()
+                .join(name)
+                .symlink_metadata()
+                .map_err(bad)?,
+        )? != *stamp
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
     }
 
     pub(crate) fn open(self: &Arc<Self>, path: &Path) -> Result<Index, Error> {

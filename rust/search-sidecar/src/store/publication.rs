@@ -74,6 +74,9 @@ impl Catalog {
             // Shadow comparison can run long after visit_parts. Rehash the
             // immutable inputs at admission, even if size and mtime match.
             self.recheck_parts(generation)?;
+            if let Some(observe) = AFTER_PART_RECHECK.take() {
+                observe();
+            }
             let online = proof.files.open(&proof.path)?;
             let g = proof.generation.clone();
             let engine = Arc::new(Engine::open(&online, g.clone(), s.m.rev, s.m.seq)?);
@@ -82,6 +85,9 @@ impl Catalog {
             // Only the writer follows future commits at this path.
             let writer = index::open_mmap(&proof.path)?;
             proof.check_files()?;
+            // The first pass released its per-part descriptors before the
+            // reader and KB were opened. Rehash companions before installing.
+            self.recheck_companions(generation)?;
             s.index = Some(writer);
             s.pins.push((g, Arc::downgrade(&engine)));
             s.engine = Some(engine);
@@ -110,6 +116,33 @@ impl Catalog {
             files.check(&dir)?;
         }
         Ok(())
+    }
+    fn recheck_companions(&self, generation: &Generation) -> R<()> {
+        let mut companions = generation
+            .parts
+            .iter()
+            .filter_map(|p| p.companion.as_ref())
+            .peekable();
+        if companions.peek().is_none() {
+            return Ok(());
+        }
+        let dir = self.dir(generation)?;
+        let files = index::VerifiedFiles::pin(&dir, generation.inode, &BTreeMap::new())?;
+        let root = files.directory_path();
+        let mut checked = Vec::new();
+        for side in companions {
+            side.path(&root)?;
+            let stamp = files.verify_cold_member(&side.name, side.inode, |path| {
+                require(file_hash(path)? == side.sha)
+            })?;
+            checked.push((&side.name, stamp));
+        }
+        // Catch changes during the final pass without keeping a descriptor for
+        // every companion or using metadata in place of the byte checks.
+        for (name, stamp) in checked {
+            files.check_member(name, &stamp)?;
+        }
+        files.check(&dir)
     }
     pub fn arm_publication(&self, manifest: String) -> R<()> {
         self.lock()?.next_publication = Some(manifest);
@@ -194,6 +227,18 @@ impl Catalog {
             path,
         }))
     }
+}
+
+type PartRecheckObserver = Box<dyn FnOnce()>;
+thread_local! {
+    static AFTER_PART_RECHECK: std::cell::Cell<Option<PartRecheckObserver>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+/// Observe the end of the first admission pass on this thread without cutting recovery.
+#[doc(hidden)]
+pub fn observe_after_part_recheck(observe: impl FnOnce() + 'static) {
+    AFTER_PART_RECHECK.replace(Some(Box::new(observe)));
 }
 
 /// Deterministic synchronous cut points, scoped to the caller's writer thread.
