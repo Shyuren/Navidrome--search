@@ -28,5 +28,11 @@ custom-aliases
 .claude
 .idea
 .vscode
-scripts
 docker-compose*.yml
+**/target
+**/.cache
+**/__pycache__
+**/work-kb
+**/sonara-state
+**/*.tar.gz
+**/*.tgz

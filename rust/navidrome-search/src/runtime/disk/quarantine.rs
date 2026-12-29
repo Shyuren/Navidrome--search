@@ -2,7 +2,7 @@
 use super::{hash, sync, Policy};
 use search_runtime::isolation::M6;
 use serde_json::Value;
-use std::{collections::BTreeMap, env, io};
+use std::{collections::BTreeMap, io};
 
 pub(super) struct Gate {
     pub source: String,
@@ -41,13 +41,13 @@ fn entries(v: &Value, n: usize) -> Option<BTreeMap<String, String>> {
 }
 impl Gate {
     pub fn load(mode: &str) -> io::Result<Option<Self>> {
-        let path = env::var_os("M6_QUARANTINE_BINDING");
-        let pin = env::var_os("M6_QUARANTINE_SHA256");
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-        let enabled = match env::var("M6_ENABLED") {
-            Ok(v) if matches!(v.as_str(), "true" | "1") => true,
-            Ok(v) if matches!(v.as_str(), "false" | "0") => false,
-            Err(env::VarError::NotPresent) => false,
+        let get = |name| crate::config::setting(name, &[name]).map_err(|_| invalid());
+        let path = get("M6_QUARANTINE_BINDING")?;
+        let pin = get("M6_QUARANTINE_SHA256")?;
+        let enabled = match get("M6_ENABLED")?.as_deref() {
+            Some("true" | "1") => true,
+            None | Some("false" | "0") => false,
             _ => return Err(invalid()),
         };
         if path.is_none() && pin.is_none() && !enabled {
@@ -57,7 +57,7 @@ impl Gate {
             return Err(invalid());
         }
         let raw = std::fs::read(path.ok_or_else(invalid)?).map_err(|_| invalid())?;
-        let pin = pin.and_then(|s| s.into_string().ok()).ok_or_else(invalid)?;
+        let pin = pin.ok_or_else(invalid)?;
         Self::parse(&raw, &pin).map(Some).ok_or_else(invalid)
     }
     pub fn parse(raw: &[u8], pin: &str) -> Option<Self> {

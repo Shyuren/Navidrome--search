@@ -1,0 +1,10 @@
+FROM python:3.12-slim-bookworm
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+WORKDIR /opt/sonara
+COPY pyproject.toml README.md ./
+COPY app ./app
+RUN python -m pip install . \
+    && python -c 'from app.m5_kb.normalize import dictionary_digest; assert dictionary_digest() == "6760c72ca892ef1cfe5d9599b380e9b49c3a20187c8b4e85815b7273b520018b"'
+COPY scripts/m5 ./scripts/m5
+USER 10001:10001
+ENTRYPOINT ["python", "/opt/sonara/scripts/m5/offline_rebind_worker.py", "--job"]

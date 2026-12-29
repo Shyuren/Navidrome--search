@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::SyncConfig;
+use crate::config::{setting, LogLevel, SyncConfig};
 use search_runtime::{
     isolation::Policy,
     journal::{self, hash},
@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::sync::watch;
 mod quarantine;
+mod rebind;
 mod upstream;
 
 // Entries follow the verified (kind,id,library) ordering. Store IDs in one
@@ -214,12 +215,39 @@ fn hidden(
 }
 struct Worker {
     cursor: Option<PollCursor>,
+    log_level: LogLevel,
     writer: PublishAuthority,
     bindings: Option<SealedBindings>,
+    rebind: Option<rebind::Rebind>,
     disk: Arc<Disk>,
     upstream: upstream::Upstream,
 }
 impl Worker {
+    fn apply_rebind(&mut self, time: Duration) -> journal::Result<bool> {
+        let Some(rebind) = &mut self.rebind else {
+            return Ok(false);
+        };
+        let prepared = match rebind.prepare(&self.writer, &self.disk.cancel) {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                if self.log_level != LogLevel::Off {
+                    eprintln!("offline binding workspace or candidate rejected");
+                }
+                return Ok(false);
+            }
+        };
+        let Some(prepared) = prepared else {
+            return Ok(false);
+        };
+        self.disk.check_running()?;
+        let candidate = self
+            .writer
+            .stage_rebind(format!("g{}-rebind", time.as_nanos()))?;
+        self.writer
+            .publish_full(candidate, Some((&prepared.verifier(), &prepared.shard)))?;
+        self.install(self.writer.current_checkpoint()?, false)?;
+        Ok(true)
+    }
     fn install(
         &mut self,
         verified: search_runtime::publish::VerifiedCheckpoint,
@@ -277,7 +305,7 @@ impl Worker {
                     } else if self.disk.view.read().unwrap().is_none() {
                         self.install(self.writer.current_checkpoint()?, false)?
                     }
-                    return Ok(changed);
+                    return Ok(self.apply_rebind(time)? || changed);
                 }
                 Err(sync::Error::InventoryDue) => {
                     if policy.m6.is_some() {
@@ -355,12 +383,15 @@ impl Worker {
         self.upstream.diag.stage("publish");
         if let Some(bindings) = &self.bindings {
             self.writer.publish_sealed(candidate, bindings)?;
+        } else if self.rebind.is_some() {
+            self.writer.publish_retaining_bindings(candidate)?;
         } else {
             self.writer.publish_full(candidate, None)?;
         }
         self.disk.check_running()?;
         self.writer.installing(Install::Checkpoint);
         self.install(self.writer.current_checkpoint()?, false)?;
+        self.apply_rebind(time)?;
         Ok(true)
     }
     fn run(mut self, mut stop: watch::Receiver<sync::Cancellation>) {
@@ -420,7 +451,9 @@ impl Worker {
                                 fields.extend(metrics);
                             }
                         }
-                        eprintln!("{}", state.diagnostic);
+                        if self.log_level != LogLevel::Off {
+                            eprintln!("{}", state.diagnostic);
+                        }
                     }
                 }
             }
@@ -460,7 +493,6 @@ pub(super) fn start(
     } else {
         settings.mode
     };
-    eprintln!("source={mode} db_access=read-only");
     let url = config
         .http
         .upstream
@@ -509,8 +541,9 @@ pub(super) fn start(
                 .kb_version
                 .clone()
                 .ok_or(io::ErrorKind::InvalidInput)?;
-            let instance = std::env::var("WORK_KB_SOURCE_INSTANCE")
-                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            let instance = setting("WORK_KB_SOURCE_INSTANCE", &["WORK_KB_SOURCE_INSTANCE"])
+                .map_err(|_| io::ErrorKind::InvalidInput)?
+                .ok_or(io::ErrorKind::InvalidInput)?;
             SealedBindings::open(snapshot, path, instance, version)
                 .map_err(|_| io::ErrorKind::InvalidData)
         })
@@ -567,9 +600,16 @@ pub(super) fn start(
         upstream.gate = Some(g);
     }
     upstream.progress = Some(Arc::downgrade(&disk));
+    let rebind = config
+        .rebind
+        .as_ref()
+        .zip(config.aliases.work_root.as_ref())
+        .map(|(root, snapshot)| rebind::Rebind::new(root.clone(), snapshot.clone()));
     let mut worker = Worker {
         cursor: None,
+        log_level: config.log_level,
         bindings,
+        rebind,
         writer,
         disk: disk.clone(),
         upstream,
@@ -586,7 +626,9 @@ pub(super) fn start(
                 .map(|kb| worker.writer.configured(kb))
                 .transpose()
                 .map_err(|_| invalid)?
-                .unwrap_or(mode == "off" || cp.binding.kb_version == "none")
+                .unwrap_or(
+                    mode == "off" || cp.binding.kb_version == "none" || worker.rebind.is_some(),
+                )
         {
             return Err(invalid.into());
         }

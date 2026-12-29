@@ -137,7 +137,7 @@ impl Pool {
         connector.set_connect_timeout(Some(config.request_timeout));
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Ok(path) = std::env::var("NAVIDROME_CA_CERT_PATH") {
+        if let Some(path) = crate::config::setting("CA_CERT_PATH", &["NAVIDROME_CA_CERT_PATH"])? {
             let file = std::fs::File::open(path).map_err(|_| InvalidConfig)?;
             let mut reader = std::io::BufReader::new(file);
             for cert in rustls_pemfile::certs(&mut reader) {

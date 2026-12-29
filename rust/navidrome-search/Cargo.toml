@@ -1,9 +1,20 @@
 [package]
 name = "navidrome-search"
-version.workspace = true
+version = "3.0.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+autobins = false
+default-run = "sonara"
+
+[[bin]]
+name = "sonara"
+path = "src/main.rs"
+
+[[bin]]
+name = "navidrome-search"
+path = "src/main.rs"
 
 [dependencies]
 search-runtime.workspace = true

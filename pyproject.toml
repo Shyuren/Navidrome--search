@@ -3,22 +3,19 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "navidrome-chinese-search"
-version = "0.1.0"
-description = "Streaming Navidrome reverse proxy with Chinese and pinyin search"
+name = "sonara"
+version = "3.0.0"
+description = "Offline Work-KB and rebind tools for Sonara"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "fastapi>=0.115,<1",
-  "uvicorn>=0.34,<1",
   "httpx>=0.28,<1",
-  "zhconv>=1.4.3,<2",
-  "pypinyin>=0.53,<1",
-  "cutlet>=0.5,<1",
-  "fugashi>=1.5,<2",
-  "unidic-lite>=1.0.8,<2",
-  "pykakasi>=2.3,<3",
-  "defusedxml>=0.7.1,<1",
+  "zhconv==1.4.3",
+  "pypinyin==0.56.0",
+  "cutlet==0.5.2",
+  "fugashi==1.5.2",
+  "unidic-lite==1.0.8",
+  "pykakasi==2.3.0",
 ]
 
 [tool.setuptools.packages.find]

@@ -1,0 +1,25 @@
+[Unit]
+Description=Sonara search for Navidrome / OpenSubsonic
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=sonara
+Environment=SONARA_STATE_DIR=/var/lib/sonara
+EnvironmentFile=/etc/sonara/sonara.env
+ExecStart=/usr/local/bin/sonara
+Restart=on-failure
+RestartPreventExitStatus=2
+TimeoutStopSec=40s
+KillSignal=SIGTERM
+MemoryHigh=512M
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -16,7 +16,7 @@ fn query<const WIDTH: usize>(
         .ok_or(Error::Database)?;
     Ok(values)
 }
-fn scalar(db: &Connection, statement: &str, params: &[&str]) -> Result<String> {
+pub(super) fn scalar(db: &Connection, statement: &str, params: &[&str]) -> Result<String> {
     let mut values = query::<1>(db, statement, params)?.into_iter();
     let [value] = values.next().ok_or(Error::Database)?;
     require(values.next().is_none())?;

@@ -1,25 +1,22 @@
-FROM python:3.13-slim
+FROM rust:1.90-bookworm AS build
+WORKDIR /src
+COPY rust/ ./rust/
+COPY app/*aliases.json ./app/
+WORKDIR /src/rust
+RUN cargo build --release --locked --bin sonara
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+FROM debian:bookworm-slim AS certificates
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
-WORKDIR /app
-
-# Install dependencies from metadata before copying frequently changed code.
-# README.md is required by the metadata; no app package is installed twice.
-COPY pyproject.toml README.md ./
-RUN python -m pip install . \
-    && groupadd --gid 10001 navidrome-proxy \
-    && useradd --uid 10001 --gid navidrome-proxy --no-create-home \
-        --shell /usr/sbin/nologin navidrome-proxy \
-    && install -d -o 10001 -g 10001 -m 0750 /data
-COPY app ./app
-
-USER navidrome-proxy
+FROM debian:bookworm-slim
+COPY --from=certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=build /src/rust/target/release/sonara /usr/local/bin/sonara
+COPY app/*aliases.json /usr/local/share/sonara/dictionaries/
+RUN groupadd -g 10001 sonara && useradd -u 10001 -g sonara -M -s /usr/sbin/nologin sonara \
+    && install -d -o 10001 -g 10001 -m 0750 /data \
+    && ln -s sonara /usr/local/bin/navidrome-search
+ENV SONARA_LISTEN_ADDR=0.0.0.0:4534 SONARA_STATE_DIR=/data/state
+USER 10001:10001
 EXPOSE 4534
-
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:4534/healthz', timeout=2).close()"]
-
-CMD ["uvicorn", "app.subsonic_runtime:create_app", "--factory", "--host", "0.0.0.0", "--port", "4534", "--timeout-graceful-shutdown", "10"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=30s --retries=3 CMD ["sonara", "--health"]
+ENTRYPOINT ["/usr/local/bin/sonara"]

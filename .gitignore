@@ -40,3 +40,6 @@ htmlcov/
 
 # Runtime alias overrides are supplied by the deployment, not the image.
 /custom-aliases/
+
+/sonara-state/
+/work-kb/

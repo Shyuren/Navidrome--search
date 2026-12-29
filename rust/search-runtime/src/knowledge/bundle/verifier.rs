@@ -104,6 +104,27 @@ fn snapshot(path: &Path, expected: &str) -> Result<Connection> {
         .ok_or(Error::Database)?;
     Ok(db)
 }
+/// Read accepted versions from a sealed, checksum-verified public snapshot.
+pub fn snapshot_versions(root: &Path, digest: &str, version: &str) -> Result<(String, String)> {
+    require(hex(digest))?;
+    let mut files = Files(Vec::new());
+    let directory = files.track(root.join(digest), true)?;
+    let file = files.track(directory.join("work_kb.db"), false)?;
+    let kb = snapshot(&file, digest)?;
+    let [schema, rules, legacy]: [String; 3] =
+        serde_json::from_str(include_str!("../aliases/versions.json"))?;
+    let meta = |key: &str| projection::scalar(&kb, "SELECT value FROM meta WHERE key=?", &[key]);
+    let norm = meta("norm_version")?;
+    require(
+        meta("kb_version")? == version
+            && meta("schema")? == schema
+            && meta("rules_version")? == rules
+            && crate::knowledge::aliases::supported_normalizer(&norm, &legacy),
+    )?;
+    files.check()?;
+    Ok((rules, norm))
+}
+
 fn metadata(path: &Path) -> Result<Vec<u8>> {
     require(path.metadata()?.len() <= 32 * 1024 * 1024)?;
     Ok(fs::read(path)?)

@@ -56,6 +56,31 @@ impl PublishAuthority {
             staged_frozen,
         })
     }
+    /// Stage a new binding generation from the current, authorized catalog.
+    pub fn stage_rebind(&self, generation: String) -> Result<Candidate> {
+        let base = self.active()?.ok_or(Invalid)?;
+        let mut cp = self.checkpoint()?;
+        cp.position.generation = generation;
+        self.seal(cp, Some(base))
+    }
+
+    pub fn current_bindings(&self) -> Result<Option<(crate::SnapshotBundle, PathBuf)>> {
+        let base = self.active()?.ok_or(Invalid)?;
+        Ok(private(&self.root, &base)?.bundle.map(|bundle| {
+            let path = bundle.bindings();
+            (bundle.manifest, path)
+        }))
+    }
+
+    /// A catalog inventory does not invalidate exact projection keys.
+    pub fn publish_retaining_bindings(&self, candidate: Candidate) -> Result<Receipt> {
+        let bundle = match &candidate.base {
+            Some(base) => private(&self.root, base)?.bundle,
+            None => None,
+        };
+        self.full(candidate, bundle, || Ok(()))
+    }
+
     pub fn publish_full(
         &mut self,
         candidate: Candidate,

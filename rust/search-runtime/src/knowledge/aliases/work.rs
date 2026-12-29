@@ -52,11 +52,13 @@ impl WorkIndex {
             ("kb_version", kb_version),
             ("schema", schema),
             ("rules_version", rules),
-            ("norm_version", norm),
         ] {
             if meta.get(k) != Some(&expected) {
                 return None;
             }
+        }
+        if !super::supported_normalizer(meta.get("norm_version")?, &norm) {
+            return None;
         }
         let mut names = Owners::new();
         let mut owners = HashMap::new();

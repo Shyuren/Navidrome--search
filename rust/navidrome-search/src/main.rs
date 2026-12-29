@@ -6,15 +6,12 @@ use std::{
 };
 use tokio::net::TcpListener;
 
-const USAGE: &str = "Usage: navidrome-search [--version | --health | --help]
-LISTEN_ADDR, NAVIDROME_URL (HTTP/HTTPS), NAVIDROME_CA_CERT_PATH, REQUEST_TIMEOUT_SECONDS, SEARCH_ENHANCEMENT_TIMEOUT_SECONDS
-SHUTDOWN_TIMEOUT_MS (default 30000)
-SUBSONIC_SEARCH_MODE, NATIVE_SEARCH_MODE (ids, legacy, passthrough)
-SEARCH_LIBRARY_IDS (comma-separated), NAVIDROME_SERVER_VERSION, SEARCH_PROFILE (lan, wan), SEARCH_REQUIRE_ATOMIC_ACL
-SEARCH_STATE_DIR (default ./sonara-state), SEARCH_INDEX_DIR (STATE_DIR/index)
-SEARCH_SYNC_MODE (auto/db/api/off), SEARCH_POLL_SECONDS (default 300)
-NAVIDROME_DB_PATH or NAVIDROME_SYNC_USER and NAVIDROME_SYNC_PASS (also NAVIDROME_USER and NAVIDROME_PASSWORD)
-SEARCH_ALIASES_DIR, CUSTOM_ALIASES_PATH, WORK_KB_SNAPSHOT_DIR, WORK_KB_VERSION, WORK_KB_BINDINGS_PATH";
+const BIN: &str = env!("CARGO_BIN_NAME");
+const USAGE: &str = "[--version | --health | --help]
+SONARA_LISTEN_ADDR, SONARA_URL (HTTP/HTTPS), SONARA_SYNC_MODE (auto/db/api/off)
+SONARA_DB_PATH or SONARA_SYNC_USER and SONARA_SYNC_PASS
+SONARA_STATE_DIR, SONARA_POLL_SECONDS, SONARA_ALIASES_DIR, SONARA_CUSTOM_ALIASES_PATH,
+SONARA_WORK_KB_DIR, SONARA_LOG_LEVEL (info/error/off). See README for legacy names.";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: i32) {
@@ -45,18 +42,25 @@ fn main() -> ExitCode {
 }
 
 async fn run() -> ExitCode {
+    let compatibility = BIN == "navidrome-search";
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     match (first.as_ref().and_then(|arg| arg.to_str()), args.next()) {
         (Some("--version" | "-V"), None) => {
-            println!("navidrome-search {}", env!("CARGO_PKG_VERSION"))
+            println!("{BIN} {}", env!("CARGO_PKG_VERSION"))
         }
-        (Some("--help" | "-h"), None) => println!("{USAGE}"),
+        (Some("--help" | "-h"), None) => println!("Usage: {BIN} {USAGE}"),
         (None, None) if first.is_none() => {
-            let Ok(config) = RuntimeConfig::from_env() else {
-                eprintln!("Invalid configuration. NAVIDROME_URL requires HTTP or HTTPS without userinfo or query. See --help.");
+            let Ok(config) = RuntimeConfig::for_binary(compatibility) else {
+                eprintln!("Invalid configuration. Check the source, credentials, and HTTP(S) upstream URL. See --help.");
                 return ExitCode::from(2);
             };
+            if config.log_level == navidrome_search::config::LogLevel::Info {
+                eprintln!(
+                    "binary={BIN} source={} db_access=read-only sqlite_wal=required",
+                    config.sync.mode
+                );
+            }
             let Ok(listener) = TcpListener::bind(config.http.listen).await else {
                 eprintln!("Cannot bind listener");
                 return ExitCode::FAILURE;
@@ -70,15 +74,15 @@ async fn run() -> ExitCode {
             }
         }
         (Some("--health"), None) => {
-            let Ok(config) = RuntimeConfig::from_env() else {
+            let Ok(listen) = RuntimeConfig::listen_for_binary(compatibility) else {
                 return ExitCode::from(2);
             };
-            if !healthy(config.http.listen).await {
+            if !healthy(listen).await {
                 return ExitCode::FAILURE;
             }
         }
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("Usage: {BIN} {USAGE}");
             return ExitCode::from(2);
         }
     }

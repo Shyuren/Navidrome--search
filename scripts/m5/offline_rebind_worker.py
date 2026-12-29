@@ -334,7 +334,24 @@ def main():
     for key in ("shard", "snapshot", "bindings", "output"):
         parser.add_argument(key, nargs="?", type=Path)
     parser.add_argument("--facts", type=Path)
+    parser.add_argument("--job", action="store_true", help="use the Sonara job in REBIND_DIR SNAPSHOT")
     args = parser.parse_args()
+    if args.job:
+        if not args.shard or not args.snapshot or args.bindings or args.output:
+            parser.error("expected --job REBIND_DIR SNAPSHOT")
+        root = args.shard.absolute()
+        job = root / "JOB"
+        if not job.exists():
+            print("No Sonara rebind job is ready yet.")
+            return
+        require(root.resolve(strict=True) == root and root.stat().st_mode & 0o077 == 0)
+        require(job.resolve(strict=True) == job and job.is_file() and job.stat().st_size < 256)
+        task, base = job.read_text(encoding="ascii").splitlines()
+        require(re.fullmatch(r"[a-f0-9]{64}", task) is not None)
+        require(base == "empty.db" or re.fullmatch(r"candidates/[a-f0-9]{64}/bindings.db", base) is not None)
+        args.shard = root / "tasks" / f"{task}.jsonl"
+        args.bindings = root / base
+        args.output = root / "candidates"
     if args.shard is None:
         return
     require(args.shard.resolve(strict=True) == args.shard.absolute() and args.shard.is_file())

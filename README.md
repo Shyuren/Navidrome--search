@@ -1,436 +1,70 @@
-# Navidrome 双引擎中文与多语言搜索增强 · v2.0.0
+# Sonara v3.0
 
-在 Navidrome Web UI 或 Subsonic 客户端中，用拼音、首字母、译名或作品名找到曲库里的歌。部署搜索代理即可，无需修改音乐文件标签、Navidrome 源码或客户端协议。登录、播放、下载和封面可由网关直接交给 Navidrome。
+**High-performance CJK & Anime-aware Search Engine for Navidrome / OpenSubsonic**
 
-[快速启动](#轻量单容器) · [网关分流](#网关分流) · [生产部署](#生产容器编排) · [热回切](#热降级与回切) · [配置参考](#配置参考) · [知识库](#知识库工具链)
+Sonara 在客户端与 Navidrome 之间提供简繁、拼音、日文别名和作品关系搜索。ADR-09 按规范录音身份去重，并打散同一作品的录音。在线只有一个 Rust 二进制，无 Python、FastAPI、uvicorn、OpenSSL 或日文形态学词典依赖。45.8 万曲库的既有实测稳态 RSS 为 **135 MiB**；首次建索引的峰值和耗时取决于曲库、磁盘与来源。
 
-| 选择 | 搜索路径 | 适用场景 |
-| --- | --- | --- |
-| 轻量模式 | Python 单容器 + 本地 SQLite FTS5 | 个人与中小曲库。除上游外，无需外部数据库、搜索服务或 AI |
-| 生产模式 | 多 Worker Edge + Coordinator + Rust Tantivy Sidecar | 面向数十万至百万曲、多用户并发。保留 SQLite 影子热备，按代次切换 |
-| 可选增强 | Work-KB 同代旁索引 + M6 候选流水线 | 需要按作品、系列或创作者找歌，并能维护离线快照与灰度验证的部署 |
+### 3 分钟懒人接入指南
 
-- **多语言检索**支持中文简繁互搜、全拼和首字母、常见日文汉字归一化，以及多语言歌手、专辑和曲目别名。Work-KB 还处理假名与罗马音。Rust 的 Typo 模糊召回对歌手、专辑、歌曲合并扫描一次，再按类型分配候选。
-- **作品检索**可从“未闻花名”这样的作品名找到内置规则列出的代表曲。启用 Work-KB 后，可用影视、动漫、游戏的原名、译名、系列名或词曲作者检索已绑定的 OP、ED、OST 和角色曲。结果受本地曲库与当前用户权限约束。
-- **M6 自动流水线**支持公开作品候选发现、去重缓存、受控专辑与系列绑定、统一隔离检查、候选灰度和异常回滚。Work-KB、自动发布和远端 AI 都需要显式配置或接入。
+1. 复制 `.env.example` 为 `.env`，填 `NAVIDROME_URL`、`NAVIDROME_SYNC_USER`、`NAVIDROME_SYNC_PASS`。使用非管理员同步账号，仅授权需要索引的曲库。容器里可用 `host.docker.internal`（上游需监听容器可达地址）、共享网络中的服务名或远程 HTTPS 地址。
+2. 运行 `docker compose up -d`。默认只启动 `sonara`。空状态目录会自动同步、验证并发布首代索引，无需运行初始化脚本。用 `curl -f http://127.0.0.1:4534/readyz` 查看就绪状态；首次建索引时返回 503，`/healthz` 仍可检查进程是否存活。
+3. 就绪后，把原反代的后端改成 Sonara：Caddy 用 `reverse_proxy 127.0.0.1:4534`，Nginx 用 `proxy_pass http://127.0.0.1:4534;`。保留已有域名和 TLS 配置，客户端地址、登录和播放路径无需改动。参考 [Caddy](deploy/Caddyfile.example) 和 [Nginx](deploy/nginx.conf.example) 模板。
 
+**本机 DB 模式：** 在 `docker-compose.yml` 启用只读 DB 目录挂载和 `SONARA_DB_PATH` 两行，在 `.env` 设置 `NAVIDROME_DB_DIR`。目录须包含运行中的 `navidrome.db`、`navidrome.db-wal`、`navidrome.db-shm`，且容器 UID 10001 可读。保留 URL 供客户端请求透传；无需同步账号和密码。Sonara 用只读连接和 WAL 一致性检查，绝不以 `immutable=1` 打开运行中的库。
 
-## 架构总览
+### 公共 Work-KB 和离线补绑
 
-```mermaid
-flowchart LR
-    Client["Web UI / Subsonic"] --> GW["Nginx / Caddy"]
-    GW -->|"登录、音频、封面"| ND["Navidrome :4533"]
-    GW -->|"搜索 :4534"| E["轻量代理 / 多 Worker Edge"]
-    E -->|"调用者鉴权与回源"| ND
-    E -->|"轻量查询或热回切"| SQL[("SQLite FTS5")]
-    E -->|"query.sock · 读租约"| R["Rust Sidecar · Tantivy"]
-    R --> IDX[("MmapDirectory 主索引")]
-    R --> KB[("可选 Work-KB 同代旁索引")]
-    E <-->|"owner.sock · 路由与提交复核"| C["Coordinator"]
-    C -->|"admin.sock · 写入与发布"| R
-    C -->|"影子同步与校验"| SQL
-    ND -.->|"元数据"| C
-    M["离线构建 / M6 候选验证"] -.->|"已验证的代次"| C
-```
-
-**请求如何返回**。网关匹配 Subsonic `/rest/search`、`/rest/search2`、`/rest/search3`（含 `.view`、GET 和 POST 表单）以及 Web UI 的 `/api/song`、`/api/artist`、`/api/album`。本地索引只提供候选。代理使用当前调用者的身份回源，后台索引账号不参与用户授权。
-
-**两种模式如何降级**。轻量代理自己同步元数据，首次完整同步前或扩词预算耗尽时可透传原搜索。生产 Edge 在请求开始时取得路由代次，发送响应头前由 Coordinator 复核引用、删除状态和路由版本。租约、并发上限和请求期限限制排队与回源开销。缺少可信状态或提交复核失败时，Edge 可返回 `503`，避免交付旧代数据。
-
-## 部署指南
-
-### 网关分流
-
-生产推荐只把六个搜索入口和 `/healthz` 交给 `:4534`。其余路径直连 `:4533`，音频拖动所需的 Range、If-Range 和 206 响应沿原路径传递。保留查询串、表单、Authorization 和 Cookie，关闭或脱敏包含原始请求的访问日志。`/readyz` 和 `/metrics` 仅供内部探针使用。
-
-| 网关位置 | 搜索上游 | Navidrome 上游 |
-| --- | --- | --- |
-| 与根 Compose 同网络 | `proxy:4534` | `navidrome:4533` |
-| 宿主机，使用默认端口 | `127.0.0.1:4534` | `127.0.0.1:4533` |
-| 与生产 Edge 同网络 | `edge:4534` | 该网络内可达的 Navidrome 地址 |
-
-以下模板假设域名根路径部署。使用子路径时同步调整路径匹配与前缀。`NAVIDROME_URL` 必须直指真实上游，指向网关或代理自身会造成循环。
-
-<details>
-<summary><strong>Nginx 配置</strong></summary>
-
-[完整模板](deploy/nginx.conf.example) 可挂到 `/etc/nginx/conf.d/default.conf`。示例使用 HTTP，公网需在外层终止 TLS 或自行配置 HTTPS。`proxy_pass` 保持无 URI 后缀，重载前运行 `nginx -t`。
-
-```nginx
-upstream navidrome_search {
-    server proxy:4534;
-    keepalive 16;
-}
-upstream navidrome_direct {
-    server navidrome:4533;
-    keepalive 32;
-}
-
-server {
-    listen 80;
-    server_name music.example.com;
-
-    client_max_body_size 0;
-    proxy_http_version 1.1;
-    proxy_set_header Connection "";
-    proxy_set_header Host $http_host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_connect_timeout 3s;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-    proxy_buffering off;
-    proxy_request_buffering off;
-    proxy_cache off;
-
-location ~ ^/(?:rest/search(?:2|3)?(?:\.view)?|api/(?:song|artist|album)|healthz)/?$ {
-    proxy_pass http://navidrome_search;
-}
-
-location / {
-    proxy_pass http://navidrome_direct;
-}
-}
-```
-
-</details>
-
-<details>
-<summary><strong>Caddy 配置</strong></summary>
-
-[完整模板](deploy/Caddyfile.example) 使用 `handle` 保留完整路径。替换域名并配置 DNS，开放 80/443，持久化 `/data` 和 `/config`。重载前运行 `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`。
-
-```caddyfile
-music.example.com {
-    @search path_regexp search ^/(rest/search(2|3)?(\.view)?|api/(song|artist|album)|healthz)/?$
-    handle @search {
-        reverse_proxy proxy:4534
-    }
-
-    handle {
-        reverse_proxy navidrome:4533
-    }
-}
-```
-
-</details>
-
-### 轻量单容器
-
-已有 Navidrome 时只需部署 `proxy`。在 [docker-compose.yml](docker-compose.yml) 中移除示例 `navidrome` 服务及 `proxy.depends_on`，将 `proxy.environment.NAVIDROME_URL` 改为容器内可达的上游地址。容器中的 `127.0.0.1` 指向容器自身。
-
-**首次启动示例栈时**，在仓库根目录准备 `./music` 或修改只读挂载。已有 `.env` 时保留原文件，参照 [.env.example](.env.example) 补充配置。
+从发布方分别取得压缩包和 SHA-256，导入本地文件或 HTTPS 地址：
 
 ```sh
-test -f .env || cp .env.example .env
-docker compose up -d --build
-curl --retry 10 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:4534/healthz
+./scripts/import-work-kb.sh ./work-kb-v3.tar.gz "$WORK_KB_SHA256" ./work-kb
 ```
 
-1. 在 `http://127.0.0.1:4533` 完成 Navidrome 初始化，等待扫描。创建仅能读取目标曲库的索引账号。
-2. 在私有 `.env` 填写 `NAVIDROME_USER` 和 `NAVIDROME_PASSWORD`，执行 `docker compose up -d --force-recreate proxy`。缺少凭据时不会自动同步。
-3. 用 `docker compose logs --tail=50 proxy` 检查同步进度。首次完整同步后，用普通账号对照原名和拼音查询。个人使用可直接连接 `http://127.0.0.1:4534`，多人使用建议连接网关。
+包为 tar.gz，根目录恰好包含已封存的 `work_kb.sqlite` 和单行 `manifest.json` 两个普通文件。清单格式为 `{"schema":"sonara-work-kb/v1","sha256":"<SQLite SHA-256>","kb_version":"<64 位小写十六进制版本>"}`，键顺序固定。导入器先核对包校验和，再核对清单、数据库校验和与封存格式；保留旧快照，通过原子替换 `CURRENT` 切换。启用 Compose 的 `/work-kb:ro` 挂载和 `SONARA_WORK_KB_DIR` 后启动或重启；在线还会复核快照 schema、规则、词典与内容。
 
-<details>
-<summary><strong>完整 Compose 示例</strong>（含可选 Navidrome 服务）</summary>
+预制包须由匹配的 Work-KB 构建环境生成。在线接受既有快照和 Sonara Python 3.12 镜像固定词典版本的快照；补绑须使用与快照相同的版本，旧快照可先用新构建环境重新生成。
 
-```yaml
-services:
-  navidrome:
-    image: deluan/navidrome:0.58.0
-    # Host Nginx/Caddy can reach Navidrome; it remains private to this host.
-    ports:
-      - "127.0.0.1:${NAVIDROME_HTTP_PORT:-4533}:4533"
-    environment:
-      ND_ENABLEINSIGHTSCOLLECTOR: "false"
-      ND_SCANSCHEDULE: "@every 5m"
-    volumes:
-      - ./music:/music:ro
-      - navidrome-data:/data
-    restart: unless-stopped
-
-  proxy:
-    build: .
-    ports:
-      - "${PROXY_BIND:-127.0.0.1}:4534:4534"
-    environment:
-      NAVIDROME_URL: http://navidrome:4533
-      NAVIDROME_USER: ${NAVIDROME_USER:-}
-      NAVIDROME_PASSWORD: ${NAVIDROME_PASSWORD:-}
-      INDEX_REFRESH_SECONDS: ${INDEX_REFRESH_SECONDS:-300}
-      SYNC_PAGE_SIZE: ${SYNC_PAGE_SIZE:-500}
-      SYNC_PAGE_DELAY_MS: ${SYNC_PAGE_DELAY_MS:-0}
-      FULL_RECONCILE_HOURS: ${FULL_RECONCILE_HOURS:-24}
-      NAVIDROME_DB_PATH: ${NAVIDROME_DB_PATH:-}
-      STRIP_AUTH_HEADERS: ${STRIP_AUTH_HEADERS:-remote-user,x-forwarded-user,x-auth-request-user}
-      READYZ_EXPOSE_DETAILS: ${READYZ_EXPOSE_DETAILS:-false}
-      REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-60}
-      INDEX_DB_PATH: ${INDEX_DB_PATH:-/data/search_index.db}
-      MAX_QUERY_VARIANTS: ${MAX_QUERY_VARIANTS:-8}
-      MAX_SEARCH_RESULTS: ${MAX_SEARCH_RESULTS:-5000}
-      MAX_CONCURRENT_SEARCHES: ${MAX_CONCURRENT_SEARCHES:-4}
-      SEARCH_ENHANCEMENT_TIMEOUT_SECONDS: ${SEARCH_ENHANCEMENT_TIMEOUT_SECONDS:-5}
-      LOCAL_QUERY_TIMEOUT_SECONDS: ${LOCAL_QUERY_TIMEOUT_SECONDS:-1}
-      CUSTOM_ALIASES_PATH: ${CUSTOM_ALIASES_PATH:-}
-      AI_ALIAS_BASE_URL: ${AI_ALIAS_BASE_URL:-https://api.deepseek.com/v1}
-      AI_ALIAS_API_KEY: ${AI_ALIAS_API_KEY:-}
-      AI_ALIAS_MODEL: ${AI_ALIAS_MODEL:-deepseek-chat}
-      AI_ALIAS_WIRE_API: ${AI_ALIAS_WIRE_API:-chat_completions}
-      AI_ALIAS_EXTRA_HEADERS_JSON: ${AI_ALIAS_EXTRA_HEADERS_JSON:-}
-      AI_ALIAS_EXTRA_BODY_JSON: ${AI_ALIAS_EXTRA_BODY_JSON:-}
-      AI_ALIAS_TIMEOUT_SECONDS: ${AI_ALIAS_TIMEOUT_SECONDS:-2.5}
-      AI_ALIAS_MAX_CONCURRENT: ${AI_ALIAS_MAX_CONCURRENT:-2}
-      AI_ALIAS_REQUEST_BUDGET: ${AI_ALIAS_REQUEST_BUDGET:-30}
-      AI_ALIAS_BUDGET_WINDOW_SECONDS: ${AI_ALIAS_BUDGET_WINDOW_SECONDS:-60}
-      AI_ALIAS_FAILURE_BACKOFF_SECONDS: ${AI_ALIAS_FAILURE_BACKOFF_SECONDS:-15}
-      AI_ALIAS_MIN_LOCAL_HITS: ${AI_ALIAS_MIN_LOCAL_HITS:-3}
-      AI_ALIAS_CACHE_PATH: ${AI_ALIAS_CACHE_PATH:-/data/ai_alias_cache.db}
-    volumes:
-      # Optional persistence: remove this mount for a disposable container index.
-      # Docker initializes this named volume from the UID 10001-owned /data.
-      - search-index-data:/data
-      # Optional: mount the directory to make atomic alias replacements visible.
-      # Set CUSTOM_ALIASES_PATH=/aliases/aliases.json in .env to enable it.
-      # - ./custom-aliases:/aliases:ro
-    depends_on:
-      - navidrome
-    stop_grace_period: 15s
-    restart: unless-stopped
-
-volumes:
-  navidrome-data:
-  search-index-data:
-```
-
-</details>
-
-**持久化与升级**。挂载整个 `/data`，让 UID/GID `10001:10001` 可写，保留 SQLite 的 WAL 和共享内存文件。索引卷与 Navidrome 数据卷分开。升级前停写备份或使用 SQLite 在线备份，保留旧镜像与配置。更换上游或索引账号后重新核对来源。多 Worker 模式使用独立的 `.generations-v5` 代次目录，不能把轻量索引文件直接当作已验证热备。
-
-### 生产容器编排
-
-[deploy/m4/compose.yaml](deploy/m4/compose.yaml) 提供 Linux 部署模板。它依赖已有的 Navidrome、私有环境文件和本地索引发布流程。先在隔离环境准备下列角色，共享组为 `10004`，套接字位于 `/run/nd-search`。用文件权限和 `SO_PEERCRED` 对端 UID 双重限制访问。
-
-| 服务 | UID | 职责与边界 |
-| --- | ---: | --- |
-| `edge` | 10001 | 默认 4 个 Worker。只读挂载运行目录和 SQLite，连接控制口与查询口，向网关提供 `:4534` |
-| `coordinator` | 10002 | 唯一控制写入者。持有 `control/owner.sock`、控制日志和 SQLite 写权限，负责租约、路由与发布复核 |
-| `sidecar` | 65532 | 无外网，根文件系统只读。独占 Tantivy 数据目录，`rust/query.sock` 允许 UID 10001、10002、65532，`rust/admin.sock` 仅允许 10002 |
-| `importer` | 10003 | 独立组 10003，按需启用 `import` profile。只读源库，向标准输出写 NDJSON 批次和摘要，无服务网络 |
-
-**启动前检查**
-
-1. 按 [nd-search.conf](deploy/m4/systemd/nd-search.conf) 准备运行目录和 `/var/lib/nd-search` 下的持久目录，保留属主和权限。使用导入器时另备 `/var/lib/nd-search/source/navidrome.db` 一致性副本，仅允许导入器读取。
-2. 在 `/etc/nd-search/` 准备 `edge.env`、`coordinator.env`、`sidecar.env`。Edge 和 Coordinator 使用相同的 `NAVIDROME_URL`、`NAVIDROME_USER` 和源路径身份。仅给同步进程所需的上游凭据。创建普通文件 `/etc/nd-search/config/search.env`，初始写入唯一一行 `SEARCH_BACKEND=sqlite`。
-3. 首次在空控制目录初始化 owner。将命令输出的 owner 私下写入 `sidecar.env` 的 `SEARCH_SIDECAR_OWNER`。保留原有部署的 owner 与日志，禁止重复初始化。
+如需给本地曲库录音补绑，在 `.env` 加上 `SONARA_REBIND_DIR=/data/rebind` 并启动 Sonara，待索引就绪并生成任务，再执行：
 
 ```sh
-docker compose -f deploy/m4/compose.yaml build edge sidecar
-# 仅首次初始化执行下一行
-docker compose -f deploy/m4/compose.yaml run --rm --no-deps coordinator python -m app.m4_control bootstrap
+docker compose --profile rebind run --rm sonara-rebind
 ```
 
-保存 owner 后启动 Sidecar 与 Coordinator。首次发布需接入 [Coordinator](app/m4_sync/coordinator.py) 的 `begin`、`batch`、`publish` 流程，核验发布回执和同来源 SQLite 代次，再让 Edge 接流量。空卷启动不会自动完成双端发布。
+离线服务不联网，读取同一个 Work-KB 和在线生成的任务，每次最多处理 256 首，输出不可变 `nd-search-bundle/v1` 候选后退出。Sonara 在后续轮询用原始任务、曲库身份与修订、版本与文件哈希、投影与引用、最终发布围栏核验后热加载。曲库有新修订时旧任务失效，等下一轮重跑即可。可重复运行处理剩余曲目。若换到不同版本的 Work-KB 并要重新补绑，使用独立的新状态目录，避免复用旧绑定。
+
+### 单二进制与 systemd
+
+在仓库 `rust/` 目录用 Rust 1.90 构建：
 
 ```sh
-docker compose -f deploy/m4/compose.yaml up -d sidecar coordinator
-# 完成索引发布及热备校验后继续
-docker compose -f deploy/m4/compose.yaml up -d edge
-docker compose -f deploy/m4/compose.yaml ps
-curl -fsS http://127.0.0.1:4534/readyz
+cargo +1.90.0 build --release --locked --bin sonara
+sudo install -m 0755 target/release/sonara /usr/local/bin/sonara
+sudo install -d -m 0755 /etc/sonara
+sudo install -m 0600 ../deploy/systemd/sonara.env.example /etc/sonara/sonara.env
+sudo install -m 0644 ../deploy/systemd/sonara.service /etc/systemd/system/sonara.service
+# 填好 /etc/sonara/sonara.env 再启动：
+sudo systemctl daemon-reload
+sudo systemctl enable --now sonara
 ```
 
-- 走 API 同步时，在 `coordinator.env` 配置 `M3_DELTA_ENABLED=true`、`M3_DELTA_API_USER`、`M3_DELTA_API_PASSWORD`。由 Coordinator 托管 [v5 同步任务](app/m4_control/delta.py)，避免另启同目录写入者。切至 Tantivy 前另行核对 Sidecar 发布回执、双端水位及回切证明。
-- 离线导入时，先在 Compose 插值环境提供 `IMPORT_TX` 和 `IMPORT_INSTANCE`。在受保护的目录接收 `docker compose -f deploy/m4/compose.yaml --profile import run --rm -T importer` 的输出。退出非零时丢弃整批，成功后核验尾部摘要，再由授权写入者发布。
-- 放量前核实上游版本、按 ID 回源能力、非管理员授权和撤权行为。逐项开启 Native 白名单。验证影子结果，再修改路由文件为 `SEARCH_BACKEND=tantivy_sidecar` 并重载 Coordinator。
+服务使用独立身份、只读系统目录、systemd 管理的状态目录，收到 SIGTERM 后有 40 秒停机窗口。DB 模式需给服务身份授予目录遍历及 DB/WAL/SHM 读取权限。宿主机默认只暴露回环端口。公网反代使用 TLS，可设 `SONARA_PROFILE=wan`。
 
-### 宿主机 systemd 部署
+### 配置速查
 
-沿用上表 UID 和目录，预先创建独立系统身份。在 `/opt/nd-search` 安装项目及 `venv`，把 `search-sidecar` 和 `importer` 安装到 `/usr/local/bin/`。将 部署目录 `deploy/m4/systemd/` 下的 `.service` 文件放入 `/etc/systemd/system/`，`nd-search.conf` 放入 `/etc/tmpfiles.d/`。准备与容器版一致的环境文件和路由文件。可选导入任务另读 `/etc/nd-search/importer.env`。
-
-```sh
-systemd-tmpfiles --create /etc/tmpfiles.d/nd-search.conf
-systemctl daemon-reload
-```
-
-首次初始化时，按 [Coordinator 单元](deploy/m4/systemd/nd-search-coordinator.service) 的用户、组、工作目录和完整环境执行 `/opt/nd-search/venv/bin/python -m app.m4_control bootstrap`，保存 owner。已初始化的实例跳过此步。以下为依赖顺序，先核实索引与发布状态，再开放网关。
-
-```sh
-systemctl start nd-search-sidecar.service
-systemctl start nd-search-coordinator.service
-systemctl start nd-search-edge.service
-systemctl is-active nd-search-sidecar nd-search-coordinator nd-search-edge
-curl -fsS http://127.0.0.1:4534/healthz
-curl -fsS http://127.0.0.1:4534/readyz
-```
-
-| 探针 | 判断依据 |
+| 配置 | 用途 |
 | --- | --- |
-| `/healthz` | HTTP 进程存活。索引仍可能在构建 |
-| 生产 Edge 的 `/readyz` | 控制面快照可用时返回 200，否则返回 503。仅从本机或内网检查 |
-| 轻量镜像的管理端点 | 业务端口对 `/readyz`、`/metrics` 返回 404。启用 M3 Runtime 时使用独立回环监听 `M3_OBSERVE_BIND` |
-| `search-sidecar probe --sock /run/nd-search/rust/query.sock --timeout-ms 1000` | 以查询白名单中的 UID 和共享组执行，检查 Rust 查询端。仍需实查六个入口和权限隔离 |
+| `SONARA_URL` | 兼容 `NAVIDROME_URL`；支持 HTTP(S)，HTTPS 校验证书；禁止内嵌账号、密码或查询参数。 |
+| `SONARA_SYNC_USER` / `SONARA_SYNC_PASS` | API 同步账号和密码，兼容 `NAVIDROME_SYNC_USER` / `NAVIDROME_SYNC_PASS`。 |
+| `SONARA_SYNC_MODE` / `SONARA_DB_PATH` | 默认 `auto`，可用的只读 WAL DB 优先，其次是完整的 API 配置。可显式指定 `db`、`api` 或 `off`（仅代理），不跨模式回退。兼容 `SEARCH_SYNC_MODE` / `NAVIDROME_DB_PATH`。 |
+| `SONARA_LISTEN_ADDR` / `SONARA_PORT` | 二进制默认 `127.0.0.1:4534`，容器内默认 `0.0.0.0:4534`。完整地址优先于独立端口。Compose 用 `SONARA_PUBLISH_IP` 控制宿主绑定地址。 |
+| `SONARA_STATE_DIR` / `SONARA_INDEX_DIR` | 默认 `./sonara-state` 和其中的 `index`，容器保存在 `sonara_data` 卷。 |
+| `SONARA_POLL_SECONDS` | 同步轮询秒数，范围 1–86400。 |
+| `SONARA_WORK_KB_DIR` / `SONARA_REBIND_DIR` | 只读快照根目录和可选的离线补绑工作目录。 |
+| `SONARA_CUSTOM_ALIASES_PATH` / `SONARA_ALIASES_DIR` | 自定义别名文件（[示例](deploy/custom-aliases.example.json)）和内置词典覆盖目录。 |
+| `SONARA_PROFILE` / `SONARA_LOG_LEVEL` | `lan`（默认）或 `wan`；日志 `info`（默认）、`error` 或 `off`。启动日志仅给出二进制、来源和安全约束。 |
 
-### 热降级与回切
+优先级：规范 `SONARA_*` 名称、加了 `SONARA_` 的兼容名、旧变量（包括已有的 `SEARCH_*`、`M4_*` 和 `M6_*`）。空值视为未配置；要求等值的历史别名有冲突且没设规范名时拒绝启动。来源不足或 URL 无效时退出码为 2。Compose 仅透传常用项；其余可在服务的 `environment` 中添加。
 
-**仅关闭 Work-KB**。确认 Sidecar 已启用并加载知识库，先将增强查询导回基础 socket，再向该 Sidecar 发 `SIGUSR1`。此信号用于秒级停用知识库，效果持续到进程重启。未启用 Work-KB 的进程没有安装该信号处理器。两种部署方式任选其一。
+### 从 v2.x 升级
 
-```sh
-systemctl kill --kill-whom=main --signal=SIGUSR1 nd-search-sidecar.service
-# Compose
-docker compose -f deploy/m4/compose.yaml kill -s SIGUSR1 sidecar
-```
-
-**切回 SQLite**。无损热回切的演练目标为 **≤ 3 秒**。先冻结放量，核对 `M4_STATE_DIR` 下的 `rollback.json`、owner、schema、代次、水位、删除 epoch 和最新 ACL。证明缺失或失配时维持隔离，禁止手工伪造证明。
-
-1. 记录单调时钟 T0。原子替换宿主机 `/etc/nd-search/config/search.env`，保留正确属主与权限，确保只有一行 `SEARCH_BACKEND=sqlite`。
-2. 向 **Coordinator** 发 `SIGHUP` 以重读路由文件。按部署方式选一条命令。
-
-   ```sh
-   systemctl reload nd-search-coordinator.service
-   docker compose -f deploy/m4/compose.yaml kill -s SIGHUP coordinator
-   ```
-
-3. 确认 Worker 已切换至新 epoch，记录最后旧响应 T1 和首个安全新响应 T2。隔离 Rust 后用六入口复核授权、撤权、删除和重加。要求 `max(T1, T2) − T0 ≤ 3 s`，且 T2 后无旧响应、越权或删除复活。任何一项失败立即停止放量，保持已验证的安全路由。
-
-## 配置参考
-
-默认值来自 [Python Settings](app/config.py)、[Rust CLI](rust/search-sidecar/src/main.rs) 和部署模板。根 Compose 的 `.env` 用于变量插值，只有在服务 `environment` 中声明的项才会传入容器。新增开关需在对应服务显式注入。除路由重载、别名热加载等专用机制外，修改后重新创建容器或重启对应进程。
-
-### 基础与上游连接
-
-| 变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `NAVIDROME_URL` | `http://127.0.0.1:14533` | 根 Compose 固定为 `http://navidrome:4533`，禁止在 URL 中嵌入凭据 |
-| `NAVIDROME_USER` / `NAVIDROME_PASSWORD` | 空 | 轻量索引账号与密码，按最小权限授权 |
-| `PROXY_BIND` / `NAVIDROME_HTTP_PORT` | `127.0.0.1` / `4533` | 根 Compose 的代理绑定地址和宿主机上游端口 |
-| `INDEX_DB_PATH` | `/data/search_index.db` | 持久化文件路径。生产模板为 `/var/lib/nd-search/sqlite/index.db` |
-| `NAVIDROME_DB_PATH` | 空 | 轻量同步仍走 HTTP。v5 增量任务可选用只读本地源，须与索引分开 |
-| `INDEX_REFRESH_SECONDS` / `FULL_RECONCILE_HOURS` | `300` / `24` | 轻量扫描检查间隔（秒）和全量对账周期（小时） |
-| `SYNC_PAGE_SIZE` / `SYNC_PAGE_DELAY_MS` | `500` / `0` | 同步分页条数和页间延迟（毫秒） |
-| `STRIP_AUTH_HEADERS` | `remote-user,x-forwarded-user,x-auth-request-user` | 移除外部身份头 |
-| `READYZ_EXPOSE_DETAILS` / `M3_OBSERVE_BIND` | `false` / `127.0.0.1:0` | 就绪详情开关与独立管理监听。端口 0 由系统分配 |
-
-### 检索预算与缓存
-
-| 变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `REQUEST_TIMEOUT_SECONDS` | `60` | 上游请求超时（秒） |
-| `SEARCH_ENHANCEMENT_TIMEOUT_SECONDS` / `LOCAL_QUERY_TIMEOUT_SECONDS` | `5` / `1` | 增强总预算与本地查询预算（秒），各部署模式可进一步收紧 |
-| `MAX_QUERY_VARIANTS` / `MAX_SEARCH_RESULTS` | `8` / `5000` | 轻量扩词数含原词，限制合并结果量 |
-| `MAX_CONCURRENT_SEARCHES` | `4` | 每进程增强并发限制，轻量模式满载时旁路 |
-| `NATIVE_SEARCH_MODE` / `SUBSONIC_SEARCH_MODE` | 均为 `legacy` | 可选 `ids`、`passthrough`。生产 Edge 在内部为两个后端选择 `ids` |
-| `NATIVE_SEARCH_ENTITY_ALLOWLIST` | 空 | 验证后按需填入 `song,album,artist` 的子集 |
-| `M3_LIBRARY_IDS` / `M3_STOCK_VERIFIED_VERSION` | `*` / 空 | 限定库范围和已验证的上游版本，仍须逐请求鉴权 |
-| `SUBSONIC_BATCH_ENABLED` | `false` | 启用前部署并验证私网批接口与双向 TLS |
-| `AI_ALIAS_CACHE_PATH` | `/data/ai_alias_cache.db` | 轻量 AI 别名缓存，独立于检索索引 |
-
-### Rust Sidecar 与多 Worker 协调
-
-| 变量 | 默认值或模板值 | 用途 |
-| --- | --- | --- |
-| `SEARCH_BACKEND` | `sqlite` | 另支持 `tantivy_sidecar`。Coordinator 以路由文件为准 |
-| `M4_WORKERS` | 模板 `4` | Uvicorn 工作进程数 |
-| `M4_CONFIG` | `/etc/nd-search/search.env` | Compose 将宿主 `config/` 挂到容器 `/etc/nd-search/`。systemd 显式使用 `/etc/nd-search/config/search.env` |
-| `M4_STATE_DIR` | `/var/lib/nd-search/control` | 单写者状态、日志和回切证明 |
-| `M4_LISTEN` / `M4_CONTROL_SOCKET` | 模板均为 `/run/nd-search/control/owner.sock` | Coordinator 监听与 Edge 连接地址 |
-| `M4_EDGE_UID` / `M4_CONTROL_UID` | 模板 `10001` / `10002` | 控制连接双方核验对端 |
-| `SEARCH_SIDECAR_SOCKET` / `SEARCH_SIDECAR_UID` | Python 默认 `/run/nd-search/query.sock` / 当前有效 UID | 生产模板改为 `/run/nd-search/rust/query.sock` / `65532` |
-| `SEARCH_SIDECAR_DATA_DIR` / `SEARCH_SIDECAR_OWNER` | 模板 `/var/lib/nd-search/tantivy` / 必填 | Rust 存储目录与 bootstrap 生成的身份 |
-| `SEARCH_SIDECAR_QUERY_SOCK` / `SEARCH_SIDECAR_ADMIN_SOCK` | 模板 `/run/nd-search/rust/` 下的 `query.sock` / `admin.sock` | Rust 读写分离的 Unix 域套接字（UDS） |
-| `SEARCH_SIDECAR_QUERY_UIDS` / `SEARCH_SIDECAR_ADMIN_UIDS` | 未指定时各限自身 UID | 生产白名单见[服务表](#生产容器编排) |
-| `SEARCH_SIDECAR_SCHEMA` | 模板固定 | 与[协议定义](app/m4_edge/schema.py)配套，CLI 参数优先于同名环境变量 |
-| `M3_DELTA_ENABLED` | `false` | Coordinator 托管 v5 增量同步，API 账号变量默认空 |
-
-### Work-KB 作品知识库与 M6 自动流水线
-
-| 变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `WORK_KB_ENABLED` | `false` | 双端使用 `true` 或 `1` 启用，下列路径和身份须完整 |
-| `WORK_KB_SNAPSHOT_DIR` / `WORK_KB_BINDINGS` | 空 | 包含 `CURRENT` 的快照目录与绑定库绝对路径。Rust 另接受 `WORK_KB_BINDINGS_PATH`，两者同时设置时必须一致 |
-| `WORK_KB_SOURCE_INSTANCE` / `WORK_KB_VERSION` | 空 | 绑定所用来源实例与快照版本，版本为 64 位小写十六进制串 |
-| `WORK_KB_BASE_SOCKET` / `WORK_KB_ENHANCED_SOCKET` | 空 | 两个不同的绝对查询路径。基础口与部署的查询口对齐，增强口独立，均与管理口分离 |
-| `M5_TMDB_TOKEN` / `M5_BANGUMI_TOKEN` | 空 | 公开源抓取认证。M6 的 TMDB 客户端也可读取前者 |
-| `M6_AI_BASE_URL` / `M6_AI_API_KEY` / `M6_AI_MODEL` | 空 | L3 作品名建议，默认关闭 |
-| `M6_AI_APPROVED_ENDPOINTS` | 空 | 逗号分隔的获准端点，配置不完整时保持关闭 |
-
-### 自定义别名与可选受控 AI 门禁
-
-| 变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `CUSTOM_ALIASES_PATH` | 空 | 轻量代理自定义 UTF-8 JSON 文件 |
-| `AI_ALIAS_API_KEY` | 空 | 留空禁用轻量远端别名。启用后符合条件的查询文本可能发送给服务商 |
-| `AI_ALIAS_BASE_URL` / `AI_ALIAS_MODEL` | `https://api.deepseek.com/v1` / `deepseek-chat` | 兼容接口根地址与模型 |
-| `AI_ALIAS_WIRE_API` | `chat_completions` | 也支持 `responses` |
-| `AI_ALIAS_EXTRA_HEADERS_JSON` / `AI_ALIAS_EXTRA_BODY_JSON` | 空 | 受限 JSON 对象，禁止覆盖认证和协议控制字段 |
-| `AI_ALIAS_TIMEOUT_SECONDS` / `AI_ALIAS_MAX_CONCURRENT` | `2.5` / `2` | 请求超时（秒）与并发上限 |
-| `AI_ALIAS_REQUEST_BUDGET` / `AI_ALIAS_BUDGET_WINDOW_SECONDS` | `30` / `60` | 滑动窗口内的请求预算 |
-| `AI_ALIAS_FAILURE_BACKOFF_SECONDS` / `AI_ALIAS_MIN_LOCAL_HITS` | `15` / `3` | 失败退避秒数，本地命中达到阈值时跳过 AI |
-| `M3_AI_ENABLED` | `false` | 独立的本地候选建议队列 |
-
-#### 外部别名与热加载
-
-复制 [示例 JSON](deploy/custom-aliases.example.json) 为 `custom-aliases/aliases.json`，在根 Compose 取消目录挂载 `./custom-aliases:/aliases:ro` 的注释，设置 `CUSTOM_ALIASES_PATH=/aliases/aliases.json` 并重建代理。此后原子替换该文件，查询时按修改时间加载，无需重扫音乐库。
-
-- `artists`、`albums`、`songs` 分类型追加双向别名。`song_queries` 把作品名或俗称单向展开为 1–3 个核心歌名，同名触发词覆盖内置规则。详见[代表曲清单](app/work_aliases.json)。
-- 轻量 AI 返回的建议还需通过本地曲库验证。M3 队列和 M6 作品发现各有独立门禁。密钥只通过私有环境注入，禁止写入仓库、请求 URL 或日志。
-
-## 知识库工具链
-
-### 离线构建与绑定
-
-1. **获取公开资料**。只挂载经审核的公开种子和缓存，支持 Bangumi、VGMdb、TMDB 和 MusicBrainz。不要把私有曲库传给抓取进程。
-2. **断网构建**。以冻结缓存、[人工修订](scripts/m5/curated_overrides.yaml)和固定词典生成确定性快照。保留命令返回的版本，核对 `CURRENT`。
-3. **本地绑定**。私有 JSONL 每行包含 `doc` 与 [Song](app/m5_kb/match.py) 对应的 `song` 字段。默认全量替换，增量更新时追加 `--incremental`。以下变量分别指向预先准备的输入、输出路径和来源标识。
-
-```sh
-# 公开环境
-python scripts/m5/fetch.py "$PUBLIC_SEEDS" "$PUBLIC_CACHE"
-# 离线环境
-python scripts/m5/build.py kb "$PUBLIC_CACHE" "$KB_ROOT"
-python scripts/m5/build.py bind "$KB_ROOT" "$BINDINGS" "$SOURCE_INSTANCE" "$SONGS_JSONL"
-```
-
-**匹配与排序**。录音评分匹配要求置信度 ≥850、领先次选 ≥120，标题、艺人和发行信息各有最低分，并检查版本与时长。证据不足时放弃绑定。Tantivy 将作品和创作者投影保存到同代旁索引，第六路召回（Lane 6，`work_kb`）在精确字面命中之后补充候选。
-
-**接入前检查**。封存快照和绑定库，核验版本、词典、实例及绑定摘要。向需要它们的进程提供只读挂载，配置双查询口，接入 [Work-KB Runtime](app/m5_kb/runtime.py) 的代次选择与写入增强。默认生产模板未挂载知识库，也未编排 M6 任务。单独设置 `WORK_KB_ENABLED` 不会自动完成这些步骤。
-
-### M6 候选发现与灰度
-
-| 环节 | 如何限制错误传播 |
-| --- | --- |
-| [L1–L3 公开作品发现](app/m5_kb/m6_discovery/pipeline.py) | 隐私检查后清洗名称，优先本地事实，再查公开源，按版本缓存去重。可选 L3 仅发送清洗后的单个公开名，提案须回到 L2 验证 |
-| [L4 专辑与系列绑定](app/m5_kb/m6_album.py) | 核对原声发行与作品类型，检查系列父子关系、歧义和闭包上限 |
-| [增量轮询](app/m4_sync/m6_poll.py)与 [Quarantine](app/m4_sync/m6_quarantine.py) | 从已核验的全量检查点开始。全量、增量和发布清单共用隔离门禁，隔离规则绑定来源，不能跨库照搬 |
-| [候选切换与回滚](app/m6_rollout/router.py) | 合并受影响专辑，独立验证候选。各阶段检查轮询与授权探针，异常时熔断回滚，无法证明回滚安全则阻断 |
-
-[M6 路由器](app/m6_rollout/router.py)的阶段为影子 → 1% → 10% → 100%。发现泄露、越权、混代或热备失配立即停止放量。
-
-### M7 离线重建与 T-33 别名绑定
-
-在仓库根目录使用 Python 3.11+ 虚拟环境执行 `python -m pip install .`。运行[重建工具](scripts/m5/rebuild_m7_kb.py)前，准备 M6 基础缓存、已封存且无待合并 WAL 的旧版 `work_kb.db` 和经审核的公开 JSON 分片目录。抓取缓存与基础缓存分开存放，输出目录独立于所有输入。
-
-```sh
-# 联网获取公开资料。中断后复用原缓存续抓，刷新时换新目录。
-python scripts/m5/rebuild_m7_kb.py fetch --cache "$M7_CACHE"
-
-# 断网构建。旧快照与输入分片仅在本地读取。
-python scripts/m5/rebuild_m7_kb.py build-kb \
-  --cache "$M7_CACHE" --base-cache "$BASE_CACHE" --old-db "$OLD_DB" \
-  --parts "$PUBLIC_PARTS" --output "$NEW_KB" \
-  --foreign-aliases app/foreign_aliases.json
-```
-
-T-33 的 `--foreign-aliases` 是 `build-kb` 的可选参数。重建时只读取一次[外语别名文件](app/foreign_aliases.json)，用同一份艺人别名扩展录音匹配并写入人物证据。歌曲译名用于查询，不能据此推断录音归属。严格构建和旧证据核对通过后，工具才更新输出目录的 `CURRENT`。用新目录重新执行上文的 `bind`，复核绑定和代次后再切换。
-
-### M8 外语别名挖掘
-
-[挖掘工具](scripts/m5/mine_foreign_aliases.py)会向 Wikidata 提交艺人名和歌名。仅使用允许对外查询的公开分片，禁止传入私有清单。需要离线复现时，在同一命令末尾加 `--offline`，使用已填充的请求缓存。
-
-```sh
-python scripts/m5/mine_foreign_aliases.py mine \
-  --parts "$PUBLIC_PARTS" --cache "$ALIAS_CACHE" --output "$CANDIDATE_JSON"
-```
-
-将候选输出到独立文件。逐项检查 `artists`、`songs` 和 `ambiguous_songs`，对同名、短译名和多首录音共用的译名保留歌名与艺人约束。审核后才更新应用内的别名文件，重新构建并部署 Python 包或镜像。需要同步更新 Work-KB 时，将审核后的同一文件传给上面的重建命令。
+保留旧配置和旧索引便于回退。把 Sonara 指向新的空状态目录，沿用上游地址和同步账号；自动建索引且 `/readyz` 成功后切换反代。无需迁移旧 Python 在线数据库；原有自定义 JSON 可直接挂载。Rust 仍构建兼容名 `navidrome-search`，线上容器也提供同名软链。新部署建议使用 `sonara` 和规范配置名。旧在线 Python 服务和 M4 部署模板已退役，离线工具仍可独立运行。

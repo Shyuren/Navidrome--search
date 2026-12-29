@@ -213,7 +213,10 @@ impl SealedBindings {
         ensure(
             meta("kb_version")? == version
                 && meta("schema")? == schema
-                && meta("norm_version")? == normalizer
+                && crate::knowledge::aliases::supported_normalizer(
+                    &meta("norm_version")?,
+                    &normalizer,
+                )
                 && meta("rules_version")? == rules,
         )?;
         let private = checked(Connection::sealed(&bindings))?;

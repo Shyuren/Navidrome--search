@@ -1,20 +1,4 @@
-# Point DNS at this server; allow inbound TCP 80/443 and persist Caddy /data
-# and /config. Caddy obtains HTTPS certificates automatically.
-# Run on the same Docker network as `proxy` and `navidrome`; on a host,
-# replace those names with 127.0.0.1.
-music.example.com {
-    # /readyz is private: probe proxy:4534 directly from localhost/internal
-    # networks only; keep library counts off this public gateway.
-    @search path_regexp search ^/(rest/search(2|3)?(\.view)?|api/(song|artist|album)|healthz)/?$
-    handle @search {
-        # `handle` preserves the full path (do not use handle_path).
-        # Query, POST form, credentials and cookies pass through unchanged.
-        reverse_proxy proxy:4534
-    }
-
-    handle {
-        # Login, artwork and audio bypass Python. Caddy streams responses and
-        # preserves Range, If-Range, Content-Range and Accept-Ranges by default.
-        reverse_proxy navidrome:4533
-    }
+# Keep your existing site address and TLS settings. Send every Navidrome route to Sonara.
+music.example.net {
+    reverse_proxy 127.0.0.1:4534
 }

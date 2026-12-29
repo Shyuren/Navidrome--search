@@ -486,8 +486,9 @@ impl Api for &mut Upstream {
     }
     fn full_interval(&self) -> Duration {
         Duration::from_millis(
-            std::env::var("SEARCH_FULL_PAGE_INTERVAL_MS")
+            crate::config::setting("FULL_PAGE_INTERVAL_MS", &["SEARCH_FULL_PAGE_INTERVAL_MS"])
                 .ok()
+                .flatten()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(20),
         )

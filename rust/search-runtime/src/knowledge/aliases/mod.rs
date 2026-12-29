@@ -333,3 +333,10 @@ impl QueryExpander {
         })
     }
 }
+
+// Python 3.12 / pinned offline image. Keep the previous snapshot producer accepted.
+const SONARA_NORMALIZER: &str = "6760c72ca892ef1cfe5d9599b380e9b49c3a20187c8b4e85815b7273b520018b";
+
+pub(crate) fn supported_normalizer(candidate: &str, legacy: &str) -> bool {
+    candidate == legacy || candidate == SONARA_NORMALIZER
+}

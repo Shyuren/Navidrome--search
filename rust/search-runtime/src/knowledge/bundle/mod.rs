@@ -9,7 +9,8 @@ use crate::{
     projection_key, AuthEpoch, DeletionEpoch, LogicalRevision, PhysicalRevision, VisibleSeq,
 };
 pub use queue::*;
-use search_sidecar::wire::{self, Doc, EdgeRole, Kind, Version};
+use search_sidecar::wire::{self, Doc, Kind, Version};
+pub use search_sidecar::wire::{Edge, EdgeRole};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
