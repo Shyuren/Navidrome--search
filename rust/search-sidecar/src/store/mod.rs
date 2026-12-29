@@ -2533,7 +2533,10 @@ impl Store for Catalog {
         let l = s.leases.get(&r.lease).ok_or(Error::Stale)?;
         let valid = l.rev == r.rev
             && l.rev == s.m.rev
-            && index::contains(s.index.as_ref().ok_or(Error::Unready)?, &r.refs)?;
+            // The active engine is replaced under this lock on every revision.
+            // Recheck live postings on its reader, never the lease's old engine
+            // or a newly opened writer reader inside the first-write fence.
+            && s.engine.as_ref().ok_or(Error::Unready)?.contains(r.rev, &r.refs)?;
         Ok(CheckReply {
             v: 1,
             rid: r.rid,

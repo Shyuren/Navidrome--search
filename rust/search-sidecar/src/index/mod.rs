@@ -630,23 +630,23 @@ pub(crate) fn visit_documents(
     }
     Ok(())
 }
-pub(crate) fn contains(idx: &Index, refs: &[Key]) -> Result<bool, Error> {
-    use tantivy::{
-        collector::Count,
-        query::{BooleanQuery, TermQuery},
-    };
-    let s = idx.schema();
-    let reader = idx.reader().map_err(|_| Error::Corrupt)?;
-    let searcher = reader.searcher();
-    for k in refs {
-        let term = |f, v| {
-            Box::new(TermQuery::new(
-                tantivy::Term::from_field_text(s.get_field(f).unwrap(), v),
-                IndexRecordOption::Basic,
-            )) as Box<dyn tantivy::query::Query>
-        };
-        let q = BooleanQuery::intersection(vec![term("id", &k.id), term("kind", kind(k.kind))]);
-        if searcher.search(&q, &Count).map_err(|_| Error::Corrupt)? == 0 {
+pub(crate) fn contains(searcher: &tantivy::Searcher, refs: &[Key]) -> Result<bool, Error> {
+    use tantivy::{collector::Count, query::TermQuery};
+    // encode() writes one length-prefixed (kind,id) term per document. A
+    // live posting proves the same intersection without opening the dense
+    // kind list for every key. Count respects deletes, unlike doc_freq.
+    let field = searcher
+        .schema()
+        .get_field("entity")
+        .map_err(|_| Error::Schema)?;
+    for key in refs {
+        let term = tantivy::Term::from_field_text(field, &pk(key, ""));
+        let query = TermQuery::new(term, IndexRecordOption::Basic);
+        if searcher
+            .search(&query, &Count)
+            .map_err(|_| Error::Corrupt)?
+            == 0
+        {
             return Ok(false);
         }
     }

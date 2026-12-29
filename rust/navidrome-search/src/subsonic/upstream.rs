@@ -347,44 +347,50 @@ impl Caller {
         plan: &Plan<'_>,
         wide: bool,
     ) -> Flow<Vec<Option<Obj>>> {
-        let mut rows = vec![];
-        for chunk in plan.items.chunks(if wide { 12 } else { 6 }) {
-            let mut reads = tokio::task::JoinSet::new();
-            for (i, candidate) in chunk.iter().enumerate() {
-                let (caller, scope, slots, key) = (
-                    self.clone(),
-                    scope.clone(),
-                    slots.clone(),
-                    candidate.hit.key.clone(),
-                );
-                reads.spawn(async move {
-                    let _permit = slots.acquire().await.map_err(|_| Cancelled)?;
-                    caller.one(&scope, &key).await.map(|row| (i, row))
-                });
+        // WAN requests reauthorize inside each slot. Refill a freed slot
+        // immediately so one slow song cannot stall the next eleven reads.
+        // Keep local six-read barriers and collect results in plan order.
+        let mut rows = vec![None; plan.items.len()];
+        let mut queue = plan.items.iter().enumerate();
+        let mut reads = tokio::task::JoinSet::new();
+        let mut pending = None;
+        loop {
+            if pending.is_none() && (wide || reads.is_empty()) {
+                let width = if wide { 12 } else { 6 };
+                for (i, candidate) in queue.by_ref().take(width - reads.len()) {
+                    let (caller, scope, slots, key) = (
+                        self.clone(),
+                        scope.clone(),
+                        slots.clone(),
+                        candidate.hit.key.clone(),
+                    );
+                    reads.spawn(async move {
+                        let _permit = slots.acquire().await.map_err(|_| Cancelled)?;
+                        caller.one(&scope, &key).await.map(|row| (i, row))
+                    });
+                }
             }
-            let mut pending = None;
-            let base = rows.len();
-            rows.resize(base + chunk.len(), None);
-            while let Some(result) = reads.join_next().await {
-                match result.unwrap_or(Err(Unsafe)) {
-                    Ok((i, row)) => rows[base + i] = row,
-                    Err(e @ Rejected(_)) => {
-                        reads.shutdown().await;
-                        return Err(e);
-                    }
-                    Err(e) => {
-                        if pending.is_none() || matches!(e, Unsafe | Decode) {
-                            pending = Some(e)
-                        }
+            let Some(result) = reads.join_next().await else {
+                break;
+            };
+            match result.unwrap_or(Err(Unsafe)) {
+                Ok((i, row)) => rows[i] = row,
+                Err(e @ Rejected(_)) => {
+                    reads.shutdown().await;
+                    return Err(e);
+                }
+                Err(e) => {
+                    if pending.is_none() || matches!(e, Unsafe | Decode) {
+                        pending = Some(e)
                     }
                 }
             }
-            if !wide {
+            if !wide && reads.is_empty() {
                 self.recheck(&scope).await?
             }
-            if let Some(e) = pending {
-                return Err(e);
-            }
+        }
+        if let Some(e) = pending {
+            return Err(e);
         }
         Ok(rows)
     }
@@ -467,32 +473,56 @@ impl Caller {
             _ => Ok(()),
         }
     }
+    // Inspect the unprojected tree for keys and echoes, even on fields that
+    // won't be rendered. Only verify() can approve a title or album repair.
     pub(super) fn check_row(&self, kind: Kind, row: &Obj) -> Flow<()> {
         let scope = crate::native::PublicScope::row(kind);
         for (key, value) in row {
-            require(scope.allows(key, value.string()) && !self.echo(key))?;
-            // Only the projector has the generation-bound approval. Defer
-            // album text repairs here, never in the recursive fallback scan.
+            if !scope.allows(key, value.string()) {
+                return Err(Verify(Metric::subsonic_502_verify_key));
+            }
+            if self.echo(key) {
+                return Err(Verify(Metric::subsonic_502_verify_echo));
+            }
+            let inspect = |v: &V| {
+                self.inspect(v, scope.field(key), metadata_text)
+                    .map_err(|reason| {
+                        Verify(match reason {
+                            Metric::subsonic_502_fallback_key => Metric::subsonic_502_verify_key,
+                            Metric::subsonic_502_fallback_echo => Metric::subsonic_502_verify_echo,
+                            Metric::subsonic_502_fallback_value => Metric::subsonic_502_verify_text,
+                            _ => Metric::subsonic_502_verify_shape,
+                        })
+                    })
+            };
+            let check_echo = |text: &str| {
+                (!self.echo(text))
+                    .then_some(())
+                    .ok_or(Verify(Metric::subsonic_502_verify_echo))
+            };
             match value {
-                V::Str(text) => require(!self.echo(text))?,
+                V::Str(text) => check_echo(text)?,
                 V::Array(items) if key == "albums" => {
                     for item in items {
                         match item {
-                            V::Str(text) if text.contains(" \u{90}") => require(
-                                !self.echo(text)
-                                    && crate::native::metadata(&text.replace(" \u{90}", " ")),
-                            )?,
-                            _ => require(self.safe_fallback(item))?,
+                            V::Str(text) if text.contains(" \u{90}") => {
+                                check_echo(text)?;
+                                if !metadata_text(&text.replace(" \u{90}", " ")) {
+                                    return Err(Verify(Metric::subsonic_502_verify_text));
+                                }
+                            }
+                            _ => inspect(item)?,
                         }
                     }
                 }
-                _ => require(
-                    self.inspect(value, scope.field(key), crate::native::metadata)
-                        .is_ok(),
-                )?,
+                _ => inspect(value)?,
             }
         }
         Ok(())
+    }
+    pub(super) fn check_projected(&self, value: &V) -> Flow<()> {
+        self.inspect(value, crate::native::PublicScope::Other, metadata_text)
+            .map_err(|_| Verify(Metric::subsonic_502_verify_echo))
     }
     pub(super) fn safe_fallback(&self, v: &V) -> bool {
         self.inspect(
@@ -535,7 +565,7 @@ impl Caller {
             return reject(Metric::subsonic_502_fallback_envelope);
         }
         let valid_text = if bytes.trim_ascii_start().starts_with(b"<") {
-            xml_metadata
+            metadata_text
         } else {
             crate::native::metadata
         };

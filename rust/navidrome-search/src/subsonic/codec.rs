@@ -31,11 +31,11 @@ impl V {
             _ => None,
         }
     }
-    pub fn clean(&self) -> bool {
+    pub fn metadata(&self) -> bool {
         match self {
-            Self::Str(x) => clean(x),
-            Self::Obj(m) => m.iter().all(|(k, v)| clean(k) && v.clean()),
-            Self::Array(a) => a.iter().all(V::clean),
+            Self::Str(x) => metadata_text(x),
+            Self::Obj(m) => m.iter().all(|(k, v)| clean(k) && v.metadata()),
+            Self::Array(a) => a.iter().all(V::metadata),
             _ => true,
         }
     }
@@ -262,12 +262,16 @@ fn repeated(parent: &str, k: &str) -> bool {
                 | "works"
                 | "movements"
         ),
+        "lyrics" | "structuredLyrics" => k == "line",
         "searchResult" => k == "match",
         "searchResult2" | "searchResult3" => matches!(k, "artist" | "album" | "song"),
         _ => false,
     }
 }
-pub(super) fn xml_metadata(text: &str) -> bool {
+pub(super) fn metadata_text(text: &str) -> bool {
+    if text.contains(['\u{fffe}', '\u{ffff}']) {
+        return false;
+    }
     // The shared metadata validator rejects all controls. Map only XML 1.0
     // whitespace to spaces for that check and retain the original for echo checks.
     if text.contains(['\t', '\n', '\r']) {
@@ -335,7 +339,7 @@ fn xml(raw: &str) -> Option<Obj> {
                     let v = if k == "musicFolderId" && m.is_empty() {
                         V::Str(t)
                     } else {
-                        if !xml_metadata(&t) {
+                        if !metadata_text(&t) {
                             return None;
                         }
                         // Keep mixed content alongside attributes and children for fallback scanning.

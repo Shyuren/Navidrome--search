@@ -582,6 +582,12 @@ impl Engine {
         }
         Ok(engine)
     }
+    pub(crate) fn contains(&self, rev: u64, refs: &[Key]) -> Result<bool, Error> {
+        if rev != self.rev {
+            return Err(Error::Stale);
+        }
+        index::contains(&self.searcher, refs)
+    }
     pub(crate) fn active_contexts(&self) -> Result<usize, Error> {
         Ok(self.contexts.lock().map_err(|_| Error::Corrupt)?.len())
     }

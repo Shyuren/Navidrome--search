@@ -213,3 +213,108 @@ pub async fn check(parent: &Path, rows: &[Doc]) {
     server.abort();
     tamper(&state, &url);
 }
+
+// Reopen a published disk generation and make a song-only POST the first
+// query. The cold authorization RTT alone would predict zero read slots.
+pub async fn cold_song_page(parent: &Path, rows: &[Doc]) {
+    let root = parent.join("wan-cold");
+    fs::create_dir_all(root.join("tracks")).unwrap();
+    for row in rows.iter().filter(|d| d.key.kind == Kind::Song) {
+        let track = format!("tracks/{}.wav", row.key.id);
+        fs::copy(parent.join(&track), root.join(track)).unwrap();
+    }
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", upstream.local_addr().unwrap());
+    let folder = publish(&root, &url, rows);
+    let rows = Arc::new(rows.to_vec());
+    let songs = Arc::new(AtomicUsize::new(0));
+    let folders = Arc::new(AtomicUsize::new(0));
+    let (reads, checks) = (songs.clone(), folders.clone());
+    let router = Router::new().fallback(move |r: Request| {
+        let rows = rows.clone();
+        let reads = reads.clone();
+        let checks = checks.clone();
+        async move {
+            let query = r.uri().query().unwrap();
+            let mut frame = json!({"status":"ok","serverVersion":"test"});
+            let xml = query.contains("f=xml");
+            let node = match r.uri().path() {
+                "/rest/getMusicFolders.view" => {
+                    if checks.fetch_add(1, SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(850)).await;
+                    }
+                    frame["musicFolders"] = json!({"musicFolder":[{"id":1}]});
+                    r#"<musicFolders><musicFolder id="1"/></musicFolders>"#.to_owned()
+                }
+                "/rest/getSong.view" => {
+                    let n = reads.fetch_add(1, SeqCst);
+                    let id = query.split('&').find_map(|p| p.strip_prefix("id=")).unwrap();
+                    let doc = rows.iter().find(|row| row.key.id == id).unwrap();
+                    tokio::time::sleep(Duration::from_millis(if n == 0 {1200} else {800})).await;
+                    frame["song"] = json!({"id":id,"instance":doc.instance,"title":doc.name,"comment":"one\ntwo"});
+                    format!(r#"<song id="{id}" instance="{}" title="{}" comment="one&#10;two"/>"#,doc.instance,doc.name)
+                }
+                path => panic!("unexpected fallback {path}"),
+            };
+            if xml {
+                format!(r#"<subsonic-response status="ok" serverVersion="test">{node}</subsonic-response>"#)
+            } else {
+                json!({"subsonic-response":frame}).to_string()
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(upstream, router).await.unwrap() });
+    for format in ["json", "xml"] {
+        songs.store(0, SeqCst);
+        folders.store(0, SeqCst);
+        let mut config = RuntimeConfig {
+            state: Some(root.join("production")),
+            wan: true,
+            libraries: [1].into(),
+            stock_version: Some("test".into()),
+            ..Default::default()
+        };
+        config.http.upstream = url.parse().unwrap();
+        config.aliases.work_root = Some(folder.clone());
+        let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = edge.local_addr().unwrap();
+        let (stop, signal) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve(
+            edge,
+            config,
+            None,
+            async move { signal.await.unwrap() },
+        ));
+        assert!(send(addr, "/readyz", None).await.0.contains("200"));
+        let status = || async {
+            serde_json::from_str::<Value>(&send(addr, "/statusz", None).await.1).unwrap()
+                ["search_counts"]
+                .clone()
+        };
+        let before = status().await;
+        let form = format!(
+            "query=%E9%AB%98%E8%BE%BEseed&songCount=20&artistCount=0&albumCount=0&f={format}"
+        );
+        let (head, body) = send(addr, "/rest/search3.view", Some(&form)).await;
+        let after = status().await;
+        assert!(head.starts_with("http/1.1 200 "), "{head} {body} {after}");
+        let list = if format == "xml" {
+            xml_rows(&body)
+        } else {
+            serde_json::from_str::<Value>(&body).unwrap()["subsonic-response"]["searchResult3"]
+                ["song"]
+                .clone()
+        };
+        verify(&list, &root);
+        assert_eq!(songs.load(SeqCst), 35);
+        assert_eq!(folders.load(SeqCst), 39);
+        assert_eq!(
+            after["subsonic_enhanced"].as_u64().unwrap(),
+            before["subsonic_enhanced"].as_u64().unwrap() + 1
+        );
+        assert_eq!(after["subsonic_fallback"], before["subsonic_fallback"]);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+    server.abort();
+}

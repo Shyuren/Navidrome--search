@@ -392,4 +392,5 @@ async fn main() {
     server.abort();
     assert_eq!(authority.catalog.reader_counts().unwrap(), (0, 0, 0));
     assert!(inspect(&temp.0));
+    production::wan::cold_song_page(&temp.0, &authority.rows).await;
 }

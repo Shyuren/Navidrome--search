@@ -127,7 +127,12 @@ impl<R: Runtime> Hook<R> {
         let aliases = self.expander.snapshot();
         let pages: Vec<_> = s.pages.iter().filter(|p| p.count > 0).collect();
         let kinds: Vec<_> = pages.iter().map(|p| p.kind).collect();
-        let limit = if wide || kinds == [Song] {
+        // Stock can read at most 64 rows. Keep one overflow candidate, as
+        // Native does, so clipping still requires a full verified page.
+        let wan_songs = wide && self.config.wan && kinds == [Song];
+        let limit = if wan_songs {
+            65
+        } else if wide || kinds == [Song] {
             WorkKbDiversityPolicy::MAX_LIMIT
         } else {
             pages
@@ -136,11 +141,15 @@ impl<R: Runtime> Hook<R> {
                 .sum::<usize>()
                 .clamp(1, WorkKbDiversityPolicy::MAX_LIMIT)
         };
+        let recall_error = |e| match e {
+            SearchError::Deadline => RecallDeadline,
+            other => engine(other),
+        };
         let fetch = |q: String, kinds: Vec<Kind>, budget: &Budget| {
             if Instant::now() >= end {
                 return Err(Unavailable);
             }
-            let session = self.runtime.acquire(budget).map_err(engine)?;
+            let session = self.runtime.acquire(budget).map_err(recall_error)?;
             if session.stamp() != stamp {
                 return Err(Stale);
             }
@@ -164,8 +173,8 @@ impl<R: Runtime> Hook<R> {
                     budget,
                 )
             });
-            let set = result.map_err(engine)?;
-            budget.check(Instant::now()).map_err(engine)?;
+            let set = result.map_err(recall_error)?;
+            budget.check(Instant::now()).map_err(recall_error)?;
             if Instant::now() >= end {
                 return Err(Unavailable);
             }
@@ -184,27 +193,44 @@ impl<R: Runtime> Hook<R> {
             Ok((session, set, recordings))
         };
         let start = Instant::now();
+        // WAN alias reads are sequential. Bound all expansions together as
+        // on the stock edge, retaining the engine's per-lease 100 ms cap.
+        let allowance = if wan_songs {
+            Duration::from_millis(150)
+        } else {
+            Budget::SOFT
+        };
         let until = start
-            + Budget::SOFT.min(
+            + allowance.min(
                 end.saturating_duration_since(start)
                     .saturating_sub(Duration::from_millis(150)),
             );
-        let optional_budget = Budget::default().stage(until, Budget::SOFT);
         let mut extra = vec![];
         let mut recordings = Recordings::new();
         let mut truncated = HashSet::new();
         let expansions = aliases.expand(&s.query, &kinds, &stamp).map_err(engine)?;
         let merging = !expansions.is_empty();
         for (q, k) in expansions {
-            if until
-                .min(optional_budget.hard_deadline())
-                .saturating_duration_since(Instant::now())
-                < Duration::from_millis(12)
-            {
+            if until.saturating_duration_since(Instant::now()) < Duration::from_millis(12) {
                 truncated.insert(k);
                 continue;
             }
-            let Ok((lease, set, metadata)) = fetch(q, vec![k], &optional_budget) else {
+            let expand = || {
+                fetch(
+                    q.clone(),
+                    vec![k],
+                    &Budget::default().stage(until, allowance),
+                )
+            };
+            let mut part = expand();
+            if wan_songs
+                && matches!(part, Err(RecallDeadline))
+                && until.saturating_duration_since(Instant::now()) >= Duration::from_millis(12)
+            {
+                Metric::subsonic_recall_retry.record();
+                part = expand();
+            }
+            let Ok((lease, set, metadata)) = part else {
                 truncated.insert(k);
                 continue;
             };
@@ -219,9 +245,38 @@ impl<R: Runtime> Hook<R> {
             recordings.extend(metadata);
             extra.extend(set.hits);
         }
-        let optional = start.elapsed();
-        let budget = Budget::default().stage(end, Budget::HARD);
-        let (main, set, primary) = fetch(s.query.clone(), kinds.clone(), &budget)?;
+        let mut optional = start.elapsed();
+        let mut budget = Budget::default().stage(end, Budget::HARD);
+        let primary_search = |b: &Budget| fetch(s.query.clone(), kinds.clone(), b);
+        let mut result = primary_search(&budget);
+        // Retry cold IO once on a new lease. A cut never authorizes a row,
+        // and no hit, recording or proof from the abandoned lease is reused.
+        if wan_songs
+            && end.saturating_duration_since(Instant::now()) > Duration::from_millis(800)
+            && match &result {
+                Err(RecallDeadline) => true,
+                Ok((_, set, _)) => {
+                    set.cut.contains(&Cut::Hard)
+                        || set.cut.contains(&Cut::Soft) && set.hits.len() < pages[0].end()
+                }
+                _ => false,
+            }
+        {
+            drop(result);
+            if self.runtime.current() != (stamp.clone(), route)
+                || !self.expander.is_current(&aliases)
+            {
+                return Err(Stale);
+            }
+            Metric::subsonic_recall_retry.record();
+            optional = start.elapsed();
+            budget = budget.stage(end, Budget::HARD);
+            result = primary_search(&budget);
+        }
+        let (main, set, primary) = result?;
+        if wan_songs && set.cut.contains(&Cut::Hard) {
+            return Err(Unavailable);
+        }
         recordings.extend(primary);
         // Aggregate exhaustion may discard speculative rows but never a
         // validated work/literal prefix. The primary deadline still fails closed.

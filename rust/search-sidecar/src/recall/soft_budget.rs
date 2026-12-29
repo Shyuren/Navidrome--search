@@ -836,3 +836,29 @@ fn unchanged_identity_does_not_bypass_leaf_integrity() {
     fs::write(manifest, value.to_string()).unwrap();
     assert!(matches!(reopen(), Err(Error::Corrupt)));
 }
+
+#[test]
+fn submission_checks_exact_live_entity_and_revision() {
+    let index = Index::create_in_ram(index::schema());
+    let mut song = doc(1, "one");
+    song.key.id = "a:b".into();
+    let mut artist = song.clone();
+    artist.key.kind = Kind::Artist;
+    index::build(&index, vec![song.clone(), artist.clone(), doc(2, "keep")]).unwrap();
+    let original = Engine::open(&index, "g".into(), 1, 0).unwrap();
+    let keys = [song.key.clone(), artist.key.clone()];
+    assert!(original.contains(1, &keys).unwrap());
+    assert_eq!(original.contains(2, &keys), Err(Error::Stale));
+    index::update(
+        &index,
+        vec![],
+        &[],
+        &[index::pk(&song.key, &song.library)],
+        None,
+    )
+    .unwrap();
+    let current = Engine::open(&index, "g".into(), 2, 1).unwrap();
+    assert!(!current.contains(2, &keys).unwrap());
+    assert!(current.contains(2, &keys[1..]).unwrap());
+    assert!(original.contains(1, &keys).unwrap());
+}

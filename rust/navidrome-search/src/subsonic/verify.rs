@@ -8,6 +8,7 @@ pub(super) struct Verified {
     pub kind: Kind,
     pub accepted: Option<(usize, Accepted)>,
     pub weak: bool,
+    pub unproven_extension: bool,
     row: Obj,
 }
 pub(super) fn valid(s: &str) -> bool {
@@ -102,7 +103,7 @@ impl Verified {
         self.row.get("id")?.string()
     }
     pub fn check_caller(&self, c: &Caller) -> Flow<()> {
-        require(self.row.values().all(|v| c.safe_fallback(v)))
+        self.row.values().try_for_each(|v| c.check_projected(v))
     }
 }
 // Recall already scoped the hit. An ID alone cannot bind a relation in another library.
@@ -130,6 +131,15 @@ fn check_libraries(row: &Obj, library: &str) -> Flow<()> {
     }
     row.values().try_for_each(|v| nested(v, library))
 }
+// Relation IDs may be JSON unsigned integers. Never grant a role from a
+// display name, a boolean, or a floating-point spelling of an ID.
+fn relation_id(v: &V) -> Option<&str> {
+    match v {
+        V::Atom(n) if n.bytes().all(|b| b.is_ascii_digit()) => Some(n.as_str()),
+        _ => v.string(),
+    }
+    .filter(|id| valid(id) && !id.trim().is_empty())
+}
 pub(super) fn verify(
     runtime: &impl Runtime,
     stamp: &ReadStamp,
@@ -143,27 +153,33 @@ pub(super) fn verify(
     let key = &hit.key;
     let kind = key.kind;
     require(row.get("id").and_then(V::string) == Some(&key.id))?;
-    check_libraries(&row, &hit.library)?;
+    let library = || Verify(Metric::subsonic_502_verify_library);
+    let title = || Verify(Metric::subsonic_502_verify_title);
+    let instance_error = || Verify(Metric::subsonic_502_verify_instance);
+    let relation = || Verify(Metric::subsonic_502_verify_relation);
+    check_libraries(&row, &hit.library).map_err(|_| library())?;
     if let Some(v) = row.get("isDir") {
         require(v.text() == Some(if kind == Song { "false" } else { "true" }))?
     }
     let field_name = if kind == Song { "title" } else { "name" };
-    let raw = row.get(field_name).and_then(V::string).ok_or(Unsafe)?;
-    require(row.contains_key("musicFolderId") || infer && !raw.contains('\x10'))?;
+    let raw = row.get(field_name).and_then(V::string).ok_or_else(title)?;
+    require(row.contains_key("musicFolderId") || infer && !raw.contains('\x10'))
+        .map_err(|_| library())?;
     let mut instance = None;
     for field in ["instance", "instanceId"] {
         if let Some(value) = row.get(field) {
             let value = value
                 .string()
                 .filter(|value| valid(value) && !value.trim().is_empty())
-                .ok_or(Unsafe)?;
-            require(instance.is_none_or(|previous| previous == value))?;
+                .ok_or_else(instance_error)?;
+            require(instance.is_none_or(|previous| previous == value))
+                .map_err(|_| instance_error())?;
             instance = Some(value);
         }
     }
-    require(runtime.instance(stamp, &hit.library, key, instance))?;
+    require(runtime.instance(stamp, &hit.library, key, instance)).map_err(|_| instance_error())?;
     let a = runtime.approval(stamp, &hit.library, key);
-    let display = project(raw, kind, &s.query, a.as_ref())?;
+    let display = project(raw, kind, &s.query, a.as_ref()).map_err(|_| title())?;
     let repaired = raw != display;
     row.insert(field_name.into(), V::Str(display));
     refs.push(key.clone());
@@ -180,7 +196,7 @@ pub(super) fn verify(
             continue;
         }
         if let Some(v) = row.get(k) {
-            let id = v.string().filter(|v| valid(v)).ok_or(Unsafe)?;
+            let id = relation_id(v).ok_or_else(relation)?;
             refs.push(EntityRef {
                 kind: target,
                 id: id.into(),
@@ -191,13 +207,16 @@ pub(super) fn verify(
         row.remove("artists");
     }
     let mut roles = HashSet::new();
-    for edge in array(&row, "artists").ok_or(Unsafe)? {
-        let e = edge.object().ok_or(Unsafe)?;
+    for edge in array(&row, "artists").ok_or_else(relation)? {
+        let e = edge.object().ok_or_else(relation)?;
         if let (Some(id), Some(role)) = (
-            e.get("id").and_then(V::string).filter(|id| valid(id)),
+            e.get("id").and_then(relation_id),
             e.get("role").and_then(V::string),
         ) {
-            if matches!(role, "main" | "featured" | "album-artist" | "writer") {
+            if matches!(
+                role,
+                "main" | "featured" | "album-artist" | "writer" | "artist"
+            ) {
                 roles.insert((id, role));
                 refs.push(EntityRef {
                     kind: Artist,
@@ -221,16 +240,18 @@ pub(super) fn verify(
                         || role == "Album" && kind == Album
                         || role == "Writer" && kind == Song && lane == "WorkKb")
             }
-            Some(r) if r.kind == Album => {
-                role == "Album" && row.get("albumId").and_then(V::string) == Some(&r.id)
+            Some(r) if e.relation.as_ref() != Some(&r.id) => return Err(relation()),
+            Some(r) if r.kind == Album && kind == Song => {
+                role == "Album" && row.get("albumId").and_then(relation_id) == Some(&r.id)
             }
-            Some(r) if r.kind == Artist => roles.contains(&(
+            Some(r) if r.kind == Artist && kind != Artist => roles.contains(&(
                 r.id.as_str(),
                 match role.as_str() {
                     "Main" => "main",
                     "Featured" => "featured",
                     "AlbumArtist" => "album-artist",
                     "Writer" => "writer",
+                    "Artist" => "artist",
                     _ => continue,
                 },
             )),
@@ -241,33 +262,35 @@ pub(super) fn verify(
             weak &= lane == "Typo"
         }
     }
-    let accepted = match c.index {
-        Some((p, hit)) => Some((
+    let unproven_extension = c.index.is_none() && proof.is_empty();
+    let accepted = c.index.map(|(p, hit)| {
+        (
             p,
             Accepted {
                 hit,
                 proof,
                 primary_complete: false,
             },
-        )),
-        None => {
-            require(!proof.is_empty())?;
-            None
-        }
-    };
-    let album = row.get("albumId").and_then(V::string).map(|id| EntityRef {
-        kind: Album,
-        id: id.into(),
+        )
     });
+    let album = row
+        .get("albumId")
+        .and_then(relation_id)
+        .map(|id| EntityRef {
+            kind: Album,
+            id: id.into(),
+        });
     let mut public = Obj::new();
     for (k, mut v) in row {
-        require(clean(&k))?;
-        if !v.clean() {
+        require(clean(&k)).map_err(|_| Verify(Metric::subsonic_502_verify_key))?;
+        if !v.metadata() {
+            let text = || Verify(Metric::subsonic_502_verify_text);
             if matches!(k.as_str(), "album" | "albums" | "sortAlbumName") {
                 let a = runtime
-                    .approval(stamp, &hit.library, album.as_ref().ok_or(Unsafe)?)
-                    .ok_or(Unsafe)?;
-                require(a.shape == "space-90" && safe(&a.display))?;
+                    .approval(stamp, &hit.library, album.as_ref().ok_or_else(text)?)
+                    .ok_or_else(text)?;
+                require(a.shape == "space-90" && clean(&a.display) && safe(&a.display))
+                    .map_err(|_| text())?;
                 if k != "album" {
                     continue;
                 }
@@ -275,7 +298,7 @@ pub(super) fn verify(
             } else if repaired && k.starts_with("sort") {
                 continue;
             } else {
-                return Err(Unsafe);
+                return Err(text());
             }
         }
         if field(kind, &k) && v.text().is_some() {
@@ -294,6 +317,7 @@ pub(super) fn verify(
         kind,
         row: public,
         weak,
+        unproven_extension,
         accepted,
     })
 }

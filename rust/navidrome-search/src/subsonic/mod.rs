@@ -134,8 +134,10 @@ pub use verify::Approval;
 enum Stop {
     Rejected(Box<Response>),
     Unavailable,
+    RecallDeadline,
     Incomplete,
     Unsafe,
+    Verify(Metric),
     Decode,
     Stale,
     Cancelled,
@@ -299,8 +301,10 @@ impl<R: Runtime> SearchHook for Hook<R> {
             return StatusCode::BAD_REQUEST.into_response();
         };
         let caller = Arc::new(Caller::new(&s, r.headers(), pool));
+        let mut stage = Metric::subsonic_503_auth;
         let result = self
             .execute(
+                &mut stage,
                 &spec,
                 &caller,
                 r.extensions()
@@ -314,12 +318,23 @@ impl<R: Runtime> SearchHook for Hook<R> {
                 Metric::subsonic_enhanced.record();
                 w
             }
-            Err(Rejected(w)) => *w,
-            Err(Unavailable) if spec.legacy() => {
+            Err(Rejected(w)) => {
+                if w.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    stage.record();
+                }
+                *w
+            }
+            Err(Unavailable | RecallDeadline) if spec.legacy() => {
                 failure(spec.json, &meta_default(), 200, 0, "Search unavailable")
             }
-            Err(Unavailable) => {
+            Err(Unavailable | RecallDeadline) => {
                 Metric::subsonic_fallback.record();
+                match stage {
+                    Metric::subsonic_503_recall => Metric::subsonic_fallback_recall.record(),
+                    Metric::subsonic_503_rank => Metric::subsonic_fallback_rank.record(),
+                    Metric::subsonic_503_hydrate => Metric::subsonic_fallback_hydrate.record(),
+                    _ => (), // Admission failures already have a specific counter.
+                }
                 let response = caller.fallback(r).await;
                 if response.status() == StatusCode::BAD_GATEWAY {
                     Metric::subsonic_502_fallback.record()
@@ -337,8 +352,16 @@ impl<R: Runtime> SearchHook for Hook<R> {
                 )
             }
             Err(Cancelled) => StatusCode::from_u16(499).unwrap().into_response(),
-            Err(Stale) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            Err(Unsafe) => {
+            Err(Stale) => {
+                stage.record();
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+            Err(e @ (Unsafe | Verify(_))) => {
+                match e {
+                    Verify(reason) => reason,
+                    _ => Metric::subsonic_502_verify_shape,
+                }
+                .record();
                 Metric::subsonic_502_verify.record();
                 StatusCode::BAD_GATEWAY.into_response()
             }
@@ -368,13 +391,20 @@ fn stock_matches(pin: &str, reported: &str) -> bool {
         && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 impl<R: Runtime> Hook<R> {
-    async fn execute(&self, s: &Spec, c: &Arc<Caller>, proof: CommitProof) -> Flow<Response> {
+    async fn execute(
+        &self,
+        stage: &mut Metric,
+        s: &Spec,
+        c: &Arc<Caller>,
+        proof: CommitProof,
+    ) -> Flow<Response> {
         let _slot = self.searches.acquire().await.map_err(|_| Cancelled)?;
         let auth_start = Instant::now();
         let scope = Arc::new(c.authorize(&s.requested).await?);
         let rtt = auth_start.elapsed();
         let meta = &scope.meta;
         if scope.target.is_empty() {
+            *stage = Metric::subsonic_503_commit;
             let deadline = (Instant::now() + Budget::HARD).min(c.deadline.into_std());
             let (stamp, route) = self.runtime.current();
             let _guard = self.runtime.guard(&stamp, route, &[]).ok_or(Stale)?;
@@ -441,22 +471,43 @@ impl<R: Runtime> Hook<R> {
             && c.deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 > Duration::from_millis(800);
+        *stage = Metric::subsonic_503_recall;
         let catalog = self.recall(s, &scope, wide, c.deadline.into_std())?;
         let cap = if wide {
-            // Three scope checks and two round trips per wave of twelve.
+            // The first authorization includes a cold connection. Measure the
+            // mandatory pre-read recheck too before sizing the spare window.
+            *stage = Metric::subsonic_503_hydrate;
+            let start = Instant::now();
+            c.recheck(&scope).await?;
+            let rtt = rtt.min(start.elapsed());
+            *stage = Metric::subsonic_503_recall;
+            // Two remaining scope checks and two round trips per twelve reads.
             let remaining = c
                 .deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .saturating_sub(Budget::HARD);
             let rounds = remaining.as_millis() / rtt.as_millis().max(1);
-            ((rounds.saturating_sub(3) / 2) * 12).min(64) as usize
+            let estimate = ((rounds.saturating_sub(2) / 2) * 12).min(64) as usize;
+            // RTT can trim spares but cannot rule out the requested page.
+            let required = s
+                .pages
+                .iter()
+                .filter(|page| page.count > 0)
+                .map(Page::end)
+                .sum::<usize>();
+            estimate.max(required.min(64))
         } else if batch.is_some() || catalog.work_songs() {
             64
         } else {
             24
         };
-        let plan = catalog.plan(s, cap)?;
-        c.recheck(&scope).await?;
+        let plan = catalog
+            .plan(s, cap)
+            .inspect_err(|_| Metric::subsonic_fallback_window.record())?;
+        *stage = Metric::subsonic_503_hydrate;
+        if !wide {
+            c.recheck(&scope).await?;
+        }
         let objects = if let Some(b) = batch {
             let _permit = self.batch_slot.acquire().await.map_err(|_| Cancelled)?;
             c.batch(&**b, &catalog.stamp, s, &scope, &plan).await?
@@ -475,7 +526,7 @@ impl<R: Runtime> Hook<R> {
         for (candidate, obj) in plan.items.iter().zip(objects) {
             if let Some(row) = obj {
                 c.check_row(candidate.hit.key.kind, &row)?;
-                verified.push(verify(
+                let row = verify(
                     &self.runtime,
                     &catalog.stamp,
                     s,
@@ -483,18 +534,31 @@ impl<R: Runtime> Hook<R> {
                     row,
                     infer,
                     &mut refs,
-                )?);
+                )?;
+                row.check_caller(c)?;
+                // Native omits alias candidates whose relationship the caller
+                // cannot prove. They must never count towards a required page.
+                if row.unproven_extension {
+                    Metric::subsonic_extension_unproven.record();
+                } else {
+                    verified.push(row);
+                }
             }
         }
-        for row in &verified {
-            row.check_caller(c)?
-        }
+        let mut seen = HashSet::new();
+        refs.retain(|key| seen.insert((key.kind, key.id.clone())));
         plan.complete(&verified)?;
-        let ranked = catalog.rank(verified)?;
+        *stage = Metric::subsonic_503_rank;
+        let ranked = catalog.rank(verified).map_err(|e| match e {
+            Unsafe => Verify(Metric::subsonic_502_verify_rank),
+            other => other,
+        })?;
         plan.complete(&ranked)?;
+        *stage = Metric::subsonic_503_hydrate;
         // Local-only empty searches retain the primary deadline. WAN scope
         // checks run under the request deadline, outside the commit stage.
         c.recheck(&scope).await?;
+        *stage = Metric::subsonic_503_commit;
         if !self.config.wan && plan.items.is_empty() {
             catalog.check_primary()?;
         }

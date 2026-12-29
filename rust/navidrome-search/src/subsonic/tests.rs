@@ -2016,3 +2016,231 @@ async fn xml_fallback_normalizes_literal_attribute_whitespace_before_echo_check(
         assert_eq!(response.status(), status, "{separator:?}");
     }
 }
+
+#[tokio::test]
+async fn rich_get_song_keeps_legal_metadata_and_checks_hidden_fields() {
+    let long = "歌".repeat(2400);
+    let json = search_payload(
+        true,
+        &format!(
+            r#""albumId":42,"artistId":7,"artist":"A\tB","artists":[{{"id":7,"name":"Singer","role":null}}],"displayArtist":"  ","genres":[{{"name":"Pop"}}],"bpm":90,"moods":["calm","soft"],"replayGain":{{"trackGain":-1.2}},"lyrics":[{{"line":[{{"value":"a\r\nb\t{long}"}}]}}],"comment":"one\ntwo""#
+        ),
+    );
+    let xml = format!(
+        r#"<subsonic-response status="ok" serverVersion="test"><song id="0" title="ok" musicFolderId="1" albumId="42" artistId="7" artist="A&#9;B" displayArtist="  " bpm="90" comment="one&#10;two"><artists id="7" name="Singer"/><genres name="Pop"/><moods>calm</moods><moods>soft</moods><replayGain trackGain="-1.2"/><lyrics><line>a&#13;&#10;b&#9;{long}</line><line>next</line></lyrics></song></subsonic-response>"#
+    );
+    for payload in [json, xml] {
+        let response = bearer_search("other", true, FOLDERS, payload).await;
+        assert_eq!(response.status(), 200);
+        assert!(!response.headers().contains_key("x-fixture"));
+        let data = body(response).await;
+        assert!(!data.contains("lyrics") && !data.contains("comment") && !data.contains(&long));
+        let root = decode(data.as_bytes()).unwrap();
+        let songs = array(root["searchResult3"].object().unwrap(), "song").unwrap();
+        assert_eq!(songs.len(), 1);
+        let song = songs[0].object().unwrap();
+        assert_eq!(song["title"].string(), Some("ok"));
+        assert_eq!(song["artist"].string(), Some("A\tB"));
+        assert_eq!(song["albumId"].text(), Some("42"));
+    }
+    for (fields, xml, detail) in [
+        (
+            r#""lyrics":{"private_token":"x"}"#,
+            "<lyrics private_token=\"x\"/>",
+            "key",
+        ),
+        (
+            r#""lyrics":{"label":"shade blue"}"#,
+            "<lyrics label=\"shade\tblue\"/>",
+            "echo",
+        ),
+        (
+            r#""lyrics":{"label":"a\u007fb"}"#,
+            "<lyrics label=\"a&#127;b\"/>",
+            "text",
+        ),
+        (
+            r#""artists":[{"libraryId":2}]"#,
+            "<artists libraryId=\"2\"/>",
+            "library",
+        ),
+    ] {
+        for payload in [
+            search_payload(true, fields),
+            format!(
+                r#"<subsonic-response status="ok" serverVersion="test"><song id="0" title="ok" musicFolderId="1">{xml}</song></subsonic-response>"#
+            ),
+        ] {
+            let metric = format!("subsonic_502_verify_{detail}");
+            let count = || {
+                crate::http::diagnostics::snapshot()[&metric]
+                    .as_u64()
+                    .unwrap()
+            };
+            let before = count();
+            let response = bearer_search("shade blue", true, FOLDERS, payload).await;
+            assert_eq!(response.status(), 502);
+            assert!(body(response).await.is_empty());
+            assert!(count() > before, "{metric}");
+        }
+    }
+    for title in [" ", "a\tb", "a\nb", &long] {
+        let payload = SONG.replace(
+            r#""title":"ok""#,
+            &format!(r#""title":{}"#, serde_json::json!(title)),
+        );
+        assert_eq!(
+            bearer_search("other", true, FOLDERS, payload)
+                .await
+                .status(),
+            502
+        );
+    }
+}
+
+#[derive(Clone)]
+struct ColdRecall {
+    stamp: ReadStamp,
+    calls: Arc<AtomicUsize>,
+    stale: bool,
+}
+impl Runtime for ColdRecall {
+    type Session = Self;
+    type Guard = ();
+    fn current(&self) -> (ReadStamp, RoutingEpoch) {
+        (self.stamp(), RoutingEpoch(1))
+    }
+    fn acquire(&self, _: &Budget) -> Result<Self, SearchError> {
+        Ok(self.clone())
+    }
+    fn instance(&self, _: &ReadStamp, _: &str, _: &EntityRef, _: Option<&str>) -> bool {
+        true
+    }
+    fn approval(&self, _: &ReadStamp, _: &str, _: &EntityRef) -> Option<Approval> {
+        None
+    }
+    fn guard(&self, _: &ReadStamp, _: RoutingEpoch, refs: &[EntityRef]) -> Option<()> {
+        assert_eq!(refs.iter().filter(|r| r.kind == Album).count(), 1);
+        Some(())
+    }
+}
+impl SearchSession for ColdRecall {
+    fn stamp(&self) -> ReadStamp {
+        self.stamp.clone()
+    }
+    fn search(&self, plan: SearchPlan, b: &Budget) -> Result<CandidateSet, SearchError> {
+        assert_eq!(plan.limit, 65);
+        let mut set = CandidateSet {
+            hits: vec![],
+            stamp: self.stamp(),
+            cut: vec![],
+        };
+        if plan.q != "gundamAB" {
+            let mut hit = candidate(Song, 99).hit;
+            hit.evidence = serde_json::from_value(serde_json::json!([{
+                "lane":"literal", "role":"main", "start":0, "end":1,
+                "relation":"7", "related":{"kind":"artist","id":"7"}, "confidence":1
+            }]))
+            .unwrap();
+            set.hits.push(hit);
+        } else if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if self.stale {
+                return Err(SearchError::Stale);
+            }
+            std::thread::sleep(Duration::from_millis(110));
+            b.check(Instant::now())?;
+            panic!("local 100ms limit did not fire");
+        } else {
+            set.hits = (0..20)
+                .map(|i| {
+                    let mut hit = candidate(Song, i).hit;
+                    hit.evidence = serde_json::from_str(
+                        r#"[{"lane":"literal","role":"title","start":0,"end":1,"confidence":1}]"#,
+                    )
+                    .unwrap();
+                    hit
+                })
+                .collect();
+            set.cut.push(Cut::Soft);
+        }
+        Ok(set)
+    }
+    fn rank(&self, v: VerifiedHits, _: &Budget) -> Result<RankedSet, SearchError> {
+        assert_eq!(v.accepted.len(), 20);
+        Ok(RankedSet {
+            order: (0..20).collect(),
+            folded: vec![],
+        })
+    }
+    fn check(&self, _: &[EntityRef]) -> Result<(), SearchError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cold_recall_retries_only_deadline_and_filters_unproven_alias() {
+    let (config, server) = serve(Router::new().fallback(|r: Request| async move {
+        match r.uri().path() {
+            "/rest/getMusicFolders.view" => FOLDERS.to_owned(),
+            "/rest/getSong.view" => {
+                let id = r.uri().query().unwrap().split("&id=").nth(1).unwrap();
+                serde_json::json!({"subsonic-response":{
+                    "status":"ok", "serverVersion":"test",
+                    "song":{"id":id,"title":"ok","albumId":"shared","artists":[{"id":7,"name":"A"}]}
+                }})
+                .to_string()
+            }
+            _ => panic!("unexpected fallback"),
+        }
+    }))
+    .await;
+    let pool = Pool::new(config).unwrap();
+    for stale in [false, true] {
+        let mut base = hook(Fixture::default());
+        base.config.wan = true;
+        let source = ColdRecall {
+            stamp: base.runtime.current().0,
+            calls: Arc::default(),
+            stale,
+        };
+        let hook = Hook::new(source, base.expander, base.config);
+        let mut s = search();
+        s.term = "gundamAB".into();
+        s.params.extend([
+            ("albumCount".into(), "0".into()),
+            ("artistCount".into(), "0".into()),
+        ]);
+        let proof = CommitProof::default();
+        let request = Request::get("/rest/search3")
+            .extension(proof.clone())
+            .body(Body::empty())
+            .unwrap();
+        let counts = crate::http::diagnostics::snapshot();
+        let response = hook.handle(s, request, pool.clone()).await;
+        let after = crate::http::diagnostics::snapshot();
+        if stale {
+            assert_eq!(response.status(), 503);
+            assert_eq!(hook.runtime.calls.load(Ordering::SeqCst), 1);
+            assert!(after["subsonic_503_recall"].as_u64() > counts["subsonic_503_recall"].as_u64());
+            assert!(proof.0.get().is_none());
+        } else {
+            assert_eq!(response.status(), 200);
+            assert_eq!(hook.runtime.calls.load(Ordering::SeqCst), 2);
+            assert!(
+                after["subsonic_extension_unproven"].as_u64()
+                    > counts["subsonic_extension_unproven"].as_u64()
+            );
+            assert!(proof.0.get().unwrap().deadline.unwrap() <= Instant::now() + Budget::HARD);
+            let data = decode(body(response).await.as_bytes()).unwrap();
+            let songs = array(data["searchResult3"].object().unwrap(), "song").unwrap();
+            assert_eq!(songs.len(), 20);
+            for (i, song) in songs.iter().enumerate() {
+                assert_eq!(
+                    song.object().unwrap()["id"].string().unwrap(),
+                    i.to_string()
+                );
+            }
+        }
+    }
+    server.abort();
+}
