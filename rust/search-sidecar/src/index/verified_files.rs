@@ -181,7 +181,6 @@ fn checksum(mut file: &File, len: u64, buf: &mut [u8]) -> io::Result<()> {
     }
     let (footer, body) = Footer::extract_footer(FileSlice::open(&fd_path(file))?)?;
     footer.is_compatible().map_err(|_| invalid())?;
-    let expected = footer.crc;
     let body = body.len() as u64;
     file.rewind()?;
     let mut remaining = body;
@@ -192,7 +191,18 @@ fn checksum(mut file: &File, len: u64, buf: &mut [u8]) -> io::Result<()> {
         crc = update_crc(crc, &buf[..n]);
         remaining -= n as u64;
     }
-    if !crc != expected {
+    // extract_footer checks the trailer magic and length, but compatibility
+    // ignores the writer's semver. Match every byte the locked writer emits,
+    // including the exact JSON representation and the recomputed body CRC.
+    let expected = serde_json::to_vec(&Footer {
+        version: tantivy::version().clone(),
+        crc: !crc,
+    })?;
+    if len != body + expected.len() as u64 + 8 {
+        return Err(invalid());
+    }
+    file.read_exact(&mut buf[..expected.len()])?;
+    if buf[..expected.len()] != expected {
         return Err(invalid());
     }
     Ok(())

@@ -668,6 +668,12 @@ struct Pending {
     context: Vec<Doc>,
     count: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeltaMode {
+    Live,
+    Recover,
+    RecoverForReadback,
+}
 impl Generation {
     fn digest(&self) -> String {
         digest(&self.parts.iter().map(|p| p.sha).collect::<Vec<_>>())
@@ -999,16 +1005,19 @@ impl Catalog {
                 }
                 let path = c.disk(tx)?;
                 c.verify_parts(tx)?;
-                if s.m.pending.is_none() {
-                    verify_meta(tx, &path)?;
-                }
-                if !readback || s.m.pending.is_some() {
-                    s.index = Some(index::open_mmap(&path)?);
-                }
                 if s.m.pending.is_some() {
-                    c.finish_delta(&mut s)?
-                } else if !readback {
-                    c.reload(&mut s)?
+                    let mode = if readback {
+                        DeltaMode::RecoverForReadback
+                    } else {
+                        DeltaMode::Recover
+                    };
+                    c.finish_delta(&mut s, mode)?
+                } else {
+                    verify_meta(tx, &path)?;
+                    if !readback {
+                        s.index = Some(index::open_mmap(&path)?);
+                        c.reload(&mut s)?
+                    }
                 }
             }
         }
@@ -1887,19 +1896,24 @@ impl Catalog {
         self.commit(s, m)?;
         s.deleted = deleted;
         boundary(Boundary::Durable);
-        self.finish_delta(s)
+        self.finish_delta(s, DeltaMode::Live)
     }
     // The durable intent includes the complete join closure. Recovery needs
     // neither a batch scan nor a second application after a committed opstamp.
-    fn finish_delta(&self, s: &mut Inner) -> R<()> {
+    fn finish_delta(&self, s: &mut Inner, mode: DeltaMode) -> R<()> {
         s.dead = true;
         let mut m = s.m.clone();
         let mut p = m.pending.take().ok_or(Error::Corrupt)?;
-        let idx = s.index.as_ref().ok_or(Error::Corrupt)?;
         let t = m.gens.get_mut(&p.delta.gen).ok_or(Error::Corrupt)?;
         let path = self.disk(t)?;
+        // A replay writer may have mapped files by name during update. Never
+        // use its mapping cache to open a recovered reader, including the KB.
+        let writer = match mode {
+            DeltaMode::Live => s.index.as_ref().ok_or(Error::Corrupt)?.clone(),
+            _ => index::open_mmap(&path)?,
+        };
         let tag = hash(&serde_json::to_vec(&p.delta).map_err(bad)?);
-        if idx.load_metas().map_err(bad)?.payload.as_deref() != Some(&tag) {
+        if writer.load_metas().map_err(bad)?.payload.as_deref() != Some(&tag) {
             verify_meta(t, &path)?;
             let rows = if t.kb.is_some() {
                 p.add.clone()
@@ -1907,14 +1921,34 @@ impl Catalog {
                 std::mem::take(&mut p.add)
             };
             boundary(Boundary::Update);
-            index::update(idx, rows, &p.context, &p.remove, Some(&tag))?;
+            index::update(&writer, rows, &p.context, &p.remove, Some(&tag))?;
             boundary(Boundary::Updated);
         }
         index::sync_index(&path)?;
+        let disk = Disk::capture(&path, nonce()?)?;
+        let files = match mode {
+            DeltaMode::Live => None,
+            _ => {
+                // Tantivy writes new segment names, never replaces an existing
+                // segment in place. Don't bless a swapped inode on recapture.
+                let prior = t.disk.as_ref().ok_or(Error::Corrupt)?;
+                require(disk.inode == prior.inode)?;
+                for (name, node) in &disk.files {
+                    if name != "meta.json" && !name.starts_with('.') {
+                        require(prior.files.get(name).is_none_or(|old| old == node))?;
+                    }
+                }
+                Some(disk.verified_files(&path, Some(&tag))?)
+            }
+        };
+        let idx = match &files {
+            Some(files) => files.open(&path)?,
+            None => writer.clone(),
+        };
         if idx.reader().map_err(bad)?.searcher().num_docs() != p.count {
             return Err(Error::Corrupt);
         }
-        t.disk = Some(Disk::capture(&path, nonce()?)?);
+        t.disk = Some(disk);
         let gen = p.delta.gen.clone();
         let changes = t.kb.as_ref().map(|identity| KbChanges {
             prior: s
@@ -1929,13 +1963,23 @@ impl Catalog {
         m.seq = p.delta.events.last().ok_or(Error::Corrupt)?.seq;
         m.log.push(Logged(Arc::new(p.delta)));
         m.rev += 1;
-        let engine = Arc::new(Engine::open(idx, gen.clone(), m.rev, m.seq)?);
-        let reader = self.mount(&m, &gen, idx, changes)?;
+        // Persist KB changes before the manifest switch. In runtime recovery
+        // both online readers are built only from the later Shadow proof.
+        let reader = self.mount(&m, &gen, &idx, changes)?;
         let generation = m.gens.get_mut(&gen).ok_or(Error::Corrupt)?;
         if reader.is_some() && generation.kb_disk.is_some() {
             generation.kb_disk = Some(KbDisk::capture(&self.dir(generation)?.join("work_kb"))?);
         }
+        if mode == DeltaMode::RecoverForReadback {
+            files.as_ref().ok_or(Error::Corrupt)?.check(&path)?;
+            return self.commit(s, m);
+        }
+        let engine = Arc::new(Engine::open(&idx, gen.clone(), m.rev, m.seq)?);
+        if let Some(files) = files {
+            files.check(&path)?;
+        }
         self.commit(s, m)?;
+        s.index = Some(writer);
         s.pins.retain(|(_, pin)| pin.strong_count() > 0);
         s.pins.push((gen, Arc::downgrade(&engine)));
         s.engine = Some(engine);

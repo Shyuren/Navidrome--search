@@ -2,6 +2,30 @@
 //! with the durable pending delta or the final generation switch, never Begin.
 use super::*;
 
+impl Disk {
+    pub(super) fn verified_files(
+        &self,
+        path: &Path,
+        payload: Option<&str>,
+    ) -> R<Arc<index::VerifiedFiles>> {
+        let files = index::VerifiedFiles::pin(path, self.inode, &self.files)?;
+        let meta = files
+            .file_path(Path::new("meta.json"))
+            .ok_or(Error::Corrupt)?;
+        require(file_hash(&meta)? == self.meta)?;
+        let index = files.open(path)?;
+        let metadata = index.load_metas().map_err(bad)?;
+        require(metadata.schema == index.schema())?;
+        if let Some(tag) = payload {
+            require(metadata.payload.as_deref() == Some(tag))?;
+        }
+        files.check_crc(&index, &metadata)?;
+        drop(index);
+        files.check(path)?;
+        Ok(files)
+    }
+}
+
 pub struct Readback {
     pub generation: String,
     pub revision: u64,
@@ -47,18 +71,45 @@ impl Catalog {
         require(self.disk(generation)? == proof.path)?;
         proof.check_files()?;
         if s.index.is_none() {
+            // Shadow comparison can run long after visit_parts. Rehash the
+            // immutable inputs at admission, even if size and mtime match.
+            self.recheck_parts(generation)?;
             let online = proof.files.open(&proof.path)?;
             let g = proof.generation.clone();
             let engine = Arc::new(Engine::open(&online, g.clone(), s.m.rev, s.m.seq)?);
             let kb = self.mount(&s.m, &g, &online, None)?;
+            require(proof.kb.is_some() == kb.is_some())?;
             // Only the writer follows future commits at this path.
-            s.index = Some(index::open_mmap(&proof.path)?);
+            let writer = index::open_mmap(&proof.path)?;
+            proof.check_files()?;
+            s.index = Some(writer);
             s.pins.push((g, Arc::downgrade(&engine)));
             s.engine = Some(engine);
             self.install_reader(&mut s, kb);
         }
-        require(proof.kb.is_some() == s.kb.is_some())?;
-        proof.check_files()
+        require(proof.kb.is_some() == s.kb.is_some())
+    }
+    fn recheck_parts(&self, generation: &Generation) -> R<()> {
+        let dir = self.dir(generation)?;
+        // Bound the descriptor count independently of the number of parts.
+        for (number, part) in generation.parts.iter().enumerate() {
+            let name = format!("{number}.json");
+            part.check(&dir.join(&name))?;
+            let mut nodes = BTreeMap::from([(name.clone(), part.inode)]);
+            if let Some(side) = &part.companion {
+                side.path(&dir)?;
+                nodes.insert(side.name.clone(), side.inode);
+            }
+            let files = index::VerifiedFiles::pin(&dir, generation.inode, &nodes)?;
+            let digest =
+                |name: &str| file_hash(&files.file_path(Path::new(name)).ok_or(Error::Corrupt)?);
+            require(digest(&name)? == hex(&part.base_sha.unwrap_or(part.sha)))?;
+            if let Some(side) = &part.companion {
+                require(digest(&side.name)? == side.sha)?;
+            }
+            files.check(&dir)?;
+        }
+        Ok(())
     }
     pub fn arm_publication(&self, manifest: String) -> R<()> {
         self.lock()?.next_publication = Some(manifest);
@@ -112,20 +163,13 @@ impl Catalog {
         phase("checksum");
         let disk = t.disk.as_ref().ok_or(Error::Corrupt)?;
         let path = self.disk(t)?;
-        let files = index::VerifiedFiles::pin(&path, disk.inode, &disk.files)?;
-        let meta = files
-            .file_path(Path::new("meta.json"))
-            .ok_or(Error::Corrupt)?;
-        require(hash(&fs::read(meta).map_err(bad)?) == disk.meta)?;
-        let index = files.open(&path)?;
-        let metadata = index.load_metas().map_err(bad)?;
-        require(metadata.schema == index.schema())?;
-        files.check_crc(&index, &metadata)?;
-        if let Some(last) = s.m.log.last().filter(|d| d.gen == *g) {
-            require(metadata.payload == Some(hash(&serde_json::to_vec(&**last).map_err(bad)?)))?;
-        }
-        drop(index);
-        files.check(&path)?;
+        let payload =
+            s.m.log
+                .last()
+                .filter(|d| d.gen == *g)
+                .map(|last| json_hash(&**last))
+                .transpose()?;
+        let files = disk.verified_files(&path, payload.as_deref())?;
         phase("kb_reader");
         if s.index.is_some() {
             require(t.kb.is_some() == s.kb.is_some())?;
