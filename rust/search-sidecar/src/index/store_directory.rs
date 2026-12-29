@@ -3,7 +3,7 @@
 //! pages into each open generation defeats the bounded projection cache.
 use super::VerifiedFiles;
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -100,10 +100,11 @@ impl Directory for StoreDirectory {
         self.inner.open_write(path)
     }
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
-        if self.pinned.is_some() {
-            let file_path = self.resolve(path)?;
-            return fs::read(file_path)
-                .map_err(|err| OpenReadError::wrap_io_error(err, path.to_owned()));
+        if let Some(files) = &self.pinned {
+            return files
+                .read_pinned(path)
+                .map_err(|err| OpenReadError::wrap_io_error(err, path.to_owned()))?
+                .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_owned()));
         }
         self.inner.atomic_read(path)
     }

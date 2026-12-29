@@ -5,8 +5,11 @@ use super::{open_directory, Error, Index, StoreDirectory};
 use std::{
     collections::BTreeMap,
     fs::{File, Metadata},
-    io::{self, Read, Seek},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -99,6 +102,25 @@ impl VerifiedFiles {
 
     pub(crate) fn file_path(&self, path: &Path) -> Option<PathBuf> {
         self.files.get(path.to_str()?).map(|(f, _)| fd_path(f))
+    }
+
+    pub(super) fn read_pinned(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        let Some((file, stamp)) = path.to_str().and_then(|name| self.files.get(name)) else {
+            return Ok(None);
+        };
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let check = || {
+            if Stamp::of(file.metadata()?).map_err(|_| invalid())? == *stamp {
+                Ok(())
+            } else {
+                Err(invalid())
+            }
+        };
+        check()?;
+        let mut bytes = vec![0; usize::try_from(stamp.len).map_err(|_| invalid())?];
+        file.read_exact_at(&mut bytes, 0)?;
+        check()?;
+        Ok(Some(bytes))
     }
 
     pub(crate) fn verify_cold_member(
@@ -207,7 +229,7 @@ fn discard(file: &File) {
     let _ = file;
 }
 
-fn checksum(mut file: &File, len: u64, buf: &mut [u8]) -> io::Result<()> {
+fn checksum(file: &File, len: u64, buf: &mut [u8]) -> io::Result<()> {
     use tantivy::directory::{footer::Footer, FileSlice};
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     if len < 8 {
@@ -216,12 +238,11 @@ fn checksum(mut file: &File, len: u64, buf: &mut [u8]) -> io::Result<()> {
     let (footer, body) = Footer::extract_footer(FileSlice::open(&fd_path(file))?)?;
     footer.is_compatible().map_err(|_| invalid())?;
     let body = body.len() as u64;
-    file.rewind()?;
     let mut remaining = body;
     let mut crc = !0;
     while remaining != 0 {
         let n = remaining.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..n])?;
+        file.read_exact_at(&mut buf[..n], body - remaining)?;
         crc = update_crc(crc, &buf[..n]);
         remaining -= n as u64;
     }
@@ -235,7 +256,7 @@ fn checksum(mut file: &File, len: u64, buf: &mut [u8]) -> io::Result<()> {
     if len != body + expected.len() as u64 + 8 {
         return Err(invalid());
     }
-    file.read_exact(&mut buf[..expected.len()])?;
+    file.read_exact_at(&mut buf[..expected.len()], body)?;
     if buf[..expected.len()] != expected {
         return Err(invalid());
     }
@@ -285,4 +306,39 @@ fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
         crc = (crc >> 8) ^ CRC[0][((crc as u8) ^ b) as usize];
     }
     crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    use tantivy::directory::{Directory, ManagedDirectory, MmapDirectory, TerminatingWrite};
+
+    #[test]
+    fn checksum_leaves_pinned_descriptor_offset_unchanged() {
+        let dir = MmapDirectory::create_from_tempdir().unwrap();
+        let managed = ManagedDirectory::wrap(Box::new(dir.clone())).unwrap();
+        let path = Path::new("sample.store");
+        let mut writer = managed.open_write(path).unwrap();
+        writer.write_all(&[42; 513]).unwrap();
+        writer.terminate().unwrap();
+        let mapping = dir.get_file_handle(path).unwrap();
+        let file = File::open(&dir.get_cache_info().mmapped[0]).unwrap();
+        drop(mapping);
+        let len = file.metadata().unwrap().len();
+        let mut cursor = &file;
+        cursor.seek(SeekFrom::Start(3)).unwrap();
+        checksum(&file, len, &mut [0; 256]).unwrap();
+        assert_eq!(cursor.stream_position().unwrap(), 3);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..16 {
+                        checksum(&file, len, &mut [0; 256]).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(cursor.stream_position().unwrap(), 3);
+    }
 }
