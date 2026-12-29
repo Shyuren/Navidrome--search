@@ -82,15 +82,43 @@ pub fn public_key(key: &str) -> bool {
     !sensitive.iter().any(|suffix| normalized.ends_with(suffix))
         && !matches!(normalized.as_str(), "p" | "t" | "s")
 }
-pub fn echoes(value: &Value, secrets: &[String]) -> bool {
-    let contains = |s: &str| {
+fn matches_secret(text: &str, secret: &str) -> bool {
+    !secret.is_empty()
+        && (text == secret
+            || secret.len() >= 6 && text.contains(secret)
+            || text
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|part| part == secret))
+}
+
+pub(crate) fn echo(text: &str, secrets: &[String]) -> bool {
+    secrets.iter().any(|secret| matches_secret(text, secret))
+}
+
+pub(crate) fn number_echo(raw: &str, secrets: &[String]) -> bool {
+    // Short numeric cookies routinely coincide with library IDs and counts.
+    let matches = |text: &str| {
         secrets
             .iter()
-            .any(|v| s == v || v.len() >= 6 && s.contains(v))
+            .any(|s| s.len() >= 4 && matches_secret(text, s))
     };
+    matches(raw)
+        || raw.contains(['.', 'e', 'E'])
+            && raw
+                .parse::<f64>()
+                .is_ok_and(|n| n.is_finite() && matches(&n.to_string()))
+}
+
+fn row_echoes(row: &Object, secrets: &[String]) -> bool {
+    row.iter()
+        .any(|(k, v)| echo(k, secrets) || echoes(v, secrets))
+}
+
+pub fn echoes(value: &Value, secrets: &[String]) -> bool {
     match value {
-        Value::Text(t) => contains(t),
-        Value::Object(m) => m.iter().any(|(k, v)| contains(k) || echoes(v, secrets)),
+        Value::Text(t) => echo(t, secrets),
+        Value::Number(n) => number_echo(n, secrets),
+        Value::Object(m) => row_echoes(m, secrets),
         Value::Array(a) => a.iter().any(|v| echoes(v, secrets)),
         _ => false,
     }
@@ -99,6 +127,7 @@ pub fn echoes(value: &Value, secrets: &[String]) -> bool {
 pub(crate) enum PublicScope {
     Envelope,
     SearchResult,
+    Songs,
     Song,
     Extension,
     Other,
@@ -114,14 +143,14 @@ impl PublicScope {
     pub fn field(self, key: &str) -> Self {
         match (self, key) {
             (Self::Envelope, "searchResult2" | "searchResult3") => Self::SearchResult,
-            (Self::SearchResult, "song") => Self::Song,
+            (Self::SearchResult, "song") => Self::Songs,
             (Self::Song, "extension") => Self::Extension,
             _ => Self::Other,
         }
     }
     pub fn item(self) -> Self {
-        if matches!(self, Self::Song) {
-            self
+        if matches!(self, Self::Songs) {
+            Self::Song
         } else {
             Self::Other
         }
@@ -153,17 +182,41 @@ impl PublicScope {
                 ))
     }
     pub fn public(self, value: &Value) -> bool {
+        self.validate(value, true)
+    }
+
+    fn validate(self, value: &Value, check_text: bool) -> bool {
+        if matches!(self, Self::Songs) {
+            let Value::Array(items) = value else {
+                return false;
+            };
+            return items
+                .iter()
+                .all(|v| v.object().is_some() && self.item().validate(v, check_text));
+        }
         match value {
-            Value::Text(raw) => metadata(raw),
-            Value::Array(items) => items.iter().all(|v| self.item().public(v)),
-            Value::Object(fields) => self.fields(fields),
+            Value::Text(raw) => !check_text || metadata(raw),
+            Value::Array(items) => items.iter().all(|v| self.item().validate(v, check_text)),
+            Value::Object(fields) => fields.iter().all(|(key, value)| {
+                self.allows(key, value.text()) && self.field(key).validate(value, check_text)
+            }),
             _ => true,
         }
     }
-    pub fn fields(self, fields: &Object) -> bool {
-        fields
-            .iter()
-            .all(|(key, value)| self.allows(key, value.text()) && self.field(key).public(value))
+
+    pub fn safe_reread(self, row: &Object, unchanged: bool, secrets: &[String]) -> bool {
+        row.iter().all(|(key, value)| {
+            // Only the projected display of an unchanged approved private title
+            // can be emitted. Its raw credential marker is never rendered.
+            let approved_title = unchanged
+                && matches!(self, Self::Song)
+                && key == "title"
+                && value.text().is_some_and(private);
+            self.allows(key, value.text())
+                && !echo(key, secrets)
+                && (approved_title
+                    || (!echoes(value, secrets) && self.field(key).validate(value, !unchanged)))
+        })
     }
 }
 fn private(raw: &str) -> bool {
@@ -542,12 +595,7 @@ impl Verified {
                     detail.record();
                     None
                 })?;
-            if clean.iter().any(|(k, v)| {
-                echoes(v, secrets)
-                    || secrets
-                        .iter()
-                        .any(|s| k == s || s.len() >= 6 && k.contains(s))
-            }) {
+            if row_echoes(&clean, secrets) {
                 Event::native_503_projection_optional_text.record();
                 return None;
             }

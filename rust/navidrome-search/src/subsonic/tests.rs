@@ -1646,3 +1646,125 @@ async fn fallback_credential_suffixes_and_music_keys() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn song_credentials_and_shape_checked_before_projection_and_fallback() {
+    use serde_json::json;
+    for (header, secret, extension, nested, status) in [
+        (
+            "authorization",
+            "other",
+            json!({"colorToken":"blue"}),
+            true,
+            502,
+        ),
+        (
+            "authorization",
+            "123456",
+            json!({"label":123456}),
+            false,
+            502,
+        ),
+        (
+            "authorization",
+            "123456",
+            json!({"label":123456.0}),
+            false,
+            502,
+        ),
+        (
+            "authorization",
+            "blue",
+            json!({"label":"shade blue"}),
+            false,
+            502,
+        ),
+        (
+            "x-nd-authorization",
+            "blue",
+            json!({"colorToken":"blue"}),
+            false,
+            502,
+        ),
+        (
+            "authorization",
+            "other",
+            json!({"colorToken":"blue"}),
+            false,
+            200,
+        ),
+        (
+            "authorization",
+            "blue",
+            json!({"label":"bluebird"}),
+            false,
+            200,
+        ),
+    ] {
+        for enhanced in [false, true] {
+            let row = json!({"musicFolderId":1,"id":"0","title":"ok","extension":extension});
+            let songs = if nested { json!([[row]]) } else { json!([row]) };
+            let result =
+                json!({"subsonic-response":{"status":"ok","searchResult3":{"song":songs}}})
+                    .to_string();
+            let single = json!({"subsonic-response":{"status":"ok","serverVersion":"test","song":if nested {songs} else {row}}}).to_string();
+            let (config, server) = serve(Router::new().fallback(move |r: Request| {
+                let data = match r.uri().path() {
+                    "/rest/getMusicFolders.view" => FOLDERS.to_owned(),
+                    "/rest/getSong.view" if enhanced => single.clone(),
+                    "/rest/search3" if !enhanced => result.clone(),
+                    _ => panic!("unexpected request"),
+                };
+                async move { data }
+            }))
+            .await;
+            let mut h = hook(Fixture {
+                n: 1,
+                ..Default::default()
+            });
+            if !enhanced {
+                h.config.stock_version = None;
+            }
+            let mut s = search();
+            s.params.truncate(1);
+            let request = Request::get("/rest/search3?f=json")
+                .header(header, format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = h.handle(s, request, Pool::new(config).unwrap()).await;
+            assert_eq!(
+                response.status(),
+                status,
+                "{enhanced} {header} {extension} {nested}"
+            );
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn caller_collects_query_form_and_header_secrets_together() {
+    let mut s = search();
+    s.params.push(("t".into(), "123456".into()));
+    s.form.push(("s".into(), "salt value".into()));
+    s.form.push(("p".into(), "second".into()));
+    let request = Request::get("/rest/search3")
+        .header("authorization", "Bearer green")
+        .header("x-nd-authorization", "Bearer blue")
+        .body(Body::empty())
+        .unwrap();
+    let (config, server) = serve(Router::new()).await;
+    let caller = Caller::new(&s, request.headers(), Pool::new(config).unwrap());
+    for text in [
+        "sentinel",
+        "second",
+        "salt value",
+        "salt%20value",
+        "shade green",
+        "shade blue",
+    ] {
+        assert!(!caller.safe_fallback(&V::Str(text.into())), "{text}");
+    }
+    assert!(!caller.safe_fallback(&V::Atom("1.23456e5".into())));
+    server.abort();
+}

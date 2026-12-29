@@ -474,6 +474,7 @@ impl<R: Runtime> Hook<R> {
         let mut verified = vec![];
         for (candidate, obj) in plan.items.iter().zip(objects) {
             if let Some(row) = obj {
+                c.check_row(candidate.hit.key.kind, &row)?;
                 verified.push(verify(
                     &self.runtime,
                     &catalog.stamp,

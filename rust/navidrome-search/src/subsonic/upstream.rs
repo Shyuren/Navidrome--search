@@ -35,6 +35,7 @@ pub(super) struct Caller {
     pool: Pool,
     headers: HeaderMap,
     auth: String,
+    secrets: Vec<String>,
     pub(super) batch_auth: bool,
     json: bool,
     pub deadline: tokio::time::Instant,
@@ -153,6 +154,7 @@ impl Caller {
                 headers.append(key.clone(), value.clone());
             }
         }
+        let mut secrets = crate::native::secrets(h);
         let mut pairs = BTreeMap::new();
         let mut batch_auth = !h.keys().any(|k| {
             matches!(
@@ -161,6 +163,13 @@ impl Caller {
             ) || k.as_str().starts_with("x-")
         });
         for (k, v) in s.params.iter().chain(&s.form) {
+            if matches!(k.as_str(), "u" | "p" | "s" | "t") && !v.is_empty() {
+                secrets.push(v.clone());
+                let encoded = escape(v);
+                if encoded != *v {
+                    secrets.push(encoded);
+                }
+            }
             if AUTH.contains(&k.as_str()) && pairs.insert(k.as_str(), v.as_str()).is_some() {
                 batch_auth = false
             }
@@ -181,6 +190,7 @@ impl Caller {
             pool,
             headers,
             auth,
+            secrets,
             batch_auth,
             json,
             deadline: s.deadline,
@@ -256,32 +266,7 @@ impl Caller {
         }
     }
     fn echo(&self, x: &str) -> bool {
-        let contains = |secret: &str| {
-            !secret.is_empty()
-                && (x == secret
-                    || secret.len() >= 6 && x.contains(secret)
-                    || x.split(|c: char| !c.is_alphanumeric())
-                        .any(|part| part == secret))
-        };
-        self.auth
-            .split('&')
-            .filter_map(|p| p.split_once('='))
-            .any(|(k, v)| {
-                matches!(k, "u" | "p" | "s" | "t")
-                    && (contains(v) || unquote(v).is_some_and(|v| contains(&v)))
-            })
-            || self.headers.iter().any(|(k, v)| {
-                k != USER_AGENT
-                    && v.to_str().is_ok_and(|v| {
-                        if k == COOKIE {
-                            v.split(';')
-                                .filter_map(|pair| pair.split_once('='))
-                                .any(|(_, value)| contains(value.trim()))
-                        } else {
-                            contains(v.split_once(' ').map_or(v, |(_, v)| v))
-                        }
-                    })
-            })
+        crate::native::echo(x, &self.secrets)
     }
     pub async fn authorize(&self, requested: &[i32]) -> Flow<Scope> {
         let result = async {
@@ -446,6 +431,11 @@ impl Caller {
         batch_rows(&m, scope, plan)
     }
     fn inspect(&self, v: &V, scope: crate::native::PublicScope) -> Result<(), Metric> {
+        if matches!(scope, crate::native::PublicScope::Songs)
+            && !matches!(v, V::Array(items) if items.iter().all(|item| item.object().is_some()))
+        {
+            return Err(Metric::subsonic_502_fallback_envelope);
+        }
         match v {
             V::Obj(m) => m.iter().try_for_each(|(k, v)| {
                 if !scope.allows(k, v.string()) {
@@ -458,9 +448,28 @@ impl Caller {
             }),
             V::Array(a) => a.iter().try_for_each(|v| self.inspect(v, scope.item())),
             V::Str(x) if !crate::native::metadata(x) => Err(Metric::subsonic_502_fallback_value),
+            V::Atom(n)
+                if !matches!(n.as_str(), "true" | "false" | "null")
+                    && crate::native::number_echo(n, &self.secrets) =>
+            {
+                Err(Metric::subsonic_502_fallback_echo)
+            }
             V::Str(x) if self.echo(x) => Err(Metric::subsonic_502_fallback_echo),
             _ => Ok(()),
         }
+    }
+    pub(super) fn check_row(&self, kind: Kind, row: &Obj) -> Flow<()> {
+        let scope = crate::native::PublicScope::row(kind);
+        for (key, value) in row {
+            require(scope.allows(key, value.string()) && !self.echo(key))?;
+            // The projector handles approved repairs of raw text fields.
+            if let V::Str(text) = value {
+                require(!self.echo(text))?;
+            } else {
+                require(self.inspect(value, scope.field(key)).is_ok())?;
+            }
+        }
+        Ok(())
     }
     pub(super) fn safe_fallback(&self, v: &V) -> bool {
         self.inspect(v, crate::native::PublicScope::Other).is_ok()

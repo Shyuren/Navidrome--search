@@ -81,7 +81,8 @@ pub fn secrets(headers: &HeaderMap) -> Vec<String> {
         match key.as_str() {
             "authorization" | "x-nd-authorization" => values.push(
                 value
-                    .split_once(' ')
+                    .trim()
+                    .split_once(char::is_whitespace)
                     .map_or(value, |(_, v)| v)
                     .trim()
                     .to_owned(),
@@ -142,6 +143,11 @@ pub async fn fallback(
     kind: search_runtime::Kind,
 ) -> Response {
     let secrets = secrets(request.headers());
+    let scope = if kind == search_runtime::Kind::Song {
+        PublicScope::Songs
+    } else {
+        PublicScope::Other
+    };
     let result = pool.search(request, end).await;
     if result.status() != StatusCode::OK {
         return result.status().into_response();
@@ -154,7 +160,7 @@ pub async fn fallback(
                 .and_then(Value::parse)
                 .is_some_and(|value| {
                     matches!(value, Value::Array(_) | Value::Object(_))
-                        && PublicScope::row(kind).public(&value)
+                        && scope.public(&value)
                         && !super::verify::echoes(&value, &secrets)
                 })
             {

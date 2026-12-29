@@ -26,10 +26,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
+pub(crate) use transport::secrets;
 use transport::{render, Caller};
 pub use verify::Approval;
+pub(crate) use verify::{echo, metadata, number_echo, PublicScope};
 use verify::{entities, Verified};
-pub(crate) use verify::{metadata, PublicScope};
 
 impl crate::http::NativeScope {
     async fn resolve(self, caller: &Caller<'_>) -> Result<Vec<i32>, Stop> {
@@ -281,7 +282,7 @@ impl<Source: Backend> NativeHook<Source> {
             let outer = caller.end.into_std();
             let secrets = transport::secrets(caller.headers);
             let request = spec.clone();
-            let (initial, verified, ranked, upstream, refs) = self
+            let (initial, verified, ranked, upstream, refs, secrets) = self
                 .work(move || {
                     let mut stage = Event::native_503_library;
                     let mut verified = Verified::new(
@@ -312,7 +313,7 @@ impl<Source: Backend> NativeHook<Source> {
                         .sort
                         .as_deref()
                         .is_some_and(|sort| sort != "relevance");
-                    Ok((initial, verified, ranked, upstream, refs))
+                    Ok((initial, verified, ranked, upstream, refs, secrets))
                 })
                 .await?;
             *stage = Event::native_503_second;
@@ -321,13 +322,13 @@ impl<Source: Backend> NativeHook<Source> {
             let rows = self
                 .work(move || {
                     let final_rows = entities(&data, &batch.selected).ok_or(Stop::Unavailable)?;
-                    if initial != final_rows {
-                        if final_rows
-                            .iter()
-                            .any(|row| !PublicScope::row(request_kind).fields(row))
-                        {
-                            return Err(Stop::Unavailable);
-                        }
+                    let changed = initial != final_rows;
+                    if final_rows.iter().any(|row| {
+                        !PublicScope::row(request_kind).safe_reread(row, !changed, &secrets)
+                    }) {
+                        return Err(Stop::Unavailable);
+                    }
+                    if changed {
                         return Err(Stop::Fallback);
                     }
                     let mut ranked = ranked;

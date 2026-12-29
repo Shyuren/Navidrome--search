@@ -649,3 +649,47 @@ async fn song_fallback_allows_only_public_extension_fields() {
         }
     }
 }
+
+#[tokio::test]
+async fn song_credentials_and_shape_fail_closed_at_each_read() {
+    use serde_json::json;
+    for (secret, extension, nested) in [
+        ("other", json!({"colorToken":"blue"}), true),
+        ("123456", json!({"label":123456}), false),
+        ("123456", json!({"label":123456.0}), false),
+        ("blue", json!({"label":"shade blue"}), false),
+        ("blue", json!({"colorToken":"blue"}), false),
+        ("blue", json!({"myToken":"other"}), false),
+    ] {
+        for (raw, reads) in [
+            ("q=test&_start=64&_end=65", 1),
+            ("q=test", 1),
+            ("q=test", 2),
+        ] {
+            let h = fixture(1).await;
+            if reads == 2 {
+                h.push(reply(200, r#"[{"id":"a","title":"test","libraryId":1,"extension":{"colorToken":"green"}}]"#));
+            }
+            let row = json!([{"id":"a","title":"test","libraryId":1,"extension":extension}]);
+            let data = if nested { json!([row]) } else { row };
+            h.push(reply(200, data.to_string()));
+            h.push(reply(200, "[]"));
+            let search = Search {
+                endpoint: Endpoint::Song,
+                mode: Mode::Ids,
+                term: "test".into(),
+                params: params(raw),
+                form: vec![],
+                libraries: vec![],
+                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+            };
+            let request = Request::get(format!("{SONG}?{raw}"))
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = h.hook.handle(search, request, h.pool.clone()).await;
+            assert_eq!(response.status(), 503, "{raw} {reads} {data}");
+            assert_eq!(h.seen.lock().unwrap().len(), reads, "{raw} {data}");
+        }
+    }
+}
