@@ -8,6 +8,9 @@ use std::{
 
 #[test]
 fn disk_http_acceptance() {
+    // The in-process reader's 100 ms deadline includes both HTTP reads and
+    // submission. Optimize the whole disk fixture dependency graph while
+    // retaining dev assertions and the original deadlines.
     let build = Command::new(env!("CARGO"))
         .args([
             "build",
@@ -16,7 +19,7 @@ fn disk_http_acceptance() {
             "-p",
             "navidrome-search",
             "--config",
-            "profile.dev.package.search-sidecar.opt-level=1",
+            "profile.dev.opt-level=1",
             "--message-format=json-render-diagnostics",
         ])
         .stderr(std::process::Stdio::inherit())

@@ -280,7 +280,12 @@ async fn main() {
     );
     mock.calls.store(0, SeqCst);
     let (head, body) = get(native).await;
-    assert!(head.contains("x-total-count: 35"), "{head} {body}");
+    assert!(
+        head.starts_with("http/1.1 200 ") && head.contains("x-total-count: 35"),
+        "{head} {body} calls={} search_counts={}",
+        mock.calls.load(SeqCst),
+        serde_json::from_str::<Value>(&get("/statusz").await.1).unwrap()["search_counts"]
+    );
     verify(&serde_json::from_str(&body).unwrap(), &temp.0);
     assert_eq!(mock.calls.load(SeqCst), 2);
     for kind in ["album", "artist"] {
