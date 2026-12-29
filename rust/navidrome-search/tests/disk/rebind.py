@@ -1,6 +1,8 @@
 """Exercise the production WAL poller and HTTP reader using only local fixtures."""
 
 import json
+import fcntl
+import signal
 import os
 import shutil
 import socket
@@ -199,12 +201,100 @@ def rejected_restart(pin):
         assert server[0].wait(8) == 1 and 'HTTP service failed' in log.read_text()
 
 
+def stale_batches(server, key):
+    active = submit()
+    bound = wait(server, lambda s: s['kb_version'] == version and s['last_poll'] == 'ok'
+                 and job.exists() and shard()[2] == active / 'bindings.db')
+    assert music.execute('SELECT count(*) FROM media_file').fetchone() == (769,)
+    for index in range(3):
+        # Hold the poller between polls until both the output and WAL commit exist.
+        server[0].send_signal(signal.SIGSTOP)
+        try:
+            previous = shard()[0]['base_visible_seq']
+            stale = submit()
+            with music:
+                music.execute("INSERT INTO media_file VALUES(?,'Cloud',1,?,NULL)",
+                              (f'wal{index}', f'2026-12-27T10:00:0{index + 1}Z'))
+        finally:
+            server[0].send_signal(signal.SIGCONT)
+        state = wait(server, lambda s: s['last_poll'] == 'ok' and job.exists()
+                     and shard()[0]['base_visible_seq'] > previous)
+        assert state['generation'] == bound['generation'] and not state['errors'], state
+        assert not stale.exists() and not (work / 'tasks' / (stale.name + '.jsonl')).exists()
+        assert list(candidates.glob('*/bindings.db')) == [active / 'bindings.db']
+        assert digest(active / 'bindings.db') == shard()[0]['base_bindings_sha256']
+    final = submit()
+    state = wait(server, lambda s: s['generation'] != bound['generation'] and s['last_poll'] == 'ok')
+    assert not state['errors'] and not active.exists()
+    assert list(candidates.glob('*/bindings.db')) == [final / 'bindings.db']
+    assert digest(public / key / 'work_kb.db') == digest(candidates / '.public' / key / key / 'work_kb.db') == key
+    with closing(sqlite3.connect(f'file:{final}/bindings.db?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT count(*) FROM binding').fetchone() == (512,)
+
+
+def orphan_restart(key):
+    with launch() as server:
+        first = wait(server, lambda _: job.exists())
+    # Crash after removing a stale task, with another valid job awaiting acceptance.
+    queued = submit()
+    orphan = candidates / ('d' * 64)
+    shutil.copytree(queued, orphan)
+    stage = candidates / 'tmpabc_1234'
+    stage.mkdir()
+    for name in ('CURRENT', 'bindings.db'):
+        shutil.copyfile(queued / name, stage / name)
+    link = candidates / ('e' * 64)
+    link.symlink_to(public, target_is_directory=True)
+    with launch() as server:
+        state = wait(server, lambda s: s['generation'] != first['generation'] and not job.exists()
+                     and not orphan.exists() and not stage.exists())
+        assert state['kb_version'] == version and not state['errors']
+        assert list(candidates.glob('*/bindings.db')) == [queued / 'bindings.db']
+        assert link.is_symlink() and digest(public / key / 'work_kb.db') == key
+
+
+def rejected_redelivery():
+    marker = work / 'REJECTED'
+    with launch() as server:
+        first = wait(server, lambda _: job.exists())
+        candidates.mkdir()
+        with closing_fd(candidates) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            target = submit()
+            saved = shutil.copytree(target, root / 'redelivery')
+            wait(server, lambda _: marker.exists())
+            assert target.is_dir() and not job.exists()
+        wait(server, lambda _: not target.exists())
+        assert marker.read_text() == target.name
+    saved.rename(target)
+    with launch() as server:
+        wait(server, lambda _: not target.exists())
+        unchanged(server, first)
+        assert not job.exists() and log.read_text().count(target.name) == 1
+
+
+@contextmanager
+def closing_fd(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def exercise():
+    if scenario == 'orphans':
+        return orphan_restart(snapshot(version))
+    if scenario == 'redelivery':
+        snapshot(version, False)
+        return rejected_redelivery()
     key = snapshot(version, scenario != 'aliases')
     current = (public / 'CURRENT').read_bytes()
     with launch() as server:
         first = wait(server, lambda _: job.exists())
         env, tasks, base = shard()
+        if scenario == 'stale':
+            return stale_batches(server, key)
         if scenario == 'pin':
             snapshot('b' * 64)
             # A fixed A must refuse the new target even with no active bindings yet.
@@ -304,6 +394,10 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1', 
             music.execute("INSERT INTO media_file VALUES('other','Cloud',1,'2026-12-27T10:00:00Z',NULL)")
             music.commit()
         if scenario in ('batches', 'worker'):
+            music.executemany("INSERT INTO media_file VALUES(?,'Cloud',1,'2026-12-27T10:00:00Z',NULL)",
+                              [(f's{i:04}',) for i in range(768)])
+            music.commit()
+        if scenario == 'stale':
             music.executemany("INSERT INTO media_file VALUES(?,'Cloud',1,'2026-12-27T10:00:00Z',NULL)",
                               [(f's{i:04}',) for i in range(768)])
             music.commit()

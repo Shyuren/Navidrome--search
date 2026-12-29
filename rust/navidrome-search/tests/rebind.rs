@@ -38,3 +38,18 @@ fn four_shards_retire_old_snapshots_and_recover_search() {
 fn python_worker_four_shards() {
     run("worker")
 }
+
+#[test]
+fn three_wal_changes_retire_unpublished_shards_before_next_publish() {
+    run("stale")
+}
+
+#[test]
+fn restart_sweeps_orphans_and_accepts_the_queued_candidate() {
+    run("orphans")
+}
+
+#[test]
+fn rejected_redelivery_is_collected_without_another_mount() {
+    run("redelivery")
+}

@@ -81,18 +81,21 @@ impl PublishAuthority {
         }))
     }
 
-    /// Only journal-confirmed paths may be retired. A directory name, timestamp
-    /// or candidate-supplied manifest is insufficient evidence of ownership.
+    /// Retire published copies only from journal evidence. Check the pending
+    /// publication fences even before the first binding, so the caller can
+    /// then sweep unclaimed worker output under its directory locks.
     pub fn collect_rebind(
         &mut self,
         revision: u64,
         retire: impl Fn(&SnapshotBundle, &Path) -> std::io::Result<()>,
     ) -> Result<()> {
         let active = self.active()?.ok_or(Invalid)?;
-        let current = self.current_bindings()?.ok_or(Invalid)?.1;
         let history = self
             .control
             .inspect(|log| log.published_since(revision))??;
+        let Some((_, current)) = self.current_bindings()? else {
+            return ensure(history.iter().all(|m| m.stamp.kb_version == "none"));
+        };
         for generation in history {
             if generation.stamp.generation == active.stamp.generation {
                 continue;

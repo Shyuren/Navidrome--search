@@ -227,8 +227,6 @@ impl Worker {
         let Some(rebind) = &mut self.rebind else {
             return Ok(false);
         };
-        // Also finish retirement after a restart between durable publish and ACK.
-        let _ = rebind.collect(&mut self.writer);
         let prepared = match rebind.prepare(&self.writer, &self.disk.cancel) {
             Ok(prepared) => prepared,
             Err(_) => {
@@ -239,6 +237,9 @@ impl Worker {
             }
         };
         let Some(prepared) = prepared else {
+            // Refresh JOB and retire stale tasks before sweeping their output.
+            // Retry even on idle polls if a worker held the lock last time.
+            let _ = rebind.collect(&mut self.writer);
             return Ok(false);
         };
         self.disk.check_running()?;
@@ -254,6 +255,9 @@ impl Worker {
         {
             let id = &prepared.shard.envelope.task_digest;
             let marked = rebind.reject(id).is_ok();
+            if marked {
+                let _ = rebind.collect(&mut self.writer);
+            }
             if self.log_level != LogLevel::Off {
                 eprintln!("offline binding candidate {id} rejected (persisted={marked})");
             }

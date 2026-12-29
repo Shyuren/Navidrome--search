@@ -122,14 +122,17 @@ impl Rebind {
         write_marker(&self.root, "REJECTED", id)
     }
     pub fn collect(&mut self, writer: &mut PublishAuthority) -> bundle::Result<()> {
-        let Some((stamp, Some(base))) = self.validate(writer)? else {
+        let Some((stamp, base)) = self.validate(writer)? else {
             return Ok(());
         };
-        if self.collected == Some(stamp.physical_revision.0) {
+        let candidates = self.root.join("candidates");
+        if !candidates.try_exists()? {
             return Ok(());
         }
-        let candidates = self.root.join("candidates");
-        if candidates.canonicalize()? != candidates || self.snapshot.starts_with(&candidates) {
+        if candidates.canonicalize()? != candidates
+            || candidates.symlink_metadata()?.mode() & 0o077 != 0
+            || self.snapshot.starts_with(&candidates)
+        {
             return Err(Error::Invalid);
         }
         let directory = File::open(&candidates)?;
@@ -138,23 +141,58 @@ impl Rebind {
         let queue_lock = File::open(self.root.join("tasks"))?;
         queue_lock.try_lock().map_err(|_| Error::QueueBusy)?;
         let pending = queue.pending()?;
-        let pending_bases = pending
-            .iter()
-            .map(|id| Ok(queue.load(id)?.envelope.identity.base_bindings_sha256))
-            .collect::<bundle::Result<Vec<_>>>()?;
         let job = self.root.join("JOB");
         let descriptor = if job.try_exists()? {
             fs::read_to_string(job)?
         } else {
             String::new()
         };
+        // REJECTED keeps the queue entry as a durable retry barrier. The bad
+        // payload itself, including any redelivery, need not stay on disk.
+        let rejected = fs::read_to_string(self.root.join("REJECTED")).ok();
+        let mut unclaimed = Vec::new();
+        for entry in fs::read_dir(&candidates)? {
+            let entry = entry?;
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = entry.path();
+            if !entry.file_type()?.is_dir()
+                || base.as_ref().is_some_and(|b| b.starts_with(&path))
+                || descriptor.contains(&id)
+                || (pending.contains(&id) && rejected.as_ref() != Some(&id))
+            {
+                continue;
+            }
+            if worker_output(&id, &path) {
+                unclaimed.push(path);
+            }
+        }
+        if unclaimed.is_empty() && self.collected == Some(stamp.physical_revision.0) {
+            return Ok(());
+        }
+        // prepare only issues work against the active database or empty.db.
+        // Defer if a different base is still referenced by any queued shard.
+        let pending_bases = pending
+            .iter()
+            .map(|id| Ok(queue.load(id)?.envelope.identity.base_bindings_sha256))
+            .collect::<bundle::Result<Vec<_>>>()?;
+        if !pending_bases.is_empty() {
+            let expected = match &base {
+                Some(_) => stamp.bindings_digest,
+                None => bundle::empty_bindings(&self.root.join("empty.db"))?,
+            };
+            if pending_bases.iter().any(|digest| digest != &expected) {
+                return Err(Error::QueueBusy);
+            }
+        }
         writer
             .collect_rebind(self.collected.unwrap_or(0), |manifest, path| {
                 let id = &manifest.task_digest;
                 if id.len() != 64
                     || !id.bytes().all(|c| c.is_ascii_hexdigit())
                     || path != candidates.join(id)
-                    || base.starts_with(path)
+                    || base.as_ref().is_some_and(|b| b.starts_with(path))
                 {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -173,6 +211,15 @@ impl Rebind {
                 fs::remove_dir_all(path)
             })
             .map_err(|_| Error::Invalid)?;
+        // A failed journal retirement must never fall through to this sweep.
+        for path in unclaimed {
+            if path.try_exists()?
+                && path.symlink_metadata()?.is_dir()
+                && path.canonicalize()? == path
+            {
+                fs::remove_dir_all(path)?;
+            }
+        }
         directory.sync_all()?;
         self.collected = Some(stamp.physical_revision.0);
         Ok(())
@@ -294,6 +341,27 @@ impl Rebind {
         };
         Ok(Some(ready))
     }
+}
+// Only the worker's digest directories and interrupted TemporaryDirectory
+// stages belong to this sweep. Never descend into .public or follow links.
+fn worker_output(id: &str, path: &Path) -> bool {
+    let digest = id.len() == 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    let stage = id.strip_prefix("tmp").is_some_and(|name| {
+        name.len() == 8
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    });
+    let file = |name: &str| {
+        path.join(name)
+            .symlink_metadata()
+            .is_ok_and(|s| s.is_file())
+    };
+    digest && (file("bindings.db") || file("bundle.json") || file("receipt.json"))
+        || stage && file("CURRENT") && file("bindings.db")
 }
 fn write_marker(root: &Path, name: &str, value: &str) -> bundle::Result<()> {
     let temp = root.join(format!(".{name}.new"));
