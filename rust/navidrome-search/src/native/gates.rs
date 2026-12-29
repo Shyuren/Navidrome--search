@@ -693,3 +693,129 @@ async fn song_credentials_and_shape_fail_closed_at_each_read() {
         }
     }
 }
+
+async fn bearer_song(h: &Harness, query: &str, secret: &str) -> Response {
+    let hook = NativeHook::new(
+        h.hook.source.clone(),
+        &h.config,
+        vec![1],
+        vec![Kind::Song],
+        false,
+    );
+    let app = crate::http::router(h.config.clone(), hook).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        upstream: format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+        ..h.config.clone()
+    };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let request = Request::get(format!("{SONG}?{query}"))
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = Pool::new(config).unwrap().forward(request).await;
+    server.abort();
+    response
+}
+
+const DEEP: &str = "q=test&_start=64&_end=65";
+const PERCENT: &str = "_filters=%7B%22title%22%3A%22100%25real%22%7D&_start=64&_end=65";
+
+#[tokio::test]
+async fn unparsed_filters_still_validate_the_fallback() {
+    let h = fixture(1).await;
+    h.push(reply(200, r#"[[{"extension":{"colorToken":"blue"}}]]"#));
+    let response = bearer_song(&h, PERCENT, "other").await;
+    assert_eq!(response.status(), 503);
+    assert!(body(response).await.is_empty());
+    assert_eq!(h.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn forwarded_headers_drop_every_echoing_value() {
+    for (query, count, status, reads) in [
+        (DEEP, 1, 200, 1),
+        (PERCENT, 1, 200, 1),
+        ("q=test", 0, 200, 1),
+        ("q=test", 1, 200, 2),
+        ("q=test", 1, 403, 1),
+    ] {
+        let h = fixture(count).await;
+        let data = if reads == 2 {
+            h.push(reply(200, rows("title", 1)));
+            rows("title", 1)
+        } else {
+            "[]".into()
+        };
+        let mut upstream = reply(status, data);
+        for value in ["ordinary", "shade blue"] {
+            upstream
+                .headers_mut()
+                .append("x-fixture", value.parse().unwrap());
+        }
+        h.push(upstream);
+        let response = bearer_song(&h, query, "blue").await;
+        assert_eq!(response.status(), status);
+        assert!(!response.headers().contains_key("x-fixture"));
+        assert_eq!(h.seen.lock().unwrap().len(), reads);
+    }
+}
+
+#[tokio::test]
+async fn exact_credential_tokens_stop_at_the_offending_read() {
+    let label = |value: &str| {
+        format!(r#"[{{"id":"a","title":"test","libraryId":1,"extension":{{"label":{value}}}}}]"#)
+    };
+    for (secret, raw) in [
+        ("123", "123"),
+        ("7", "7"),
+        ("a-b", r#""shade a-b""#),
+        ("9007199254740993", "9.007199254740993e15"),
+        ("-0.00123", "-1.23E-3"),
+    ] {
+        for (query, reads) in [(DEEP, 1), ("q=test", 1), ("q=test", 2)] {
+            let h = fixture(1).await;
+            if reads == 2 {
+                h.push(reply(200, label("456")));
+            }
+            h.push(reply(200, label(raw)));
+            h.push(reply(200, "[]"));
+            let response = bearer_song(&h, query, secret).await;
+            assert_eq!(response.status(), 503, "{query} {reads} {raw}");
+            assert_eq!(h.seen.lock().unwrap().len(), reads, "{query} {raw}");
+        }
+    }
+}
+
+#[test]
+fn decimal_echo_compares_original_and_exact_expansion() {
+    for (number, secret, expected) in [
+        ("9.007199254740993e15", "9007199254740992", false),
+        ("1.2300E+2", "1.2300E+2", true),
+        ("1.2300E+2", "123.00", true),
+        ("0.001234e+6", "1234", true),
+        ("1.234500e-2", "0.012345", true),
+        ("1e-999999999999999999999999", "123", true),
+    ] {
+        assert_eq!(number_echo(number, &[secret.into()]), expected, "{number}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_second_read_cannot_trigger_text_fallback() {
+    let h = fixture(1).await;
+    let first = r#"[{"id":"a","title":"test","libraryId":1,"extension":{"colorToken":"green"}}]"#;
+    h.push(reply(200, first));
+    h.push(reply(
+        200,
+        format!("{}{}", " ".repeat(2 << 20), first.replace("green", "blue")),
+    ));
+    h.push(reply(200, "[]"));
+    let response = bearer_song(&h, "q=test", "blue").await;
+    assert_eq!(response.status(), 503);
+    let log = h.seen.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].0, log[1].0);
+}

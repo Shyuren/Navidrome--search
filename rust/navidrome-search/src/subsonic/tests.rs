@@ -1768,3 +1768,176 @@ async fn caller_collects_query_form_and_header_secrets_together() {
     assert!(!caller.safe_fallback(&V::Atom("1.23456e5".into())));
     server.abort();
 }
+
+// The base fixture emits no evidence. A real title proof is required for
+// a ranked song to reach the final response.
+struct AlbumLease(Lease);
+impl SearchSession for AlbumLease {
+    fn stamp(&self) -> ReadStamp {
+        self.0.stamp()
+    }
+    fn search(&self, plan: SearchPlan, budget: &Budget) -> Result<CandidateSet, SearchError> {
+        let mut result = self.0.search(plan, budget)?;
+        for hit in &mut result.hits {
+            hit.evidence = serde_json::from_str(
+                r#"[{"lane":"literal","role":"title","start":0,"end":1,"confidence":1}]"#,
+            )
+            .unwrap();
+        }
+        Ok(result)
+    }
+    fn rank(&self, hits: VerifiedHits, budget: &Budget) -> Result<RankedSet, SearchError> {
+        self.0.rank(hits, budget)
+    }
+    fn check(&self, refs: &[EntityRef]) -> Result<(), SearchError> {
+        self.0.check(refs)
+    }
+}
+
+struct AlbumRuntime(Fixture);
+impl Runtime for AlbumRuntime {
+    type Session = AlbumLease;
+    type Guard = ();
+    fn current(&self) -> (ReadStamp, RoutingEpoch) {
+        self.0.current()
+    }
+    fn acquire(&self, budget: &Budget) -> Result<AlbumLease, SearchError> {
+        self.0.acquire(budget).map(AlbumLease)
+    }
+    fn instance(&self, st: &ReadStamp, lib: &str, key: &EntityRef, id: Option<&str>) -> bool {
+        self.0.instance(st, lib, key, id)
+    }
+    fn guard(&self, st: &ReadStamp, route: RoutingEpoch, refs: &[EntityRef]) -> Option<()> {
+        self.0.guard(st, route, refs)
+    }
+    fn approval(&self, st: &ReadStamp, lib: &str, key: &EntityRef) -> Option<Approval> {
+        (st == &self.current().0 && lib == "1" && key.kind == Album && key.id == "approved").then(
+            || Approval {
+                shape: "space-90".into(),
+                display: "A B".into(),
+                aliases: vec![],
+            },
+        )
+    }
+}
+
+async fn bearer_search(
+    secret: &str,
+    enhanced: bool,
+    folders: &'static str,
+    payload: String,
+) -> Response {
+    let xml = payload.starts_with('<');
+    let (config, server) = serve(Router::new().fallback(move |r: Request| {
+        let data = match r.uri().path() {
+            "/rest/getMusicFolders.view" => folders.to_owned(),
+            "/rest/getSong.view" if enhanced => payload.clone(),
+            "/rest/search3" if !enhanced => payload.clone(),
+            _ => panic!("unexpected request"),
+        };
+        async move { ([("x-fixture", "shade blue")], data) }
+    }))
+    .await;
+    let mut h = hook(Fixture {
+        n: 1,
+        order: vec![0],
+        ..Default::default()
+    });
+    if !enhanced {
+        h.config.stock_version = None;
+    }
+    let h = Hook::new(AlbumRuntime(h.runtime), h.expander, h.config);
+    let mut s = search();
+    s.params.truncate(1);
+    let format = if xml { "xml" } else { "json" };
+    s.params[0].1 = format.into();
+    let request = Request::get(format!("/rest/search3?f={format}"))
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = h.handle(s, request, Pool::new(config).unwrap()).await;
+    server.abort();
+    response
+}
+
+#[tokio::test]
+async fn internal_error_codes_cannot_echo_credentials() {
+    for failed in [
+        r#"{"subsonic-response":{"status":"failed","error":{"code":123456}}}"#,
+        r#"<subsonic-response status="failed"><error code="00123456"/></subsonic-response>"#,
+    ] {
+        for (folders, song) in [(failed, SONG), (FOLDERS, failed)] {
+            let response = bearer_search("123456", true, folders, song.into()).await;
+            assert_eq!(response.status(), 502);
+            assert!(!body(response).await.contains("123456"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn xml_entity_separators_survive_inspection_and_headers_are_rebuilt() {
+    let xml = r#"<subsonic-response status="ok">
+        <searchResult3><song><label>&#120; &#98;lue</label></song></searchResult3>
+    </subsonic-response>"#;
+    let root = decode(xml.as_bytes()).unwrap();
+    let result = root["searchResult3"].object().unwrap();
+    let song = array(result, "song").unwrap()[0].object().unwrap();
+    assert_eq!(
+        song["label"].object().unwrap()["#text"].string(),
+        Some("x blue")
+    );
+    let response = bearer_search("blue", false, FOLDERS, xml.into()).await;
+    assert_eq!(response.status(), 502);
+    assert!(body(response).await.is_empty());
+
+    let clean = xml.replace("lue", "luebird");
+    let response = bearer_search("blue", false, FOLDERS, clean.clone()).await;
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key("x-fixture"));
+    assert_eq!(body(response).await, clean);
+}
+
+fn search_payload(enhanced: bool, fields: &str) -> String {
+    let song = format!(r#"{{"id":"0","musicFolderId":1,"title":"ok",{fields}}}"#);
+    let result = if enhanced {
+        format!(r#""serverVersion":"test","song":{song}"#)
+    } else {
+        format!(r#""searchResult3":{{"song":[{song}]}}"#)
+    };
+    format!(r#"{{"subsonic-response":{{"status":"ok",{result}}}}}"#)
+}
+
+#[tokio::test]
+async fn both_song_paths_reject_exact_credential_tokens() {
+    for (secret, raw) in [
+        ("123", "123"),
+        ("a-b", r#""shade a-b""#),
+        ("9007199254740993", "9.007199254740993e15"),
+    ] {
+        for enhanced in [false, true] {
+            let data = search_payload(enhanced, &format!(r#""extension":{{"label":{raw}}}"#));
+            let response = bearer_search(secret, enhanced, FOLDERS, data).await;
+            assert_eq!(response.status(), 502, "{raw} {enhanced}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn album_array_repair_requires_projection_and_matching_approval() {
+    for (enhanced, id, secret, status) in [
+        (true, "approved", "other", 200),
+        (true, "unapproved", "other", 502),
+        (false, "approved", "other", 502),
+        (true, "approved", "A B", 502),
+    ] {
+        let fields = format!(r#""albumId":"{id}","album":"A \u0090B","albums":["A \u0090B"]"#);
+        let data = search_payload(enhanced, &fields);
+        let response = bearer_search(secret, enhanced, FOLDERS, data).await;
+        assert_eq!(response.status(), status, "{id} {enhanced} {secret}");
+        if status == 200 {
+            let data = body(response).await;
+            assert!(data.contains(r#""album":"A B""#), "{data}");
+            assert!(!data.contains("albums") && !data.contains('\u{90}'));
+        }
+    }
+}

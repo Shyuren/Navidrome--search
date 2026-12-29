@@ -1,6 +1,6 @@
 use super::{
     json::{encode_object, Object, Value},
-    PublicScope, Stop,
+    Event, PublicScope, Stop,
 };
 use crate::http::{strip_entity, Pool};
 use axum::{
@@ -74,29 +74,60 @@ pub fn render(
     result
 }
 
-pub fn secrets(headers: &HeaderMap) -> Vec<String> {
-    let mut values = vec![];
-    for (key, value) in headers {
-        let Ok(value) = value.to_str() else { continue };
-        match key.as_str() {
-            "authorization" | "x-nd-authorization" => values.push(
-                value
-                    .trim()
+pub(super) struct RowSecrets {
+    pub values: Vec<String>,
+    pub auth_len: usize,
+}
+impl RowSecrets {
+    pub fn new(headers: &HeaderMap) -> Self {
+        let mut values = vec![];
+        for key in ["authorization", "x-nd-authorization"] {
+            for value in headers.get_all(key) {
+                let Ok(value) = value.to_str() else { continue };
+                let value = value.trim();
+                let token = value
                     .split_once(char::is_whitespace)
-                    .map_or(value, |(_, v)| v)
-                    .trim()
-                    .to_owned(),
-            ),
-            "cookie" => values.extend(
-                value
-                    .split(';')
-                    .filter_map(|v| v.split_once('=').map(|(_, v)| v.trim().to_owned())),
-            ),
-            _ => (),
+                    .map_or(value, |(_, v)| v.trim());
+                if !token.is_empty() {
+                    values.push(token.to_owned());
+                }
+            }
         }
+        let auth_len = values.len();
+        for cookie in headers.get_all(COOKIE) {
+            let Ok(cookie) = cookie.to_str() else {
+                continue;
+            };
+            values.extend(
+                cookie
+                    .split(';')
+                    .filter_map(|v| v.split_once('=').map(|(_, v)| v.trim()))
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        Self { values, auth_len }
     }
-    values.retain(|v| !v.is_empty());
-    values
+}
+pub fn secrets(headers: &HeaderMap) -> Vec<String> {
+    RowSecrets::new(headers).values
+}
+
+// Drop every occurrence of a tainted header, including opaque byte values
+// that cannot be checked as text. Check encoding before removing anything.
+fn filter_headers(headers: &mut HeaderMap, secrets: &[String]) {
+    let remove: Vec<_> = headers
+        .iter()
+        .filter_map(
+            |(name, value)| match std::str::from_utf8(value.as_bytes()) {
+                Ok(text) if !super::echo(text, secrets) => None,
+                _ => Some(name.clone()),
+            },
+        )
+        .collect();
+    for name in remove {
+        headers.remove(name);
+    }
 }
 pub struct Caller<'a> {
     pub pool: &'a Pool,
@@ -105,6 +136,9 @@ pub struct Caller<'a> {
 }
 impl Caller<'_> {
     pub async fn get(&self, uri: &str) -> Result<(HeaderMap, Bytes), Stop> {
+        self.read(uri, Stop::Fallback).await
+    }
+    pub async fn read(&self, uri: &str, unreadable: Stop) -> Result<(HeaderMap, Bytes), Stop> {
         if Instant::now() >= self.end {
             return Err(Stop::Fallback);
         }
@@ -112,7 +146,7 @@ impl Caller<'_> {
             .body(Body::empty())
             .map_err(|_| Stop::Fallback)?;
         *request.headers_mut() = self.headers.clone();
-        let (parts, body) = self.pool.search(request, self.end).await.into_parts();
+        let (mut parts, body) = self.pool.search(request, self.end).await.into_parts();
         let denied = matches!(parts.status.as_u16(), 401 | 403);
         if !denied && parts.status != StatusCode::OK {
             return Err(Stop::Fallback);
@@ -125,6 +159,7 @@ impl Caller<'_> {
         } else {
             None
         };
+        filter_headers(&mut parts.headers, &secrets(self.headers));
         if denied {
             return Err(Stop::Denied(Box::new(response(
                 parts.headers,
@@ -133,7 +168,7 @@ impl Caller<'_> {
                     .unwrap_or_default(),
             ))));
         }
-        Ok((parts.headers, data.ok_or(Stop::Fallback)?))
+        Ok((parts.headers, data.ok_or(unreadable)?))
     }
 }
 pub async fn fallback(
@@ -142,6 +177,7 @@ pub async fn fallback(
     end: Instant,
     kind: search_runtime::Kind,
 ) -> Response {
+    Event::native_fallback.record();
     let secrets = secrets(request.headers());
     let scope = if kind == search_runtime::Kind::Song {
         PublicScope::Songs
@@ -149,10 +185,13 @@ pub async fn fallback(
         PublicScope::Other
     };
     let result = pool.search(request, end).await;
+    if result.status() == StatusCode::SERVICE_UNAVAILABLE {
+        Event::native_503_fallback.record();
+    }
     if result.status() != StatusCode::OK {
         return result.status().into_response();
     }
-    let (parts, body) = result.into_parts();
+    let (mut parts, body) = result.into_parts();
     if identity(&parts.headers) {
         if let Ok(data) = to_bytes(body, LIMIT).await {
             if std::str::from_utf8(&data)
@@ -164,9 +203,11 @@ pub async fn fallback(
                         && !super::verify::echoes(&value, &secrets)
                 })
             {
+                filter_headers(&mut parts.headers, &secrets);
                 return Response::from_parts(parts, Body::from(data));
             }
         }
     }
+    Event::native_503_fallback.record();
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }

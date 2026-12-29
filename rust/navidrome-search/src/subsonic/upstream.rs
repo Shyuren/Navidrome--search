@@ -249,11 +249,11 @@ impl Caller {
             Some("ok") if !m.contains_key("error") => Ok(m),
             Some("failed") => {
                 let error = m.get("error").and_then(V::object).ok_or(Unsafe)?;
-                let code = error
-                    .get("code")
-                    .and_then(V::text)
-                    .and_then(|x| x.parse().ok())
-                    .ok_or(Unsafe)?;
+                // Only the code survives projection. Check both the wire
+                // value and its normalized spelling (e.g. XML code="00123").
+                let raw = error.get("code").ok_or(Unsafe)?;
+                let code: u32 = raw.text().and_then(|x| x.parse().ok()).ok_or(Unsafe)?;
+                require(self.safe_fallback(raw) && !self.echo(&code.to_string()))?;
                 reject(failure(
                     self.json,
                     &metadata(&m)?,
@@ -462,11 +462,22 @@ impl Caller {
         let scope = crate::native::PublicScope::row(kind);
         for (key, value) in row {
             require(scope.allows(key, value.string()) && !self.echo(key))?;
-            // The projector handles approved repairs of raw text fields.
-            if let V::Str(text) = value {
-                require(!self.echo(text))?;
-            } else {
-                require(self.inspect(value, scope.field(key)).is_ok())?;
+            // Only the projector has the generation-bound approval. Defer
+            // album text repairs here, never in the recursive fallback scan.
+            match value {
+                V::Str(text) => require(!self.echo(text))?,
+                V::Array(items) if key == "albums" => {
+                    for item in items {
+                        match item {
+                            V::Str(text) if text.contains(" \u{90}") => require(
+                                !self.echo(text)
+                                    && crate::native::metadata(&text.replace(" \u{90}", " ")),
+                            )?,
+                            _ => require(self.safe_fallback(item))?,
+                        }
+                    }
+                }
+                _ => require(self.inspect(value, scope.field(key)).is_ok())?,
             }
         }
         Ok(())

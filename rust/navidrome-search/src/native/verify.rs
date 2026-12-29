@@ -1,9 +1,9 @@
-use super::Event;
 use super::{
     json::{Object, Value},
     spec::valid_id,
     NativeSpec,
 };
+use super::{transport::RowSecrets, Event};
 use search_runtime::{
     knowledge::aliases::safe, Accepted, EntityRef, Hit, Kind, RankedSet, ReadStamp,
 };
@@ -83,30 +83,97 @@ pub fn public_key(key: &str) -> bool {
         && !matches!(normalized.as_str(), "p" | "t" | "s")
 }
 fn matches_secret(text: &str, secret: &str) -> bool {
-    !secret.is_empty()
-        && (text == secret
-            || secret.len() >= 6 && text.contains(secret)
-            || text
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|part| part == secret))
+    if secret.is_empty() || text.len() < secret.len() {
+        return false;
+    }
+    if secret.len() >= 6 {
+        return text.contains(secret);
+    }
+    // Check the boundaries of the entire token, including internal punctuation.
+    text.char_indices().any(|(i, _)| {
+        text[i..].strip_prefix(secret).is_some_and(|rest| {
+            !text[..i].ends_with(char::is_alphanumeric) && !rest.starts_with(char::is_alphanumeric)
+        })
+    })
 }
 
 pub(crate) fn echo(text: &str, secrets: &[String]) -> bool {
     secrets.iter().any(|secret| matches_secret(text, secret))
 }
 
-pub(crate) fn number_echo(raw: &str, secrets: &[String]) -> bool {
-    // Short numeric cookies routinely coincide with library IDs and counts.
-    let matches = |text: &str| {
-        secrets
-            .iter()
-            .any(|s| s.len() >= 4 && matches_secret(text, s))
+// Both decoders retain the validated JSON lexeme. Move the decimal point
+// directly, bounding added padding even for underflowing exponents.
+fn decimal(raw: &str) -> Option<String> {
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<isize>().ok()?),
+        None => (unsigned, 0),
     };
-    matches(raw)
-        || raw.contains(['.', 'e', 'E'])
-            && raw
-                .parse::<f64>()
-                .is_ok_and(|n| n.is_finite() && matches(&n.to_string()))
+    let point = mantissa.find('.').unwrap_or(mantissa.len()) as isize;
+    let digits = mantissa.replace('.', "");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some("0".into());
+    }
+    let point = (point - (digits.len() - significant.len()) as isize).checked_add(exponent)?;
+    let mut out = String::from(if raw.starts_with('-') { "-" } else { "" });
+    if point <= 0 {
+        let zeros = point.unsigned_abs();
+        if zeros > 4096 {
+            return None;
+        }
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', zeros));
+        out.push_str(significant);
+    } else if point as usize >= significant.len() {
+        let zeros = point as usize - significant.len();
+        if zeros > 4096 {
+            return None;
+        }
+        out.push_str(significant);
+        out.extend(std::iter::repeat_n('0', zeros));
+    } else {
+        let (left, right) = significant.split_at(point as usize);
+        out.push_str(left);
+        out.push('.');
+        out.push_str(right);
+    }
+    Some(out)
+}
+
+pub(crate) fn number_echo(raw: &str, secrets: &[String]) -> bool {
+    if secrets.is_empty() {
+        return false;
+    }
+    if echo(raw, secrets) {
+        return true;
+    }
+    if !raw.contains(['.', 'e', 'E']) {
+        return false;
+    }
+    let Some(expanded) = decimal(raw) else {
+        return true;
+    };
+    echo(&expanded, secrets)
+        || expanded.contains('.')
+            && echo(
+                expanded.trim_end_matches('0').trim_end_matches('.'),
+                secrets,
+            )
+}
+
+impl RowSecrets {
+    fn field_echo(&self, key: &str, value: &Value) -> bool {
+        // A one-digit cookie flag can coincide with a catalog library ID.
+        // Limit this exception to numeric scope fields of hydrated rows.
+        let secrets =
+            if LIBRARY_FIELDS.contains(&key) && matches!(value, Value::Number(n) if n.len() == 1) {
+                &self.values[..self.auth_len]
+            } else {
+                &self.values
+            };
+        echo(key, &self.values) || echoes(value, secrets)
+    }
 }
 
 fn row_echoes(row: &Object, secrets: &[String]) -> bool {
@@ -204,7 +271,7 @@ impl PublicScope {
         }
     }
 
-    pub fn safe_reread(self, row: &Object, unchanged: bool, secrets: &[String]) -> bool {
+    pub(super) fn safe_reread(self, row: &Object, unchanged: bool, secrets: &RowSecrets) -> bool {
         row.iter().all(|(key, value)| {
             // Only the projected display of an unchanged approved private title
             // can be emitted. Its raw credential marker is never rendered.
@@ -213,9 +280,11 @@ impl PublicScope {
                 && key == "title"
                 && value.text().is_some_and(private);
             self.allows(key, value.text())
-                && !echo(key, secrets)
-                && (approved_title
-                    || (!echoes(value, secrets) && self.field(key).validate(value, !unchanged)))
+                && if approved_title {
+                    !echo(key, &secrets.values)
+                } else {
+                    !secrets.field_echo(key, value) && self.field(key).validate(value, !unchanged)
+                }
         })
     }
 }
@@ -544,7 +613,7 @@ impl Verified {
         rows: &[Object],
         source: &impl super::Backend,
         stage: &mut super::Event,
-        secrets: &[String],
+        secrets: &RowSecrets,
     ) -> Option<Self> {
         let mut accepted = vec![];
         let mut refs = HashSet::new();
@@ -595,7 +664,7 @@ impl Verified {
                     detail.record();
                     None
                 })?;
-            if row_echoes(&clean, secrets) {
+            if clean.iter().any(|(k, v)| secrets.field_echo(k, v)) {
                 Event::native_503_projection_optional_text.record();
                 return None;
             }

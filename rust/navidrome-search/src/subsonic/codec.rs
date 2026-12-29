@@ -305,7 +305,12 @@ fn xml(raw: &str) -> Option<Obj> {
                 stack.push((k, m, String::new()))
             }
             Event::End(_) => {
-                let (k, mut m, t) = stack.pop()?;
+                let (k, mut m, mut t) = stack.pop()?;
+                // Entity events split text runs. Discard indentation only
+                // after joining all fragments, never between references.
+                if t.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+                    t.clear();
+                }
                 if let Some((parent, p, _)) = stack.last_mut() {
                     let v = if k == "musicFolderId" && m.is_empty() {
                         V::Str(t)
@@ -336,8 +341,10 @@ fn xml(raw: &str) -> Option<Obj> {
             }
             Event::Text(e) => {
                 let t = e.decode().ok()?;
-                if !t.trim().is_empty() {
-                    stack.last_mut()?.2.push_str(&t)
+                if let Some((_, _, text)) = stack.last_mut() {
+                    text.push_str(&t);
+                } else if !t.trim().is_empty() {
+                    return None;
                 }
             }
             Event::GeneralRef(e) => {

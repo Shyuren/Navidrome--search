@@ -280,7 +280,7 @@ impl<Source: Backend> NativeHook<Source> {
             let source = self.source.clone();
             let rank_control = budget.clone();
             let outer = caller.end.into_std();
-            let secrets = transport::secrets(caller.headers);
+            let secrets = transport::RowSecrets::new(caller.headers);
             let request = spec.clone();
             let (initial, verified, ranked, upstream, refs, secrets) = self
                 .work(move || {
@@ -318,7 +318,7 @@ impl<Source: Backend> NativeHook<Source> {
                 .await?;
             *stage = Event::native_503_second;
             let request_kind = spec.kind;
-            let (headers, data) = caller.get(&batch.uri).await?;
+            let (headers, data) = caller.read(&batch.uri, Stop::Unavailable).await?;
             let rows = self
                 .work(move || {
                     let final_rows = entities(&data, &batch.selected).ok_or(Stop::Unavailable)?;
@@ -401,21 +401,21 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
         self.source.ready()
     }
     async fn handle(&self, search: Search, mut request: Request, pool: Pool) -> Response {
-        if search.mode != Mode::Ids
-            || !matches!(
-                search.endpoint,
-                Endpoint::Song | Endpoint::Album | Endpoint::Artist
-            )
-        {
-            return pool.search(request, search.deadline).await;
-        }
+        let kind = match (search.mode, search.endpoint) {
+            (Mode::Ids, Endpoint::Song) => Kind::Song,
+            (Mode::Ids, Endpoint::Album) => Kind::Album,
+            (Mode::Ids, Endpoint::Artist) => Kind::Artist,
+            _ => return pool.search(request, search.deadline).await,
+        };
         let Some(spec) = NativeSpec::parse(
             request.uri().path(),
             request.method().as_str(),
             &search.params,
         )
-        .filter(|spec| self.enabled.contains(&spec.kind) && spec.term == search.term) else {
-            return pool.search(request, search.deadline).await;
+        .filter(|spec| {
+            spec.kind == kind && self.enabled.contains(&kind) && spec.term == search.term
+        }) else {
+            return transport::fallback(&pool, request, search.deadline, kind).await;
         };
         let end = (tokio::time::Instant::now() + self.timeout)
             .min(search.deadline - Duration::from_millis(3));
@@ -442,7 +442,10 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
         )
         .await
         {
-            Err(_) if committing || matches!(stage, Event::native_503_library) => {
+            Err(_)
+                if committing
+                    || matches!(stage, Event::native_503_library | Event::native_503_second) =>
+            {
                 stage.record();
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             }
@@ -467,13 +470,7 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
                     };
                     *request.uri_mut() = uri
                 }
-                Event::native_fallback.record();
-                let response =
-                    transport::fallback(&pool, request, search.deadline, spec.kind).await;
-                if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-                    Event::native_503_fallback.record();
-                }
-                response
+                transport::fallback(&pool, request, search.deadline, kind).await
             }
         }
     }
