@@ -189,7 +189,7 @@ impl SearchSession for OnlineLease {
         let g = &self.guard;
         let r = &g.reader;
         // Authorization and folding precede user pagination. Retrieve the full prefix.
-        self.validate()?;
+        self.budget.check(Instant::now())?;
         let req = Search {
             v: 1,
             rid: r.rid.clone(),

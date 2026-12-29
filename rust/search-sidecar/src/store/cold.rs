@@ -85,7 +85,7 @@ fn cold_multisegment_residency() {
     drop(validation);
     files.cool();
     let online = files.open(&path).unwrap();
-    let engine = Engine::open(&online, "g".into(), 1, 0).unwrap();
+    let engine = Engine::open_recovered(&online, "g".into(), 1, 0).unwrap();
     let elapsed = start.elapsed();
     let cold = rss();
     // Reproduce the old shared-mapping checksum pass on this same online index.

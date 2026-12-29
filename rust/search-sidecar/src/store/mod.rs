@@ -778,6 +778,10 @@ struct Lease {
     enhanced: bool,
     kb: Option<Arc<dyn KbReader>>,
 }
+struct Claimed {
+    engine: Arc<Engine>,
+    kb: Option<Arc<dyn KbReader>>,
+}
 impl Lease {
     fn release(&self, id: &str) {
         self.engine.release(id);
@@ -1381,12 +1385,13 @@ impl Catalog {
         self.install_reader(s, reader);
         Ok(())
     }
-    pub(crate) fn claim(&self, id: &str, rank: bool) -> R<Arc<Engine>> {
+    fn claim(&self, id: &str, enhanced: bool, rank: bool) -> R<Claimed> {
         let mut s = self.lock()?;
         let seq = s.m.seq;
         // A socket lease may finish against its pinned generation at the same seq.
         // In-process sessions also fence physical revisions in validate_reader.
         let lease = s.leases.get_mut(id).ok_or(Error::Stale)?;
+        require(lease.enhanced == enhanced)?;
         if lease.seq != seq || (rank && !lease.searched) {
             return Err(Error::Stale);
         }
@@ -1398,7 +1403,10 @@ impl Catalog {
         if std::mem::replace(used, true) {
             return Err(Error::Conflict);
         }
-        Ok(lease.engine.clone())
+        Ok(Claimed {
+            engine: lease.engine.clone(),
+            kb: lease.kb.clone(),
+        })
     }
     pub fn snapshot(&self, lease: &str) -> R<Arc<Engine>> {
         let s = self.lock()?;
@@ -1706,8 +1714,7 @@ impl Catalog {
         enhanced: bool,
         cancel: &dyn crate::QueryControl,
     ) -> R<SearchReply> {
-        let kb = self.lease_kb(&r.lease, enhanced)?;
-        let e = self.claim(&r.lease, false)?;
+        let Claimed { engine: e, kb } = self.claim(&r.lease, enhanced, false)?;
         if let Some(kb) = kb {
             kb.search(&e, r, cancel)
         } else {
@@ -1720,8 +1727,7 @@ impl Catalog {
         enhanced: bool,
         cancel: &dyn crate::QueryControl,
     ) -> R<RankReply> {
-        let kb = self.lease_kb(&r.lease, enhanced)?;
-        let e = self.claim(&r.lease, true)?;
+        let Claimed { engine: e, kb } = self.claim(&r.lease, enhanced, true)?;
         if let Some(kb) = kb {
             kb.rank(&e, r, cancel)
         } else {

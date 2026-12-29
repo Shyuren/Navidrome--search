@@ -17,6 +17,14 @@ use tantivy::HasLen;
 
 type Node = (u64, u64);
 
+// StoreDirectory uses positional reads for .store, so retaining a small
+// generation's verified pages in the OS cache does not raise mapped RSS.
+const RETAINED_STORE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn extension(name: &str) -> Option<&std::ffi::OsStr> {
+    Path::new(name).extension()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
     node: Node,
@@ -179,11 +187,22 @@ impl VerifiedFiles {
     }
 
     pub(crate) fn cool(&self) {
+        let store_bytes = self
+            .files
+            .iter()
+            .filter(|(name, _)| extension(name).is_some_and(|ext| ext == "store"))
+            .fold(0u64, |total, (_, (_, stamp))| {
+                total.saturating_add(stamp.len)
+            });
         for (name, (file, _)) in &self.files {
-            if Path::new(name).extension().is_some_and(|ext| {
-                ["term", "idx", "pos", "fast", "store", "fieldnorm", "del"]
-                    .iter()
-                    .any(|e| ext == *e)
+            if extension(name).is_some_and(|ext| {
+                if ext == "store" {
+                    store_bytes > RETAINED_STORE_BYTES
+                } else {
+                    ["term", "idx", "pos", "fast", "fieldnorm", "del"]
+                        .iter()
+                        .any(|e| ext == *e)
+                }
             }) {
                 discard(file);
             }

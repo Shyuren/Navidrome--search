@@ -83,7 +83,12 @@ impl Catalog {
             }
             let online = proof.files.open(&proof.path)?;
             let g = proof.generation.clone();
-            let engine = Arc::new(Engine::open(&online, g.clone(), s.m.rev, s.m.seq)?);
+            let engine = Arc::new(Engine::open_recovered(
+                &online,
+                g.clone(),
+                s.m.rev,
+                s.m.seq,
+            )?);
             let kb = self.mount(&s.m, &g, &online, None)?;
             require(proof.kb.is_some() == kb.is_some())?;
             // Only the writer follows future commits at this path.

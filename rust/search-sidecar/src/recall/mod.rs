@@ -562,6 +562,26 @@ impl Engine {
             contexts: Mutex::new(HashMap::new()),
         })
     }
+    pub(crate) fn open_recovered(
+        index: &Index,
+        gen: String,
+        rev: u64,
+        seq: u64,
+    ) -> Result<Self, Error> {
+        let engine = Self::open(index, gen, rev, seq)?;
+        // Open each query field's cached dictionary and posting handles now.
+        // This loads metadata; posting lists are still read on demand.
+        for name in [
+            "literal", "alias", "compact", "prefix", "related", "initial", "pinyin", "tri",
+            "short", "library", "id", "genre",
+        ] {
+            let field = engine.searcher.schema().get_field(name).unwrap();
+            for segment in engine.searcher.segment_readers() {
+                segment.inverted_index(field).map_err(|_| Error::Corrupt)?;
+            }
+        }
+        Ok(engine)
+    }
     pub(crate) fn active_contexts(&self) -> Result<usize, Error> {
         Ok(self.contexts.lock().map_err(|_| Error::Corrupt)?.len())
     }
