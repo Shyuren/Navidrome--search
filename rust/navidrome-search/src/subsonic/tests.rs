@@ -1941,3 +1941,48 @@ async fn album_array_repair_requires_projection_and_matching_approval() {
         }
     }
 }
+
+#[tokio::test]
+async fn subsonic_boolean_echo_stops_fallback_and_hydration() {
+    for secret in ["true", "false"] {
+        for enhanced in [false, true] {
+            let data = search_payload(enhanced, &format!(r#""extension":{{"label":{secret}}}"#));
+            let response = bearer_search(secret, enhanced, FOLDERS, data).await;
+            assert_eq!(response.status(), 502, "{secret} {enhanced}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn xml_fallback_preserves_legal_whitespace_between_entities() {
+    let xml = |text: &str| {
+        format!(
+            r#"<subsonic-response status="ok"><searchResult3><song><label>{text}</label></song></searchResult3></subsonic-response>"#
+        )
+    };
+    for (separator, expected) in [
+        ("\n", "x\ny"),
+        ("\t", "x\ty"),
+        ("\r", "x\ry"),
+        ("\r\n", "x\r\ny"),
+        ("&#10;", "x\ny"),
+        ("&#9;", "x\ty"),
+        ("&#13;", "x\ry"),
+    ] {
+        let data = xml(&format!("&#120;{separator}&#121;"));
+        let root = decode(data.as_bytes()).unwrap();
+        let result = root["searchResult3"].object().unwrap();
+        let song = array(result, "song").unwrap()[0].object().unwrap();
+        assert_eq!(
+            song["label"].object().unwrap()["#text"].string(),
+            Some(expected)
+        );
+        let response = bearer_search("blue", false, FOLDERS, data.clone()).await;
+        assert_eq!(response.status(), 200, "{separator:?}");
+        assert_eq!(body(response).await, data);
+    }
+    for text in ["&#120; &#98;lue", "&#120;&#11;y", "&#120;&#144;y"] {
+        let response = bearer_search("blue", false, FOLDERS, xml(text)).await;
+        assert_eq!(response.status(), 502, "{text}");
+    }
+}

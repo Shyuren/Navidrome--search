@@ -74,53 +74,49 @@ pub fn render(
     result
 }
 
-pub(super) struct RowSecrets {
-    pub values: Vec<String>,
-    pub auth_len: usize,
-}
-impl RowSecrets {
-    pub fn new(headers: &HeaderMap) -> Self {
-        let mut values = vec![];
-        for key in ["authorization", "x-nd-authorization"] {
-            for value in headers.get_all(key) {
-                let Ok(value) = value.to_str() else { continue };
-                let value = value.trim();
-                let token = value
-                    .split_once(char::is_whitespace)
-                    .map_or(value, |(_, v)| v.trim());
-                if !token.is_empty() {
-                    values.push(token.to_owned());
-                }
+pub fn secrets(headers: &HeaderMap) -> Vec<String> {
+    let mut values = vec![];
+    for key in ["authorization", "x-nd-authorization"] {
+        for value in headers.get_all(key) {
+            let Ok(value) = value.to_str() else { continue };
+            let value = value.trim();
+            let token = value
+                .split_once(char::is_whitespace)
+                .map_or(value, |(_, v)| v.trim());
+            if !token.is_empty() {
+                values.push(token.to_owned());
             }
         }
-        let auth_len = values.len();
-        for cookie in headers.get_all(COOKIE) {
-            let Ok(cookie) = cookie.to_str() else {
-                continue;
-            };
-            values.extend(
-                cookie
-                    .split(';')
-                    .filter_map(|v| v.split_once('=').map(|(_, v)| v.trim()))
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned),
-            );
-        }
-        Self { values, auth_len }
     }
-}
-pub fn secrets(headers: &HeaderMap) -> Vec<String> {
-    RowSecrets::new(headers).values
+    // Short cookie flags commonly coincide with IDs. Explicit authorization
+    // tokens above must still be protected regardless of length.
+    for cookie in headers.get_all(COOKIE) {
+        let Ok(cookie) = cookie.to_str() else {
+            continue;
+        };
+        values.extend(
+            cookie
+                .split(';')
+                .filter_map(|v| v.split_once('=').map(|(_, v)| v.trim()))
+                .filter(|v| v.len() >= 3)
+                .map(str::to_owned),
+        );
+    }
+    values
 }
 
 // Drop every occurrence of a tainted header, including opaque byte values
 // that cannot be checked as text. Check encoding before removing anything.
-fn filter_headers(headers: &mut HeaderMap, secrets: &[String]) {
+pub(crate) fn filter_headers(headers: &mut HeaderMap, secrets: &[String]) {
+    // HeaderName is already ASCII-lowercased by http. Keep values case sensitive.
+    let folded: Vec<_> = secrets.iter().map(|s| s.to_ascii_lowercase()).collect();
     let remove: Vec<_> = headers
         .iter()
         .filter_map(
             |(name, value)| match std::str::from_utf8(value.as_bytes()) {
-                Ok(text) if !super::echo(text, secrets) => None,
+                Ok(text) if !super::echo(name.as_str(), &folded) && !super::echo(text, secrets) => {
+                    None
+                }
                 _ => Some(name.clone()),
             },
         )

@@ -267,6 +267,16 @@ fn repeated(parent: &str, k: &str) -> bool {
         _ => false,
     }
 }
+pub(super) fn xml_metadata(text: &str) -> bool {
+    // The shared metadata validator rejects all controls. Map only XML 1.0
+    // whitespace to spaces for that check and retain the original for echo checks.
+    if text.contains(['\t', '\n', '\r']) {
+        crate::native::metadata(&text.replace(['\t', '\n', '\r'], " "))
+    } else {
+        crate::native::metadata(text)
+    }
+}
+
 fn xml(raw: &str) -> Option<Obj> {
     let mut r = Reader::from_str(raw);
     r.config_mut().expand_empty_elements = true;
@@ -315,7 +325,7 @@ fn xml(raw: &str) -> Option<Obj> {
                     let v = if k == "musicFolderId" && m.is_empty() {
                         V::Str(t)
                     } else {
-                        if !crate::native::metadata(&t) {
+                        if !xml_metadata(&t) {
                             return None;
                         }
                         // Keep mixed content alongside attributes and children for fallback scanning.
@@ -343,7 +353,7 @@ fn xml(raw: &str) -> Option<Obj> {
                 let t = e.decode().ok()?;
                 if let Some((_, _, text)) = stack.last_mut() {
                     text.push_str(&t);
-                } else if !t.trim().is_empty() {
+                } else if !t.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
                     return None;
                 }
             }

@@ -251,7 +251,10 @@ async fn dispatch(
     } else {
         None
     };
-    match search {
+    // Unsupported parameters and passthrough mode skip the search hook.
+    let native_secrets =
+        native(path.trim_end_matches('/')).map(|_| crate::native::secrets(request.headers()));
+    let mut response = match search {
         Some(search) => timeout_at(search.deadline, hook.handle(search, request, pool))
             .await
             .unwrap_or_else(|_| {
@@ -261,5 +264,9 @@ async fn dispatch(
                 failure(502)
             }),
         None => pool.forward(request).await,
+    };
+    if let Some(secrets) = native_secrets {
+        crate::native::filter_headers(response.headers_mut(), &secrets);
     }
+    response
 }

@@ -1,9 +1,8 @@
 use super::{
     json::{Object, Value},
     spec::valid_id,
-    NativeSpec,
+    Event, NativeSpec,
 };
-use super::{transport::RowSecrets, Event};
 use search_runtime::{
     knowledge::aliases::safe, Accepted, EntityRef, Hit, Kind, RankedSet, ReadStamp,
 };
@@ -162,20 +161,6 @@ pub(crate) fn number_echo(raw: &str, secrets: &[String]) -> bool {
             )
 }
 
-impl RowSecrets {
-    fn field_echo(&self, key: &str, value: &Value) -> bool {
-        // A one-digit cookie flag can coincide with a catalog library ID.
-        // Limit this exception to numeric scope fields of hydrated rows.
-        let secrets =
-            if LIBRARY_FIELDS.contains(&key) && matches!(value, Value::Number(n) if n.len() == 1) {
-                &self.values[..self.auth_len]
-            } else {
-                &self.values
-            };
-        echo(key, &self.values) || echoes(value, secrets)
-    }
-}
-
 fn row_echoes(row: &Object, secrets: &[String]) -> bool {
     row.iter()
         .any(|(k, v)| echo(k, secrets) || echoes(v, secrets))
@@ -185,9 +170,10 @@ pub fn echoes(value: &Value, secrets: &[String]) -> bool {
     match value {
         Value::Text(t) => echo(t, secrets),
         Value::Number(n) => number_echo(n, secrets),
+        Value::Bool(b) => echo(if *b { "true" } else { "false" }, secrets),
         Value::Object(m) => row_echoes(m, secrets),
         Value::Array(a) => a.iter().any(|v| echoes(v, secrets)),
-        _ => false,
+        Value::Null => false,
     }
 }
 #[derive(Clone, Copy)]
@@ -271,7 +257,7 @@ impl PublicScope {
         }
     }
 
-    pub(super) fn safe_reread(self, row: &Object, unchanged: bool, secrets: &RowSecrets) -> bool {
+    pub(super) fn safe_reread(self, row: &Object, unchanged: bool, secrets: &[String]) -> bool {
         row.iter().all(|(key, value)| {
             // Only the projected display of an unchanged approved private title
             // can be emitted. Its raw credential marker is never rendered.
@@ -280,11 +266,9 @@ impl PublicScope {
                 && key == "title"
                 && value.text().is_some_and(private);
             self.allows(key, value.text())
-                && if approved_title {
-                    !echo(key, &secrets.values)
-                } else {
-                    !secrets.field_echo(key, value) && self.field(key).validate(value, !unchanged)
-                }
+                && !echo(key, secrets)
+                && (approved_title
+                    || !echoes(value, secrets) && self.field(key).validate(value, !unchanged))
         })
     }
 }
@@ -613,7 +597,7 @@ impl Verified {
         rows: &[Object],
         source: &impl super::Backend,
         stage: &mut super::Event,
-        secrets: &RowSecrets,
+        secrets: &[String],
     ) -> Option<Self> {
         let mut accepted = vec![];
         let mut refs = HashSet::new();
@@ -664,7 +648,7 @@ impl Verified {
                     detail.record();
                     None
                 })?;
-            if clean.iter().any(|(k, v)| secrets.field_echo(k, v)) {
+            if row_echoes(&clean, secrets) {
                 Event::native_503_projection_optional_text.record();
                 return None;
             }

@@ -819,3 +819,66 @@ async fn oversized_second_read_cannot_trigger_text_fallback() {
     assert_eq!(log.len(), 2);
     assert_eq!(log[0].0, log[1].0);
 }
+
+#[tokio::test]
+async fn native_response_headers_filter_names_and_values_with_or_without_hook() {
+    let mut leaked = vec![];
+    for query in ["q=test&unused=1", DEEP] {
+        let h = fixture(1).await;
+        let mut upstream = reply(200, "[]");
+        for (name, value) in [
+            ("x-fixture", "shade blue"),
+            ("x-fixture-blue", "ordinary"),
+            ("x-ordinary", "ordinary"),
+        ] {
+            upstream.headers_mut().insert(name, value.parse().unwrap());
+        }
+        h.push(upstream);
+        let response = bearer_song(&h, query, "blue").await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-ordinary"], "ordinary");
+        for name in ["x-fixture", "x-fixture-blue"] {
+            if response.headers().contains_key(name) {
+                leaked.push((query, name));
+            }
+        }
+        assert_eq!(body(response).await, "[]");
+        assert_eq!(h.seen.lock().unwrap().len(), 1);
+    }
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+#[tokio::test]
+async fn native_boolean_echo_stops_fallback_and_both_hydration_reads() {
+    for secret in ["true", "false"] {
+        for (query, reads) in [(DEEP, 1), ("q=test", 1), ("q=test", 2)] {
+            let h = fixture(1).await;
+            if reads == 2 {
+                h.push(reply(200, rows("title", 1)));
+            }
+            let data = format!(
+                r#"[{{"id":"a","title":"test","libraryId":1,"extension":{{"label":{secret}}}}}]"#
+            );
+            h.push(reply(200, data));
+            h.push(reply(200, "[]"));
+            let response = bearer_song(&h, query, secret).await;
+            assert_eq!(response.status(), 503, "{query} {reads} {secret}");
+            assert_eq!(h.seen.lock().unwrap().len(), reads);
+        }
+    }
+}
+
+#[tokio::test]
+async fn short_cookie_flag_allows_deep_page_library_id() {
+    let h = fixture(1).await;
+    let data = r#"[{"id":"a","title":"test","libraryId":1}]"#;
+    h.push(reply(200, data));
+    let response = h.run(SONG, DEEP).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(body(response).await, data);
+    assert_eq!(h.seen.lock().unwrap()[0].1["cookie"], "caller=1");
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cookie", "caller=12; session=123".parse().unwrap());
+    assert_eq!(transport::secrets(&headers), ["123"]);
+}

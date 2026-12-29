@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
-pub(crate) use transport::secrets;
+pub(crate) use transport::{filter_headers, secrets};
 use transport::{render, Caller};
 pub use verify::Approval;
 pub(crate) use verify::{echo, metadata, number_echo, PublicScope};
@@ -280,7 +280,7 @@ impl<Source: Backend> NativeHook<Source> {
             let source = self.source.clone();
             let rank_control = budget.clone();
             let outer = caller.end.into_std();
-            let secrets = transport::RowSecrets::new(caller.headers);
+            let secrets = transport::secrets(caller.headers);
             let request = spec.clone();
             let (initial, verified, ranked, upstream, refs, secrets) = self
                 .work(move || {

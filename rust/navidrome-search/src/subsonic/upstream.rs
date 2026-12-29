@@ -240,11 +240,7 @@ impl Caller {
         }
         let b = self.bytes(r).await?;
         let m = decode(&b).ok_or(Unsafe)?;
-        require(
-            metadata(&m)?
-                .values()
-                .all(|v| v.string().is_none_or(|x| !self.echo(x))),
-        )?;
+        require(metadata(&m)?.values().all(|v| self.safe_fallback(v)))?;
         match m.get("status").and_then(V::string) {
             Some("ok") if !m.contains_key("error") => Ok(m),
             Some("failed") => {
@@ -430,7 +426,12 @@ impl Caller {
         let m = self.frame(b.resolve(peer, form).await).await?;
         batch_rows(&m, scope, plan)
     }
-    fn inspect(&self, v: &V, scope: crate::native::PublicScope) -> Result<(), Metric> {
+    fn inspect(
+        &self,
+        v: &V,
+        scope: crate::native::PublicScope,
+        valid_text: fn(&str) -> bool,
+    ) -> Result<(), Metric> {
         if matches!(scope, crate::native::PublicScope::Songs)
             && !matches!(v, V::Array(items) if items.iter().all(|item| item.object().is_some()))
         {
@@ -444,15 +445,23 @@ impl Caller {
                 if self.echo(k) {
                     return Err(Metric::subsonic_502_fallback_echo);
                 }
-                self.inspect(v, scope.field(k))
+                self.inspect(v, scope.field(k), valid_text)
             }),
-            V::Array(a) => a.iter().try_for_each(|v| self.inspect(v, scope.item())),
-            V::Str(x) if !crate::native::metadata(x) => Err(Metric::subsonic_502_fallback_value),
-            V::Atom(n)
-                if !matches!(n.as_str(), "true" | "false" | "null")
-                    && crate::native::number_echo(n, &self.secrets) =>
-            {
-                Err(Metric::subsonic_502_fallback_echo)
+            V::Array(a) => a
+                .iter()
+                .try_for_each(|v| self.inspect(v, scope.item(), valid_text)),
+            V::Str(x) if !valid_text(x) => Err(Metric::subsonic_502_fallback_value),
+            V::Atom(raw) => {
+                let echoed = match raw.as_str() {
+                    "null" => false,
+                    "true" | "false" => self.echo(raw),
+                    _ => crate::native::number_echo(raw, &self.secrets),
+                };
+                if echoed {
+                    Err(Metric::subsonic_502_fallback_echo)
+                } else {
+                    Ok(())
+                }
             }
             V::Str(x) if self.echo(x) => Err(Metric::subsonic_502_fallback_echo),
             _ => Ok(()),
@@ -477,13 +486,21 @@ impl Caller {
                         }
                     }
                 }
-                _ => require(self.inspect(value, scope.field(key)).is_ok())?,
+                _ => require(
+                    self.inspect(value, scope.field(key), crate::native::metadata)
+                        .is_ok(),
+                )?,
             }
         }
         Ok(())
     }
     pub(super) fn safe_fallback(&self, v: &V) -> bool {
-        self.inspect(v, crate::native::PublicScope::Other).is_ok()
+        self.inspect(
+            v,
+            crate::native::PublicScope::Other,
+            crate::native::metadata,
+        )
+        .is_ok()
     }
     pub async fn fallback(&self, r: Request) -> Response {
         let r = self.pool.search(r, self.deadline).await;
@@ -517,7 +534,14 @@ impl Caller {
         if !envelope {
             return reject(Metric::subsonic_502_fallback_envelope);
         }
-        if let Err(reason) = self.inspect(&V::Obj(m), crate::native::PublicScope::Envelope) {
+        let valid_text = if bytes.trim_ascii_start().starts_with(b"<") {
+            xml_metadata
+        } else {
+            crate::native::metadata
+        };
+        if let Err(reason) =
+            self.inspect(&V::Obj(m), crate::native::PublicScope::Envelope, valid_text)
+        {
             return reject(reason);
         }
         wire(self.json, 200, bytes)
