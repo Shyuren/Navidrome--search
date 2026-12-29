@@ -2084,6 +2084,19 @@ impl Catalog {
         if !removed.is_empty() {
             self.commit(&mut s, m)?
         }
+        // A retired SQLite connection would keep the unlinked database allocated.
+        // Keep hooks for all remaining generations (including pinned readers).
+        let selected = self
+            .hook
+            .lock()
+            .map_err(bad)?
+            .as_ref()
+            .map(|h| h.identity());
+        self.snapshots.lock().map_err(bad)?.retain(|hook| {
+            let identity = hook.identity();
+            selected.as_ref() == Some(&identity)
+                || s.m.gens.values().any(|g| g.kb.as_ref() == Some(&identity))
+        });
         for t in removed {
             use std::os::unix::fs::DirBuilderExt;
             let quarantine = self.root.join(nonce()?);

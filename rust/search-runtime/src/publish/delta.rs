@@ -363,7 +363,8 @@ impl PublishAuthority {
             for path in [
                 b.bindings(),
                 b.path.join("CURRENT"),
-                b.path.join(&b.manifest.kb_sha256).join("work_kb.db"),
+                b.snapshot_root().join("CURRENT"),
+                b.public(),
             ] {
                 collect(&path, &mut files)?;
             }

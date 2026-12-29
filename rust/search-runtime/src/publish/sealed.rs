@@ -250,6 +250,7 @@ impl SealedBindings {
         let bundle = Bundle {
             path,
             manifest,
+            shared: false,
             sealed: Some(Files { bindings, marks }),
         };
         bundle.recheck()?;
@@ -313,8 +314,10 @@ impl Bundle {
         }
         Ok(())
     }
-    fn public(&self) -> PathBuf {
-        self.path.join(&self.manifest.kb_sha256).join("work_kb.db")
+    pub(super) fn public(&self) -> PathBuf {
+        self.snapshot_root()
+            .join(&self.manifest.kb_sha256)
+            .join("work_kb.db")
     }
     pub(super) fn bindings(&self) -> PathBuf {
         self.sealed.as_ref().map_or_else(

@@ -109,6 +109,13 @@ pub struct BindingRow {
     pub instance: String,
     pub edges: Vec<BindingEdge>,
 }
+// Offline imports use the source or song id. Live API/WAL documents use
+// the deterministic entity instance, which must survive companion round trips.
+fn valid_instance(source: &str, library: &str, song: &str, instance: &str) -> bool {
+    instance == source
+        || instance == song
+        || instance == format!("{:x}", Sha256::digest(format!("Song/{library}/{song}")))
+}
 impl BindingRow {
     /// Verify private slot identity against the same versioned entity dictionary.
     pub fn from_projection_checked(
@@ -416,6 +423,22 @@ fn build_segment(
         rows.iter().try_for_each(visit)
     })
 }
+fn entity_kinds(aliases: &[Alias]) -> Result<BTreeMap<String, String>, Error> {
+    let mut entity_kinds: BTreeMap<String, String> = BTreeMap::new();
+    for alias in aliases {
+        if let Some(previous) = entity_kinds.insert(alias.entity_id.clone(), alias.kind.clone()) {
+            if previous != alias.kind {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    Ok(entity_kinds)
+}
+pub(crate) fn validate_dictionary(aliases: &[Alias], series: &[SeriesEdge]) -> Result<(), Error> {
+    families(aliases, series)?;
+    entity_kinds(aliases)?;
+    Ok(())
+}
 pub(crate) fn build_stream(
     path: &Path,
     identity: &Identity,
@@ -446,19 +469,12 @@ pub(crate) fn build_stream(
     let mut next_ord = 0u32;
     let mut touch = sql(db.prepare("INSERT OR IGNORE INTO touched VALUES(?)"))?;
     let mut post = sql(db.prepare("INSERT INTO postings VALUES(?,?,?,?,?,?)"))?;
-    let mut entity_kinds: BTreeMap<String, String> = BTreeMap::new();
-    for alias in aliases {
-        if let Some(previous) = entity_kinds.insert(alias.entity_id.clone(), alias.kind.clone()) {
-            if previous != alias.kind {
-                return Err(Error::Invalid);
-            }
-        }
-    }
+    let entity_kinds = entity_kinds(aliases)?;
     stream(&mut |row| {
         if row.edges.is_empty() && !delta {
             return Ok(());
         }
-        if (row.instance != identity.instance && row.instance != row.key.id)
+        if !valid_instance(&identity.instance, &row.library, &row.key.id, &row.instance)
             || row.key.kind != Kind::Song
             || row.key.id.is_empty()
             || row.library.is_empty()

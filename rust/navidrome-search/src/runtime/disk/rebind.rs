@@ -16,15 +16,12 @@ use std::{
 
 pub(super) struct Rebind {
     root: PathBuf,
-    snapshot: PathBuf,
+    pub snapshot: PathBuf,
+    collected: Option<u64>,
+    rejected: Option<String>,
+    pinned: Option<String>,
     complete: Option<Identity>,
-    versions: Option<SnapshotVersions>,
-}
-struct SnapshotVersions {
-    digest: String,
-    version: String,
-    rules: String,
-    norm: String,
+    versions: Option<bundle::SnapshotVersions>,
 }
 pub(super) struct Ready {
     pub shard: Shard,
@@ -35,6 +32,10 @@ pub(super) struct Ready {
     norm: String,
 }
 impl Ready {
+    pub fn acknowledge(&self) -> bundle::Result<()> {
+        clear_job(&self.candidates.parent().ok_or(Error::Invalid)?.join("JOB"))?;
+        self.queue.acknowledge(&self.shard.envelope.task_digest)
+    }
     pub fn verifier(&self) -> CandidateVerifier<'_> {
         CandidateVerifier {
             root: &self.candidates,
@@ -47,48 +48,151 @@ impl Ready {
     }
 }
 impl Rebind {
-    pub fn new(root: PathBuf, snapshot: PathBuf) -> Self {
+    pub fn new(root: PathBuf, snapshot: PathBuf, pinned: Option<String>) -> Self {
         Self {
             root,
             snapshot,
+            pinned,
+            collected: None,
+            rejected: None,
             complete: None,
             versions: None,
         }
+    }
+    pub fn validate(
+        &mut self,
+        writer: &PublishAuthority,
+    ) -> bundle::Result<Option<(ReadStamp, Option<PathBuf>)>> {
+        let active = writer.active().map_err(|_| Error::Invalid)?;
+        let bound = active
+            .as_ref()
+            .is_some_and(|a| a.stamp.kb_version != "none");
+        if !self.snapshot.join("CURRENT").try_exists()? && !bound && self.pinned.is_none() {
+            return Ok(None);
+        }
+        let (digest, version) = bundle::current_snapshot(&self.snapshot)?;
+        if self.pinned.as_ref().is_some_and(|pin| pin != &version) {
+            return Err(Error::Invalid);
+        }
+        if self
+            .versions
+            .as_ref()
+            .is_none_or(|cached| !cached.current(&digest, &version))
+        {
+            self.versions = Some(bundle::SnapshotVersions::load(
+                &self.snapshot,
+                &digest,
+                &version,
+            )?);
+        }
+        let versions = self.versions.as_ref().ok_or(Error::Invalid)?;
+        let Some(active) = active else {
+            return Ok(None);
+        };
+        let stamp = active.stamp;
+        let base = match writer.current_bindings().map_err(|_| Error::Invalid)? {
+            Some((manifest, path))
+                if manifest.kb_version == version
+                    && stamp.kb_version == version
+                    && stamp.bindings_digest == manifest.bindings_sha256
+                    && stamp.alias_version == digest
+                    && manifest.alias_version == digest
+                    && manifest.kb_sha256 == digest
+                    && manifest.rules_version == versions.rules
+                    && manifest.norm_version == versions.norm
+                    && manifest.source_instance == stamp.source_instance
+                    && manifest.owner_fingerprint == stamp.owner_fingerprint
+                    && path
+                        == self
+                            .root
+                            .join("candidates")
+                            .join(&manifest.task_digest)
+                            .join("bindings.db") =>
+            {
+                Some(path)
+            }
+            None if !bound => None,
+            _ => return Err(Error::Invalid),
+        };
+        Ok(Some((stamp, base)))
+    }
+    pub fn reject(&mut self, id: &str) -> bundle::Result<()> {
+        self.rejected = Some(id.to_owned());
+        clear_job(&self.root.join("JOB"))?;
+        write_marker(&self.root, "REJECTED", id)
+    }
+    pub fn collect(&mut self, writer: &mut PublishAuthority) -> bundle::Result<()> {
+        let Some((stamp, Some(base))) = self.validate(writer)? else {
+            return Ok(());
+        };
+        if self.collected == Some(stamp.physical_revision.0) {
+            return Ok(());
+        }
+        let candidates = self.root.join("candidates");
+        if candidates.canonicalize()? != candidates || self.snapshot.starts_with(&candidates) {
+            return Err(Error::Invalid);
+        }
+        let directory = File::open(&candidates)?;
+        directory.try_lock().map_err(|_| Error::QueueBusy)?;
+        let queue = TaskQueue::open(&self.root.join("tasks"))?;
+        let queue_lock = File::open(self.root.join("tasks"))?;
+        queue_lock.try_lock().map_err(|_| Error::QueueBusy)?;
+        let pending = queue.pending()?;
+        let pending_bases = pending
+            .iter()
+            .map(|id| Ok(queue.load(id)?.envelope.identity.base_bindings_sha256))
+            .collect::<bundle::Result<Vec<_>>>()?;
+        let job = self.root.join("JOB");
+        let descriptor = if job.try_exists()? {
+            fs::read_to_string(job)?
+        } else {
+            String::new()
+        };
+        writer
+            .collect_rebind(self.collected.unwrap_or(0), |manifest, path| {
+                let id = &manifest.task_digest;
+                if id.len() != 64
+                    || !id.bytes().all(|c| c.is_ascii_hexdigit())
+                    || path != candidates.join(id)
+                    || base.starts_with(path)
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if pending.contains(id)
+                    || pending_bases.contains(&manifest.bindings_sha256)
+                    || descriptor.contains(id)
+                {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                if !path.try_exists()? {
+                    return Ok(());
+                }
+                if path.canonicalize()? != path || !path.symlink_metadata()?.is_dir() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                fs::remove_dir_all(path)
+            })
+            .map_err(|_| Error::Invalid)?;
+        directory.sync_all()?;
+        self.collected = Some(stamp.physical_revision.0);
+        Ok(())
     }
     pub fn prepare(
         &mut self,
         writer: &PublishAuthority,
         cancel: &sync::Cancellation,
     ) -> bundle::Result<Option<Ready>> {
-        let current = self.snapshot.join("CURRENT");
-        if !current.try_exists()? {
-            return Ok(None);
+        let validated = self.validate(writer);
+        if !matches!(validated, Ok(Some(_)))
+            && self.root.canonicalize().is_ok_and(|path| path == self.root)
+        {
+            clear_job(&self.root.join("JOB"))?;
         }
-        let stat = current.symlink_metadata()?;
-        if !stat.is_file() || stat.len() > 1024 || current.canonicalize()? != current {
-            return Err(Error::Invalid);
-        }
-        let pointer: serde_json::Value = serde_json::from_slice(&fs::read(current)?)?;
-        let object = pointer
-            .as_object()
-            .filter(|o| o.len() == 2)
-            .ok_or(Error::Invalid)?;
-        let digest = object
-            .get("sha256")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| {
-                s.len() == 64
-                    && s.bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            })
-            .ok_or(Error::Invalid)?;
-        let version = object
-            .get("kb_version")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(Error::Invalid)?;
-        let Some(active) = writer.active().map_err(|_| Error::Invalid)? else {
+        let Some((stamp, previous)) = validated? else {
             return Ok(None);
         };
+        let versions = self.versions.as_ref().ok_or(Error::Invalid)?;
+        let (digest, version) = (versions.digest.as_str(), versions.version.as_str());
         if !self.root.try_exists()? {
             DirBuilder::new().mode(0o700).create(&self.root)?;
         }
@@ -99,50 +203,23 @@ impl Rebind {
         let queue = TaskQueue::open(&self.root.join("tasks"))?;
         let candidates = self.root.join("candidates");
         let job = self.root.join("JOB");
-        if self
-            .versions
-            .as_ref()
-            .is_none_or(|cached| cached.digest != digest || cached.version != version)
-        {
-            let (rules, norm) = bundle::snapshot_versions(&self.snapshot, digest, version)?;
-            self.versions = Some(SnapshotVersions {
-                digest: digest.into(),
-                version: version.into(),
-                rules,
-                norm,
-            });
-        }
-        let versions = self.versions.as_ref().ok_or(Error::Invalid)?;
         let (rules, norm) = (versions.rules.clone(), versions.norm.clone());
-        let (base, base_hash) = match writer.current_bindings().map_err(|_| Error::Invalid)? {
-            Some((manifest, path)) => {
-                if (manifest.kb_version.as_str(), manifest.kb_sha256.as_str()) != (version, digest)
-                {
+        let (base, base_hash) = if let Some(path) = previous {
+            (path, stamp.bindings_digest.clone())
+        } else {
+            let base = self.root.join("empty.db");
+            if !base.try_exists()? {
+                empty_db(&base)?;
+            }
+            let digest = match bundle::empty_bindings(&base) {
+                Ok(digest) => digest,
+                Err(error) => {
                     clear_job(&job)?;
-                    return Ok(None);
+                    return Err(error);
                 }
-                if path != candidates.join(&manifest.task_digest).join("bindings.db") {
-                    return Err(Error::Invalid);
-                }
-                (path, manifest.bindings_sha256)
-            }
-            None => {
-                let base = self.root.join("empty.db");
-                if !base.try_exists()? {
-                    empty_db(&base)?;
-                }
-                if !base.symlink_metadata()?.is_file() {
-                    return Err(Error::Invalid);
-                }
-                let stat = base.metadata()?;
-                if stat.len() > 64 * 1024 {
-                    return Err(Error::Invalid);
-                }
-                let digest = hash(&fs::read(&base)?);
-                (base, digest)
-            }
+            };
+            (base, digest)
         };
-        let stamp = active.stamp;
         let identity = Identity {
             source_key: stamp.source_key,
             source_instance: stamp.source_instance,
@@ -185,6 +262,12 @@ impl Rebind {
             queue.enqueue(identity, tasks)?
         };
         let id = &shard.envelope.task_digest;
+        if self.rejected.as_ref() == Some(id)
+            || fs::read_to_string(self.root.join("REJECTED")).ok().as_ref() == Some(id)
+        {
+            clear_job(&job)?;
+            return Ok(None);
+        }
         let relative = base
             .strip_prefix(&self.root)
             .map_err(|_| Error::Invalid)?
@@ -196,17 +279,7 @@ impl Rebind {
 "
         );
         if fs::read_to_string(&job).ok().as_deref() != Some(descriptor.as_str()) {
-            let temp = self.root.join(".JOB.new");
-            clear_job(&temp)?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            file.write_all(descriptor.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(temp, job)?;
-            File::open(&self.root)?.sync_all()?;
+            write_marker(&self.root, "JOB", &descriptor)?;
         }
         if !candidates.join(id).try_exists()? {
             return Ok(None);
@@ -219,11 +292,22 @@ impl Rebind {
             rules,
             norm,
         };
-        ready
-            .verifier()
-            .verify(&ready.shard.envelope.task_digest, &ready.shard)?;
         Ok(Some(ready))
     }
+}
+fn write_marker(root: &Path, name: &str, value: &str) -> bundle::Result<()> {
+    let temp = root.join(format!(".{name}.new"));
+    clear_job(&temp)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(temp, root.join(name))?;
+    File::open(root)?.sync_all()?;
+    Ok(())
 }
 fn clear_job(path: &Path) -> bundle::Result<()> {
     match fs::remove_file(path) {

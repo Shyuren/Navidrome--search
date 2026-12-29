@@ -104,25 +104,74 @@ fn snapshot(path: &Path, expected: &str) -> Result<Connection> {
         .ok_or(Error::Database)?;
     Ok(db)
 }
+pub struct SnapshotVersions {
+    pub digest: String,
+    pub version: String,
+    pub rules: String,
+    pub norm: String,
+    files: Files,
+}
+impl SnapshotVersions {
+    pub fn current(&self, digest: &str, version: &str) -> bool {
+        self.digest == digest && self.version == version && self.files.check().is_ok()
+    }
+    pub fn load(root: &Path, digest: &str, version: &str) -> Result<Self> {
+        require(hex(digest))?;
+        let mut files = Files(Vec::new());
+        let directory = files.track(root.join(digest), true)?;
+        let file = files.track(directory.join("work_kb.db"), false)?;
+        let kb = snapshot(&file, digest)?;
+        let [schema, rules, legacy]: [String; 3] =
+            serde_json::from_str(include_str!("../aliases/versions.json"))?;
+        let meta =
+            |key: &str| projection::scalar(&kb, "SELECT value FROM meta WHERE key=?", &[key]);
+        let norm = meta("norm_version")?;
+        require(
+            meta("kb_version")? == version
+                && meta("schema")? == schema
+                && meta("rules_version")? == rules
+                && crate::knowledge::aliases::supported_normalizer(&norm, &legacy),
+        )?;
+        files.check()?;
+        Ok(Self {
+            digest: digest.into(),
+            version: version.into(),
+            rules,
+            norm,
+            files,
+        })
+    }
+}
+
 /// Read accepted versions from a sealed, checksum-verified public snapshot.
 pub fn snapshot_versions(root: &Path, digest: &str, version: &str) -> Result<(String, String)> {
-    require(hex(digest))?;
-    let mut files = Files(Vec::new());
-    let directory = files.track(root.join(digest), true)?;
-    let file = files.track(directory.join("work_kb.db"), false)?;
-    let kb = snapshot(&file, digest)?;
-    let [schema, rules, legacy]: [String; 3] =
-        serde_json::from_str(include_str!("../aliases/versions.json"))?;
-    let meta = |key: &str| projection::scalar(&kb, "SELECT value FROM meta WHERE key=?", &[key]);
-    let norm = meta("norm_version")?;
+    let snapshot = SnapshotVersions::load(root, digest, version)?;
+    Ok((snapshot.rules, snapshot.norm))
+}
+
+pub fn current_snapshot(root: &Path) -> Result<(String, String)> {
+    let path = root.join("CURRENT");
+    let before = stamp(&path)?;
+    require(path.is_file() && path.metadata()?.len() <= 1024)?;
+    let pointer: Current = serde_json::from_slice(&fs::read(&path)?)?;
+    require(stamp(&path)? == before && hex(&pointer.sha256) && hex(&pointer.kb_version))?;
+    Ok((pointer.sha256, pointer.kb_version))
+}
+
+/// No previous publication authenticates any rows in the bootstrap database.
+pub fn empty_bindings(path: &Path) -> Result<String> {
+    let before = stamp(path)?;
+    require(path.is_file() && path.metadata()?.len() <= 64 * 1024)?;
+    let digest = sha(fs::read(path)?);
+    let db = snapshot(path, &digest)?;
+    let extra = "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view')
+                    OR (type='table' AND name <> 'binding')";
     require(
-        meta("kb_version")? == version
-            && meta("schema")? == schema
-            && meta("rules_version")? == rules
-            && crate::knowledge::aliases::supported_normalizer(&norm, &legacy),
+        projection::scalar(&db, extra, &[])? == "0"
+            && projection::scalar(&db, "SELECT count(*) FROM binding", &[])? == "0"
+            && stamp(path)? == before,
     )?;
-    files.check()?;
-    Ok((rules, norm))
+    Ok(digest)
 }
 
 fn metadata(path: &Path) -> Result<Vec<u8>> {
@@ -156,6 +205,8 @@ impl AlbumProof {
 pub struct Verified {
     pub manifest: BundleManifest,
     pub receipt: BindingReceipt,
+    pub(crate) base_has_rows: bool,
+    pub(crate) shared: bool,
     original: Shard,
     files: Files,
 }
@@ -206,11 +257,26 @@ impl CandidateVerifier<'_> {
                     && ids.insert(&entry.task_id),
             )?;
         }
-        let public = files.track(root.join(&manifest.kb_sha256), true)?;
+        // Legacy bundles embedded their public snapshot. New ones share a sealed
+        // sibling selected solely by the authenticated digest, never a supplied path.
+        let shared = !root.join(&manifest.kb_sha256).try_exists()?;
+        let snapshot_root = if shared {
+            let path = files.track(self.root.join(".public").join(&manifest.kb_sha256), true)?;
+            let pointer = files.track(path.join("CURRENT"), false)?;
+            require(metadata(&pointer)? == metadata(&root.join("CURRENT"))?)?;
+            path
+        } else {
+            root.clone()
+        };
+        let public = files.track(snapshot_root.join(&manifest.kb_sha256), true)?;
         let kb_path = files.track(public.join("work_kb.db"), false)?;
         let private = files.track(root.join("bindings.db"), false)?;
         files.check_directory(&root)?;
         files.check_directory(&public)?;
+        if shared {
+            files.check_directory(&snapshot_root)?;
+            require(kb_path.metadata()?.permissions().readonly())?;
+        }
         require(
             receipt.bundle_sha256 == sha(raw)
                 && current.sha256 == manifest.kb_sha256
@@ -229,7 +295,8 @@ impl CandidateVerifier<'_> {
         let identity = &original.envelope.identity;
         let base = files.track(self.base_bindings.into(), false)?;
         let previous = snapshot(&base, &identity.base_bindings_sha256)?;
-        projection::verify(self, &kb, &bindings, &previous, &original, &receipt)?;
+        let base_has_rows =
+            projection::verify(self, &kb, &bindings, &previous, &original, &receipt)?;
         require(
             identity.source_instance == manifest.source_instance
                 && identity.owner_fingerprint == manifest.owner_fingerprint
@@ -246,6 +313,8 @@ impl CandidateVerifier<'_> {
             manifest,
             receipt,
             original,
+            base_has_rows,
+            shared,
             files,
         };
         verified.recheck(self.queue, live)?;

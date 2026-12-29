@@ -198,7 +198,8 @@ pub(super) fn candidate(reader: &Reader, p: usize) -> Result<Candidate, Error> {
     }
     let instance = reader.string(u32_at(&reader.keys, ord * 12 + 8)?)?;
     let id = reader.string(u32_at(&reader.keys, ord * 12)?)?;
-    if instance != reader.identity.instance && instance != id {
+    let library = reader.string(u32_at(&reader.keys, ord * 12 + 4)?)?;
+    if !super::valid_instance(&reader.identity.instance, &library, &id, &instance) {
         return Err(Error::Corrupt);
     }
     let recording_rid = match &reader.rids {
@@ -216,7 +217,7 @@ pub(super) fn candidate(reader: &Reader, p: usize) -> Result<Candidate, Error> {
             kind: Kind::Song,
             id,
         },
-        library: reader.string(u32_at(&reader.keys, ord * 12 + 4)?)?,
+        library,
         instance,
         entity_id: reader.string(u32_at(&reader.edges, p + 4)?)?,
         code: c,

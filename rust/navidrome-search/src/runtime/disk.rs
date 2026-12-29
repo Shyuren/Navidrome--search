@@ -227,6 +227,8 @@ impl Worker {
         let Some(rebind) = &mut self.rebind else {
             return Ok(false);
         };
+        // Also finish retirement after a restart between durable publish and ACK.
+        let _ = rebind.collect(&mut self.writer);
         let prepared = match rebind.prepare(&self.writer, &self.disk.cancel) {
             Ok(prepared) => prepared,
             Err(_) => {
@@ -240,12 +242,32 @@ impl Worker {
             return Ok(false);
         };
         self.disk.check_running()?;
-        let candidate = self
+        if self
             .writer
-            .stage_rebind(format!("g{}-rebind", time.as_nanos()))?;
-        self.writer
-            .publish_full(candidate, Some((&prepared.verifier(), &prepared.shard)))?;
+            .publish_rebind(
+                format!("g{}-rebind", time.as_nanos()),
+                &prepared.verifier(),
+                &prepared.shard,
+                &rebind.snapshot,
+            )?
+            .is_none()
+        {
+            let id = &prepared.shard.envelope.task_digest;
+            let marked = rebind.reject(id).is_ok();
+            if self.log_level != LogLevel::Off {
+                eprintln!("offline binding candidate {id} rejected (persisted={marked})");
+            }
+            return Ok(false);
+        }
         self.install(self.writer.current_checkpoint()?, false)?;
+        if prepared
+            .acknowledge()
+            .and_then(|_| self.rebind.as_mut().unwrap().collect(&mut self.writer))
+            .is_err()
+            && self.log_level != LogLevel::Off
+        {
+            eprintln!("offline binding cleanup deferred");
+        }
         Ok(true)
     }
     fn install(
@@ -600,11 +622,23 @@ pub(super) fn start(
         upstream.gate = Some(g);
     }
     upstream.progress = Some(Arc::downgrade(&disk));
-    let rebind = config
+    let mut rebind = config
         .rebind
         .as_ref()
         .zip(config.aliases.work_root.as_ref())
-        .map(|(root, snapshot)| rebind::Rebind::new(root.clone(), snapshot.clone()));
+        .map(|(root, snapshot)| {
+            rebind::Rebind::new(
+                root.clone(),
+                snapshot.clone(),
+                config.aliases.kb_version.clone(),
+            )
+        });
+    let validated = rebind
+        .as_mut()
+        .map(|workspace| workspace.validate(&writer))
+        .transpose()
+        .map_err(|_| io::ErrorKind::InvalidData)?
+        .flatten();
     let mut worker = Worker {
         cursor: None,
         log_level: config.log_level,
@@ -627,7 +661,19 @@ pub(super) fn start(
                 .transpose()
                 .map_err(|_| invalid)?
                 .unwrap_or(
-                    mode == "off" || cp.binding.kb_version == "none" || worker.rebind.is_some(),
+                    cp.binding.kb_version == "none"
+                        || (mode == "off"
+                            && config
+                                .aliases
+                                .kb_version
+                                .as_ref()
+                                .is_none_or(|pin| pin == &cp.binding.kb_version))
+                        || validated.is_some_and(|(stamp, base)| {
+                            base.is_some()
+                                && stamp.kb_version == cp.binding.kb_version
+                                && stamp.bindings_digest == cp.binding.bindings_digest
+                                && stamp.alias_version == cp.binding.alias_version
+                        }),
                 )
         {
             return Err(invalid.into());

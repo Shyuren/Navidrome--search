@@ -139,6 +139,10 @@ pub(super) fn verify(
     ))
 }
 impl WorkKbSnapshot {
+    pub fn preflight(&self) -> R<()> {
+        let (aliases, series) = self.dictionary()?;
+        work_kb::validate_dictionary(&aliases, &series).map_err(bad)
+    }
     pub(super) fn dictionary(&self) -> R<(Vec<Alias>, Vec<SeriesEdge>)> {
         node(&self.public, false)?;
         require(file_hash(&self.public)? == self.checksum)?;

@@ -1,4 +1,12 @@
 use super::*;
+use crate::knowledge::bundle::{current_snapshot, Verified};
+
+struct Mounted {
+    bundle: Bundle,
+    proof: Verified,
+    snapshot: Arc<dyn KbSnapshot>,
+}
+
 impl PublishAuthority {
     pub fn stage(
         &self,
@@ -50,6 +58,7 @@ impl PublishAuthority {
         let sealed = self.save_json(&(&cp, &base))?;
         let staged_frozen = base.is_some() && self.rebuild_checkpoint()?.frozen;
         Ok(Candidate {
+            rebind: false,
             cp,
             base,
             sealed,
@@ -72,6 +81,62 @@ impl PublishAuthority {
         }))
     }
 
+    /// Only journal-confirmed paths may be retired. A directory name, timestamp
+    /// or candidate-supplied manifest is insufficient evidence of ownership.
+    pub fn collect_rebind(
+        &mut self,
+        revision: u64,
+        retire: impl Fn(&SnapshotBundle, &Path) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let active = self.active()?.ok_or(Invalid)?;
+        let current = self.current_bindings()?.ok_or(Invalid)?.1;
+        let history = self
+            .control
+            .inspect(|log| log.published_since(revision))??;
+        for generation in history {
+            if generation.stamp.generation == active.stamp.generation {
+                continue;
+            }
+            let source = private(&self.root, &generation)?;
+            let Some(bundle) = source.bundle else {
+                continue;
+            };
+            if bundle.sealed.is_some() || bundle.bindings() == current {
+                continue;
+            }
+            // Preserve the journal, receipt and small private manifest. Only the
+            // superseded rebind owns these full copies, never a generic inventory.
+            let outbox = self.root.join(format!(
+                "outbox-{}",
+                hash(generation.stamp.generation.as_bytes())
+            ));
+            if source.rebind_stage.is_some() && outbox.try_exists()? {
+                ensure(outbox.canonicalize()? == outbox)?;
+                let previous = checked(Outbox::existing(&outbox))?;
+                ensure(checked(previous.pending())?.is_none())?;
+            }
+            retire(&bundle.manifest, &bundle.path)?;
+            if let Some(stage) = source.rebind_stage {
+                for id in [stage, generation.shadow_digest] {
+                    ensure(
+                        id.len() == 64
+                            && id.bytes().all(|b| b.is_ascii_hexdigit())
+                            && id != active.shadow_digest,
+                    )?;
+                    let path = self.root.join(id);
+                    if path.try_exists()? {
+                        fs::remove_file(path)?;
+                    }
+                }
+                if outbox.try_exists()? {
+                    fs::remove_file(outbox)?;
+                }
+            }
+        }
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
     /// A catalog inventory does not invalidate exact projection keys.
     pub fn publish_retaining_bindings(&self, candidate: Candidate) -> Result<Receipt> {
         let bundle = match &candidate.base {
@@ -89,48 +154,124 @@ impl PublishAuthority {
         self.reset_diagnostic();
         self.trace.phase("publish.project", "candidate");
         hit(Cut::Bundle);
-        let verified = if let Some((v, live)) = bundle {
-            let id = &live.envelope.identity;
-            let base = candidate.base.as_ref().ok_or(Invalid)?;
-            let s = &base.stamp;
-            ensure(
-                self.active()?.as_ref() == Some(base)
-                    && id.source_key == s.source_key
-                    && id.base_generation == s.generation
-                    && id.base_logical_revision == s.logical_revision
-                    && id.base_physical_revision == s.physical_revision
-                    && id.base_visible_seq == s.visible_seq
-                    && id.authorization_epoch == s.authorization_epoch
-                    && id.deletion_epoch == s.deletion_epoch
-                    && (s.kb_version == "none" || id.base_bindings_sha256 == s.bindings_digest)
-                    && id.policy_version == candidate.cp.policy_version
-                    && id.source_instance == s.source_instance
-                    && id.owner_fingerprint == s.owner_fingerprint,
-            )?;
-
-            for member in live.tasks.iter().flat_map(|task| task.members()) {
-                let id = Identity::of(&member.doc);
-                let i = checked(candidate.cp.rows.binary_search_by(|r| r.identity.cmp(&id)))?;
-                ensure(candidate.cp.rows[i].public.as_ref() == Some(&member.doc))?;
-            }
-            let task = &live.envelope.task_digest;
-            let verified = checked(v.verify(task, live))?;
-            let bundle = Bundle {
-                sealed: None,
-                manifest: verified.manifest.clone(),
-                path: v.root.join(task).canonicalize()?,
-            };
-            Some((bundle, verified, v.queue, live))
-        } else {
-            None
+        let Some((v, live)) = bundle else {
+            hit(Cut::Checked);
+            return self.full(candidate, None, || Ok(()));
         };
-        hit(Cut::Checked);
-        self.full(candidate, verified.as_ref().map(|v| v.0.clone()), || {
-            if let Some((_, proof, queue, live)) = verified {
-                checked(proof.recheck(queue, live))?;
-            }
-            Ok(())
+        let mounted = self.check_bundle(
+            candidate.base.as_ref().ok_or(Invalid)?,
+            &candidate.cp,
+            v,
+            live,
+        )?;
+        self.commit_bundle(candidate, v, live, mounted, || Ok(()))
+    }
+
+    /// Only a preflight rejection is recoverable. Once catalog staging begins,
+    /// publication errors must still go through the normal recovery fences.
+    pub fn publish_rebind(
+        &mut self,
+        generation: String,
+        v: &CandidateVerifier<'_>,
+        live: &Shard,
+        public: &Path,
+    ) -> Result<Option<Receipt>> {
+        let base = self.active()?.ok_or(Invalid)?;
+        let mut cp = self.checkpoint()?;
+        let Ok(mounted) = self.check_bundle(&base, &cp, v, live) else {
+            return Ok(None);
+        };
+        let check = || {
+            let (digest, version) = checked(current_snapshot(public))?;
+            let id = &live.envelope.identity;
+            ensure(digest == id.kb_sha256 && version == id.kb_version)
+        };
+        if check().is_err() {
+            return Ok(None);
+        }
+        cp.position.generation = generation;
+        let mut candidate = self.seal(cp, Some(base))?;
+        candidate.rebind = true;
+        let receipt = self.commit_bundle(candidate, v, live, mounted, check)?;
+        // GC changes index metadata. Capture the next poll cursor only afterwards.
+        checked(self.catalog.gc())?;
+        Ok(Some(receipt))
+    }
+
+    fn check_bundle(
+        &self,
+        base: &Manifest,
+        cp: &Checkpoint,
+        v: &CandidateVerifier<'_>,
+        live: &Shard,
+    ) -> Result<Mounted> {
+        let id = &live.envelope.identity;
+        let s = &base.stamp;
+        ensure(
+            self.active()?.as_ref() == Some(base)
+                && id.source_key == s.source_key
+                && id.base_generation == s.generation
+                && id.base_logical_revision == s.logical_revision
+                && id.base_physical_revision == s.physical_revision
+                && id.base_visible_seq == s.visible_seq
+                && id.authorization_epoch == s.authorization_epoch
+                && id.deletion_epoch == s.deletion_epoch
+                && (s.kb_version == "none"
+                    || (id.kb_version == s.kb_version
+                        && id.base_bindings_sha256 == s.bindings_digest
+                        && id.alias_version == s.alias_version
+                        && self
+                            .current_bindings()?
+                            .is_some_and(|(manifest, _)| manifest.kb_sha256 == id.kb_sha256)))
+                && id.policy_version == cp.policy_version
+                && id.source_instance == s.source_instance
+                && id.owner_fingerprint == s.owner_fingerprint,
+        )?;
+
+        for member in live.tasks.iter().flat_map(|task| task.members()) {
+            let id = Identity::of(&member.doc);
+            let i = checked(cp.rows.binary_search_by(|r| r.identity.cmp(&id)))?;
+            ensure(cp.rows[i].public.as_ref() == Some(&member.doc))?;
+        }
+        let task = &live.envelope.task_digest;
+        let verified = checked(v.verify(task, live))?;
+        ensure(s.kb_version != "none" || !verified.base_has_rows)?;
+        let bundle = Bundle {
+            sealed: None,
+            shared: verified.shared,
+            manifest: verified.manifest.clone(),
+            path: v.root.join(task).canonicalize()?,
+        };
+        let snapshot = bundle.mount(&self.root)?;
+        checked(snapshot.work_snapshot().ok_or(Invalid)?.preflight())?;
+        for member in live.tasks.iter().flat_map(|task| task.members()) {
+            checked(snapshot.lookup(&member.doc))?;
+        }
+        checked(verified.recheck(v.queue, live))?;
+        Ok(Mounted {
+            bundle,
+            proof: verified,
+            snapshot,
         })
+    }
+    fn commit_bundle(
+        &self,
+        candidate: Candidate,
+        v: &CandidateVerifier<'_>,
+        live: &Shard,
+        mounted: Mounted,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Receipt> {
+        hit(Cut::Checked);
+        self.full_mounted(
+            candidate,
+            Some(mounted.bundle),
+            Some(mounted.snapshot),
+            || {
+                checked(mounted.proof.recheck(v.queue, live))?;
+                check()
+            },
+        )
     }
     /// Rebuild from a journal-confirmed historical shadow. Never reactivate
     /// retired index files. Newer events and fences take precedence.
@@ -168,6 +309,15 @@ impl PublishAuthority {
         &self,
         c: Candidate,
         bundle: Option<Bundle>,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<Receipt> {
+        self.full_mounted(c, bundle, None, recheck)
+    }
+    fn full_mounted(
+        &self,
+        c: Candidate,
+        bundle: Option<Bundle>,
+        mounted: Option<Arc<dyn KbSnapshot>>,
         recheck: impl FnOnce() -> Result<()>,
     ) -> Result<Receipt> {
         self.trace.phase("publish.project", "seal");
@@ -229,7 +379,11 @@ impl PublishAuthority {
         if bundle.is_some() {
             self.trace.phase("bindings.open", "identity");
         }
-        let kb = bundle.as_ref().map(|b| b.mount(&self.root)).transpose()?;
+        let rebind_stage = c.rebind.then_some(c.sealed);
+        let kb = match mounted {
+            Some(kb) => Some(kb),
+            None => bundle.as_ref().map(|b| b.mount(&self.root)).transpose()?,
+        };
         checked(self.catalog.select_snapshot(kb.clone()))?;
         self.trace.phase("publish.project", "begin");
         let through = checked(cp.position.wire())?.0;
@@ -303,6 +457,7 @@ impl PublishAuthority {
         let receipt = self.publish(
             &cp,
             Private {
+                rebind_stage,
                 scope: cp.proof.clone(),
                 bundle,
                 batch: None,

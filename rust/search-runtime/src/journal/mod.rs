@@ -418,6 +418,21 @@ impl EventLog {
     pub fn source_fence(&self, key: &InstanceRef) -> Option<(&SourceFence, DeletionEpoch)> {
         self.tombstones.lookup(key)
     }
+    pub(crate) fn published_since(&self, revision: u64) -> Result<Vec<Manifest>> {
+        ensure(self.pending.is_none() && self.pending_stage().is_none())?;
+        let mut history = Vec::new();
+        for (intent, receipt) in self.writes.iter().rev() {
+            if matches!(receipt, Receipt::Publish { .. }) {
+                history.push(intent.target.clone());
+                // A poll may have advanced the physical revision via deltas.
+                // Include the full publication that was active at the watermark.
+                if intent.target.stamp.physical_revision.0 <= revision {
+                    break;
+                }
+            }
+        }
+        Ok(history)
+    }
     pub fn receipt(&self, p: &PublishIntent) -> Result<Option<Receipt>> {
         if let Some((old, r)) = self.writes.iter().find(|(w, _)| w.key() == p.key()) {
             ensure(old == p)?;

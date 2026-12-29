@@ -6,6 +6,7 @@ containing fact_version and a list of cleaned FactSet objects under facts.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -204,9 +205,9 @@ def result(db, instance, task):
     )
 
 
-def bind(stage, envelope, tasks, facts):
+def bind(stage, snapshot, envelope, tasks, facts):
     instance = envelope["source_instance"]
-    with closing(open_kb(stage)) as kb, closing(Bindings(stage / "bindings.db", kb)) as db:
+    with closing(open_kb(snapshot)) as kb, closing(Bindings(stage / "bindings.db", kb)) as db:
         meta = dict(kb.execute("SELECT * FROM meta"))
         require(
             all(
@@ -272,26 +273,71 @@ def sync(path):
 
 
 def publish(args, envelope, tasks, facts):
+    args.output = args.output.absolute()
     args.output.mkdir(mode=0o700, exist_ok=True)
     require(
         args.output.resolve() == args.output.absolute() and args.output.stat().st_mode & 0o077 == 0
     )
     sync(args.output.parent)
+    # The publisher takes the exclusive directory lock before retiring old bases.
+    handle = os.open(args.output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        if args.job:
+            require(args.shard.is_file() and job_matches(args, envelope))
+        return publish_locked(args, envelope, tasks, facts)
+    finally:
+        os.close(handle)
+
+
+def job_matches(args, envelope):
+    root = args.output.parent
+    return (root / "JOB").read_text(encoding="ascii").splitlines() == [
+        envelope["task_digest"], str(args.bindings.relative_to(root))
+    ]
+
+
+def shared_snapshot(args, envelope):
+    # One sealed, content-addressed copy per public version, even across mounts.
+    key = envelope["kb_sha256"]
+    current = args.snapshot / "CURRENT"
+    require(current.resolve(strict=True) == current.absolute())
+    pointer = json.loads(current.read_bytes(), object_pairs_hook=unique)
+    require(pointer == dict(sha256=key, kb_version=envelope["kb_version"]))
+    shared = args.output / ".public"
+    shared.mkdir(mode=0o700, exist_ok=True)
+    require(shared.resolve(strict=True) == shared and shared.stat().st_mode & 0o077 == 0)
+    sync(args.output)
+    target = shared / key
+    if not os.path.lexists(target):
+        with tempfile.TemporaryDirectory(dir=shared) as name:
+            stage = Path(name)
+            public = stage / key
+            public.mkdir(mode=0o700)
+            copy_snapshot(args.snapshot / key / "work_kb.db", public / "work_kb.db", key)
+            (stage / "CURRENT").write_bytes(encode(pointer))
+            for path in (stage / "CURRENT", public / "work_kb.db"):
+                path.chmod(0o400)
+                sync(path)
+            sync(public)
+            sync(stage)
+            stage.rename(target)
+        sync(shared)
+    db = target / key / "work_kb.db"
+    require(db.resolve(strict=True) == db and db.stat().st_mode & 0o222 == 0)
+    require((target / "CURRENT").resolve(strict=True) == target / "CURRENT")
+    require((target / "CURRENT").read_bytes() == encode(pointer))
+    return target
+
+
+def publish_locked(args, envelope, tasks, facts):
     target = args.output / envelope["task_digest"]
+    snapshot = shared_snapshot(args, envelope)
     with tempfile.TemporaryDirectory(dir=args.output) as name:
         stage = Path(name)
-        public = stage / envelope["kb_sha256"]
-        public.mkdir(mode=0o700)
-        current = args.snapshot / "CURRENT"
-        require(current.resolve(strict=True) == current.absolute())
-        pointer = json.loads(current.read_bytes(), object_pairs_hook=unique)
-        require(pointer == dict(sha256=public.name, kb_version=envelope["kb_version"]))
-        (stage / "CURRENT").write_bytes(encode(pointer))
-        copy_snapshot(
-            args.snapshot / public.name / "work_kb.db", public / "work_kb.db", public.name
-        )
+        (stage / "CURRENT").write_bytes((snapshot / "CURRENT").read_bytes())
         copy_snapshot(args.bindings, stage / "bindings.db", envelope["base_bindings_sha256"])
-        results = bind(stage, envelope, tasks, facts)
+        results = bind(stage, snapshot, envelope, tasks, facts)
         bundle = {key: envelope[key] for key in MANIFEST}
         bundle.update(schema="nd-search-bundle/v1", bindings_sha256=checksum(stage / "bindings.db"))
         (stage / "bundle.json").write_bytes(encode(bundle))
@@ -307,7 +353,6 @@ def publish(args, envelope, tasks, facts):
             if path.is_file():
                 path.chmod(0o400)
                 sync(path)
-        sync(public)
         sync(stage)
         try:
             if os.path.lexists(target):

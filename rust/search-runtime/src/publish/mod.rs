@@ -92,8 +92,19 @@ pub(crate) struct Bundle {
     manifest: SnapshotBundle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<sealed::Files>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
 }
 impl Bundle {
+    fn snapshot_root(&self) -> PathBuf {
+        if self.shared {
+            self.path
+                .with_file_name(".public")
+                .join(&self.manifest.kb_sha256)
+        } else {
+            self.path.clone()
+        }
+    }
     fn identity(&self) -> KbIdentity {
         let m = &self.manifest;
         KbIdentity {
@@ -110,12 +121,16 @@ impl Bundle {
         let current: serde_json::Value = serde_json::from_slice(&fs::read(path.join("CURRENT"))?)?;
         ensure(
             current["sha256"] == self.manifest.kb_sha256
+                && current["kb_version"] == self.manifest.kb_version
+                && (!self.shared
+                    || fs::read(self.snapshot_root().join("CURRENT"))?
+                        == fs::read(path.join("CURRENT"))?)
                 && (self.sealed.is_some()
                     || serde_json::from_slice::<SnapshotBundle>(&fs::read(
                         path.join("bundle.json"),
                     )?)? == self.manifest),
         )?;
-        let db = path.join(&self.manifest.kb_sha256).join("work_kb.db");
+        let db = self.public();
         for file in [&db, &self.bindings()] {
             ensure(file.canonicalize()? == *file)?;
             for suffix in ["-wal", "-journal", "-shm"] {
@@ -139,13 +154,16 @@ impl Bundle {
         };
         Ok(Arc::new(checked(WorkKbSnapshot::open_at(
             &root.join("index"),
-            path,
+            &self.snapshot_root(),
             &cfg,
         ))?))
     }
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Private {
+    // Only rebind publications own a disposable full staging checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebind_stage: Option<String>,
     pub(crate) bundle: Option<Bundle>,
     batch: Option<String>,
     scope: sync::SourceProof,
@@ -222,6 +240,7 @@ fn project(
     Ok(())
 }
 pub struct Candidate {
+    rebind: bool,
     staged_frozen: bool,
     sealed: String,
     cp: Checkpoint,

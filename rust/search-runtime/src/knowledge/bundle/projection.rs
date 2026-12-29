@@ -67,6 +67,7 @@ struct Private {
     bindings: HashMap<Pair, Value>,
     albums: HashMap<Pair, Value>,
     unchanged: Sha256,
+    has_rows: bool,
 }
 fn scan(
     db: &Connection,
@@ -124,6 +125,7 @@ fn scan(
         ))?;
         let mut valid = true;
         db.rows(&query, |[instance, library, song, version, raw]| {
+            data.has_rows = true;
             valid &= instance == identity.source_instance && version == identity.kb_version;
             let key = (library, song);
             if !selected.contains(&key) {
@@ -396,7 +398,7 @@ pub(super) fn verify(
     previous: &Connection,
     shard: &Shard,
     receipt: &BindingReceipt,
-) -> Result<()> {
+) -> Result<bool> {
     let identity = &shard.envelope.identity;
     let selected = shard
         .tasks
@@ -443,7 +445,7 @@ pub(super) fn verify(
         }
         require(entry.status == status && entry.result_digest == digest(values)?)?;
     }
-    Ok(())
+    Ok(base.has_rows)
 }
 
 #[cfg(test)]
