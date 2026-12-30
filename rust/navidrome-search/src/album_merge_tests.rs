@@ -137,6 +137,26 @@ fn complete_albums_with_shared_secondary_credit_stay_separate() {
     assert!(index.is_empty());
 }
 #[test]
+fn complete_albums_with_equal_disc_numbers_stay_separate() {
+    let index = fixture(
+        2,
+        |_| "City Lights [CD1]".into(),
+        |i| ["Alpha & Echo", "Beta & Echo"][i].into(),
+        8,
+    );
+    assert!(index.is_empty());
+}
+#[test]
+fn complete_albums_with_one_disc_number_stay_separate() {
+    let index = fixture(
+        2,
+        |i| ["City Lights [CD1]", "City Lights"][i].into(),
+        |i| ["Alpha & Echo", "Beta & Echo"][i].into(),
+        8,
+    );
+    assert!(index.is_empty());
+}
+#[test]
 fn unrelated_disc_marker_cannot_bridge_complete_albums() {
     let index = fixture(
         3,

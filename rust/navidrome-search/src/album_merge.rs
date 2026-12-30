@@ -179,8 +179,11 @@ impl Album {
         if self.aa == b.aa {
             return true;
         }
-        // A disc marker elsewhere in the group cannot exempt two unmarked albums.
-        if self.songs >= 4 && b.songs >= 4 && self.disc_num.is_none() && b.disc_num.is_none() {
+        // Complete albums with different credits must identify distinct discs.
+        if self.songs >= 4
+            && b.songs >= 4
+            && !matches!((self.disc_num, b.disc_num), (Some(x), Some(y)) if x != y)
+        {
             return false;
         }
         if self.core.iter().any(|a| b.core.contains(a)) {
