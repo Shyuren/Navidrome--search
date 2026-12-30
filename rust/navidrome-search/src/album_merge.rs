@@ -106,35 +106,78 @@ impl Hints {
     }
 }
 fn generic(s: &str) -> bool {
-    matches!(
-        s,
-        "greatest hits"
-            | "best"
-            | "best of"
-            | "the best"
-            | "the best of"
-            | "love"
-            | "love songs"
-            | "ost"
-            | "original soundtrack"
-            | "soundtrack"
-            | "collection"
-            | "anthology"
-            | "singles"
-            | "live"
-            | "unplugged"
-            | "demo"
-            | "ep"
-            | "untitled"
-            | "精选"
-            | "精选集"
-            | "新歌+精选"
-            | "原声带"
-            | "精選"
-            | "精選集"
-            | "新歌+精選"
-            | "原聲帶"
-    )
+    // Strip modifiers only at word boundaries: "Alive" is not "A Live".
+    let mut words = s
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .peekable();
+    while let Some(&word) = words.peek() {
+        match word {
+            "the" | "a" | "an" | "my" | "complete" | "ultimate" | "golden" | "super" | "very" => {
+                words.next();
+            }
+            "all" => {
+                words.next();
+                if words.next() != Some("time") {
+                    return false;
+                }
+            }
+            _ => break,
+        }
+    }
+    // Ignore separators within O.S.T. and 新歌+精选. Take the longest suffix
+    // first so "Essential Singles" cannot be split as "Essentials" + "ingles".
+    const ROOTS: &[&str] = &[
+        "greatest",
+        "bestof",
+        "best",
+        "tophits",
+        "hits",
+        "collection",
+        "anthology",
+        "essentials",
+        "essential",
+        "singles",
+        "lovesongs",
+        "love",
+        "ballads",
+        "ost",
+        "originalsoundtrack",
+        "soundtrack",
+        "live",
+        "unplugged",
+        "demos",
+        "demo",
+        "ep",
+        "untitled",
+        "新歌精选集",
+        "新曲精选集",
+        "新歌精选",
+        "新曲精选",
+        "精选集",
+        "精选",
+        "原声带",
+        "原声大碟",
+        "新歌精選集",
+        "新曲精選集",
+        "新歌精選",
+        "新曲精選",
+        "精選集",
+        "精選",
+        "原聲帶",
+        "原聲大碟",
+        "ベストアルバム",
+        "ベスト",
+    ];
+    let title: String = words.collect();
+    let mut rest = title.as_str();
+    while !rest.is_empty() {
+        let Some(prefix) = ROOTS.iter().find_map(|root| rest.strip_suffix(root)) else {
+            return false;
+        };
+        rest = prefix;
+    }
+    !title.is_empty()
 }
 #[derive(Default)]
 struct Album {
@@ -299,11 +342,12 @@ impl AlbumIndex {
                 .or_insert_with(Vec::new)
                 .push(album);
         }
+        let generic_title = generic(title);
         for group in releases.into_values() {
             let discs = DiscEvidence::for_group(&group);
             let short = group.iter().filter(|a| a.songs <= 3).count() * 2 >= group.len();
             let compatible = group.len() <= 64
-                && !generic(title)
+                && !generic_title
                 && group
                     .iter()
                     .enumerate()
@@ -313,6 +357,9 @@ impl AlbumIndex {
             } else {
                 let mut artists = HashMap::new();
                 for album in group {
+                    if generic_title && album.aa.is_empty() {
+                        continue;
+                    }
                     artists
                         .entry(album.aa.clone())
                         .or_insert_with(Vec::new)

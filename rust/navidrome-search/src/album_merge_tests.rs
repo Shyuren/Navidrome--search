@@ -176,6 +176,69 @@ fn generic_discs_with_distinct_artists_stay_separate() {
     }
 }
 #[test]
+fn generic_title_variants_cannot_bridge_numbered_discs() {
+    let merged: Vec<_> = [
+        "Greatest Hits!",
+        "The Greatest Hits",
+        "Best Hits",
+        "The Best Collection",
+        "Love Songs!",
+        "The Very Best of Hits",
+        "My All-Time Greatest Love Songs",
+        "A Complete Singles Collection",
+        "An Ultimate Anthology",
+        "Golden / Super Top_Hits?",
+        "~Essential: Ballads~",
+        "Essential Singles",
+        "  The   Essentials / Demos ",
+        "Original Soundtrack + Live",
+        "O.S.T.",
+        "新歌+精选",
+        "新曲・精選",
+        "原声大碟！",
+        "ベスト・アルバム",
+    ]
+    .into_iter()
+    .filter(|title| {
+        !fixture(
+            2,
+            |i| format!("{title} [Disc {}]", i + 1),
+            |i| ["Artist A", "Artist B"][i].into(),
+            8,
+        )
+        .is_empty()
+    })
+    .collect();
+    assert!(merged.is_empty(), "merged across artists: {merged:?}");
+}
+#[test]
+fn generic_guard_preserves_exact_artist_groups_and_specific_titles() {
+    let index = fixture(
+        4,
+        |i| format!("The Best Collection [CD{}]", i + 1),
+        |i| ["Alpha & Echo", "Beta & Echo"][i / 2].into(),
+        8,
+    );
+    assert_eq!(index.get("a00").unwrap().member_ids, ["a00", "a01"]);
+    assert_eq!(index.get("a02").unwrap().member_ids, ["a02", "a03"]);
+    let unknown = fixture(
+        2,
+        |i| format!("Best Hits [CD{}]", i + 1),
+        |_| String::new(),
+        8,
+    );
+    assert!(unknown.is_empty());
+    for title in ["All Delicious Collection", "The Best of Tokyo", "Alive"] {
+        let index = fixture(
+            2,
+            |i| format!("{title} [CD{}]", i + 1),
+            |i| ["Artist A", "Artist B"][i].into(),
+            8,
+        );
+        assert_eq!(index.get("a00").unwrap().member_ids.len(), 2, "{title}");
+    }
+}
+#[test]
 fn a_second_disc_cannot_bridge_conflicting_full_albums_on_disc_one() {
     let index = fixture(
         3,
