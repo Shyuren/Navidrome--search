@@ -18,7 +18,7 @@ import httpx
 
 from app.m5_kb.m6_contract import PUBLIC_NAME_MAX_LENGTH
 
-from .l1 import fold_key, match_key
+from .l1 import close_subtitle, fold_key, match_key, subtitle_parts
 from .privacy import outbound_name_reason
 
 
@@ -360,6 +360,7 @@ class LocalPublicFactStore:
     def __init__(self, facts: Sequence[PublicWork] = ()):
         self._facts: list[PublicWork] = []
         self._index: dict[str, list[PublicWork]] = {}
+        self._subtitles: dict[str, set[str]] = {}
         for fact in facts:
             self.add(fact)
 
@@ -368,6 +369,9 @@ class LocalPublicFactStore:
             fact = PublicWork.from_dict(fact)
         self._facts.append(fact)
         for name in fact.names:
+            core, _ = subtitle_parts(name)
+            if core:
+                self._subtitles.setdefault(core, set()).add(name)
             key = match_key(name)
             if not key:
                 continue
@@ -381,6 +385,10 @@ class LocalPublicFactStore:
 
     def lookup(self, name: str) -> tuple[PublicWork, ...]:
         return tuple(self._index.get(match_key(name), ()))
+
+    def subtitle_matches(self, name):
+        core, _ = subtitle_parts(name)
+        return sorted(n for n in self._subtitles.get(core, ()) if close_subtitle(name, n))
 
     @classmethod
     def from_records(cls, records: Sequence[PublicWork | Mapping[str, Any]]) -> "LocalPublicFactStore":

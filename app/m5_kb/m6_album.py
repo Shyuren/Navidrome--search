@@ -36,7 +36,7 @@ from .m6_contract import (
     FactSet,
     album_decision_qualifies,
 )
-from .m6_discovery.l1 import SOUNDTRACK_TOKENS, match_key, strip_l1_shells
+from .m6_discovery.l1 import SOUNDTRACK_TOKENS, close_subtitle, match_key, strip_l1_shells
 from .m6_discovery.privacy import outbound_gate_reason
 from .m6_series import HORIZONS, POKEMON, RELEASES, SHIN
 from .match import Song
@@ -288,13 +288,15 @@ def score_album_fact(
     core, _, title_reason = classify_album_title(seed.public_title)
 
     canonical_name = facts.canonical_name.strip()
+    has_soundtrack_wrapper = strip_l1_shells(seed.public_title)[2]
     canonical_ok = (
         bool(norm(canonical_name))
         and bool(norm(core))
-        and match_key(core) in {match_key(n) for n in (canonical_name, *facts.verified_names)}
+        and any(match_key(core) == match_key(n) or
+                (has_soundtrack_wrapper and close_subtitle(core, n))
+                for n in (canonical_name, *facts.verified_names))
     )
 
-    has_soundtrack_wrapper = strip_l1_shells(seed.public_title)[2]
     has_release_token = bool(
         folded_set
         & {

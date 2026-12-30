@@ -42,6 +42,38 @@ def match_key(raw: str) -> str:
     return re.sub(r"[\W_]+", "", fold_key(raw), flags=re.UNICODE)
 
 
+def subtitle_parts(raw):
+    """Only a long Latin subtitle following an explicit, intact work name."""
+    text = normalize_display(raw).rstrip("-")
+    text = re.sub(r"^(?:劇場版|剧场版|映画)\s*", "", text)
+    parts = re.split(r"[-:：]", text, maxsplit=1)
+    if len(parts) == 2 and re.fullmatch(r"[a-zA-Z '’]+", parts[1]):
+        core = match_key(re.sub(r"\s+the movie$", "", parts[0], flags=re.I))
+        subtitle = match_key(parts[1])
+        if len(core) >= 6 and 10 <= len(subtitle) <= 128:
+            return core, subtitle
+    return "", ""
+
+
+def close_subtitle(left, right):
+    """At most one edit per ten letters, capped at two, with an exact core."""
+    core, a = subtitle_parts(left)
+    other, b = subtitle_parts(right)
+    if not core or core != other:
+        return False
+    limit = min(2, min(len(a), len(b)) // 10)
+    if abs(len(a) - len(b)) > limit:
+        return False
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        prev, row = row, [i]
+        for j, y in enumerate(b, 1):
+            row.append(min(prev[j] + 1, row[-1] + 1, prev[j-1] + (x != y)))
+        if min(row) > limit:
+            return False
+    return row[-1] <= limit
+
+
 def canonical_name_digest(raw: str) -> str:
     return sha256(match_key(raw).encode("utf-8")).hexdigest()
 
@@ -339,6 +371,10 @@ _QUOTED_DISC = re.compile(
     r"|[^「」]*(?:サウンド|トラック|コレクション|ソング|アルバム|音楽集)[ァ-ヿー]*)$", re.I
 )
 _EDITION = re.compile(r"^(.+?)(?:\s*-\s*|\s+)(?:deluxe|special|limited) edition$", re.I)
+_COLLECTION = re.compile(
+    r"^(.{5,}?)\s+(?:\d{1,3}(?:st|nd|rd|th) anniversary (?:best|collection)|"
+    r"(?:vocal|theme)(?: songs?)? (?:album|collection|best))$", re.I
+)
 
 
 def _known_series_title(text: str) -> bool:
@@ -367,6 +403,11 @@ def _strip_shells(raw: str) -> tuple[str, tuple[str, ...], bool]:
         text = _TRIM_RE.sub("", text)
         if soundtrack:
             text = text.strip("& ")
+        if collection := _COLLECTION.fullmatch(text):
+            text = collection[1]
+            removed.append("theme song collection")
+            soundtrack = True
+            continue
         if not (_COVER_RE.search(raw) or _AMBIGUOUS_POP_RE.search(raw)
                 or _COMPILATION_RE.search(raw)):
             theme_release = _RELEASE_THEME.fullmatch(text)

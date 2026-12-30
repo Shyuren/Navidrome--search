@@ -357,6 +357,19 @@ def discover(
     if movie and tv:
         # 同一个标题既带电影外壳又带剧集外壳属于媒体类型冲突，拒绝猜测交由人工复核
         return FactSet(reason="cross-source-conflict")
+    # Correct only against local public names. Keep every competing identity for L2.
+    canonical = l1.cleaned_name
+    if l1.soundtrack_evidence and not any(local_store.lookup(n) for n in query_names):
+        corrected = local_store.subtitle_matches(canonical)
+        if corrected:
+            # Never let the lexical first spelling win L2's exact-name tie break.
+            identities = {tuple(sorted(work.public_ids.items()))
+                          for name in corrected for work in local_store.lookup(name)}
+            if len(identities) != 1:
+                return FactSet(reason="ambiguous", evidence=(l1_evidence,))
+            query_names = tuple(corrected)
+            canonical = corrected[0]
+            clients = {}
     l2_outcome = _resolve_l2(
         query_names,
         local_store,
@@ -365,7 +378,7 @@ def discover(
         cache,
         owner,
         seed.year,
-        l1.cleaned_name,
+        canonical,
         l1.verified_names,
         media_hint="movie" if movie else "series" if tv else "",
         fallback=l2_only,

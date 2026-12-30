@@ -43,7 +43,7 @@ def _rows(paths):
         yield from rows
 
 
-def public_titles(parts):
+def public_titles(parts, equivalents=None):
     """Join song and performer shards locally. No catalog IDs or strings enter dump facts."""
     paths = sorted(parts.glob("*.json"))
     cache.check(paths)
@@ -65,18 +65,25 @@ def public_titles(parts):
                 artist = artists.get((row.get("library"), edge["to"]["id"]))
                 if artist:
                     singers.update(_artist_names(artist))
-        titles[anisongdb.title_key(title)].append((title, singers))
+        if equivalents:
+            singers.update(*(equivalents.get(name, ()) for name in tuple(singers)))
+        for key in anisongdb.discovery_keys(title):
+            titles[key].append((title, singers))
     cache.check(titles)
     return titles
 
 
-def inherited_pages(old):
+def inherited_pages(old, additions=()):
     groups = defaultdict(list)
-    for (raw,) in old.execute("SELECT fact FROM proof WHERE revision='m6-r4' ORDER BY proof_id"):
+    for (raw,) in old.execute("SELECT fact FROM proof WHERE revision IN ('m6-r4','m7-r1') ORDER BY proof_id"):
         proof = cache.decode(raw.encode())
         number = proof["public_id"].split(":")[-1]
-        groups[proof["source"], number, proof["license"]].append(proof)
-    for (source, number, license_name), proofs in groups.items():
+        groups[proof["source"], number, proof["license"], proof["revision"]].append(proof)
+    # The importer reuses identities from the previous KB and emits only deltas.
+    for seed, data in additions:
+        group = groups[seed["source"], seed["id"], seed["license"], seed["revision"]]
+        group.extend(dict(row=row, field=row["kind"], locale=seed["locale"]) for row in data["facts"])
+    for (source, number, license_name, revision), proofs in groups.items():
         rows = [p["row"] for p in proofs]
         fields = {p["field"] for p in proofs} | {r["kind"] for r in rows}
         locales = {p["locale"] for p in proofs if "locale" not in p["row"]}
@@ -86,7 +93,7 @@ def inherited_pages(old):
                 source=source,
                 route="dump",
                 id=number,
-                revision="m6-r4",
+                revision=revision,
                 locale=next(iter(locales), "und"),
                 page=1,
                 pages=1,
@@ -150,24 +157,20 @@ def build_kb(source, base_cache, old_db, parts, output, overrides, foreign_alias
     ):
         catalog = anisongdb.load(cache.PublicRequests(source))
         importer = anisongdb.Importer(old, catalog)
-        titles = public_titles(parts)
+        equivalents = defaultdict(set)
         if foreign_aliases is not None:
             foreign_aliases = Path(foreign_aliases).read_bytes()
 
-            equivalents = defaultdict(set)
             for group in foreign_groups(foreign_aliases):
                 names = {key for raw in group for key in _artist_names(raw)}
                 for name in names:
                     equivalents[name].update(names)
-            for entries in titles.values():
-                for _, singers in entries:
-                    singers.update(*(equivalents.get(name, ()) for name in tuple(singers)))
+        titles = public_titles(parts, equivalents)
         stats = importer.ingest(titles)
         stage = Path(temp) / "cache"
         shutil.copytree(base_cache, stage)
-        append_pages(stage, inherited_pages(old))
+        append_pages(stage, inherited_pages(old, importer.pages()))
         add_reviewed_series(stage)
-        append_pages(stage, importer.pages())
         candidate = Path(temp) / "candidate"
         build(stage, candidate, overrides, strict=True, foreign_aliases=foreign_aliases,
               aggregate_series=True)

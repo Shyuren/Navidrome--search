@@ -3,6 +3,7 @@
 Usage: offline_rebind_worker.py SHARD SNAPSHOT BASE_BINDINGS CANDIDATE_ROOT
 Optional --facts points to a local object keyed by album task id, each value
 containing fact_version and a list of cleaned FactSet objects under facts.
+Without --facts, v1 album tasks resolve only against this shard's pinned KB.
 """
 
 import argparse
@@ -23,7 +24,8 @@ from app.m4_sync import docs
 from app.m5_kb.bindings import Bindings, projection_key
 from app.m5_kb.build import checksum, offline, open_kb
 from app.m5_kb.m6_album import POLICY_VERSION, album_member_digest, resolve_album
-from app.m5_kb.m6_contract import AlbumSeed, FactSet
+from app.m5_kb.m6_contract import CONTRACT_VERSION, AlbumSeed, FactSet
+from app.m5_kb.m6_discovery.recall import recall, snapshot_facts
 from app.m5_kb.match import Song
 
 DIGESTS = "owner_fingerprint kb_sha256 rules_version norm_version alias_version base_bindings_sha256".split()
@@ -219,14 +221,24 @@ def bind(stage, snapshot, envelope, tasks, facts):
             instance,
             ((task["doc"], Song(**task["song"])) for task in tasks if task["kind"] == "binding"),
         )
+        local = None
         for task in tasks:
             if task["kind"] != "album":
                 continue
-            entry = facts[task["task_id"]]
-            require(entry["fact_version"] == task["fact_version"])
+            seed = AlbumSeed(**task["seed"])
+            if facts is None:
+                require(task["fact_version"] == CONTRACT_VERSION)
+                if local is None:
+                    local = snapshot_facts(kb)
+                candidates, _ = recall(seed, local_facts=local, cache=None,
+                                       bangumi_client=None, tmdb_client=None)
+            else:
+                entry = facts[task["task_id"]]
+                require(entry["fact_version"] == task["fact_version"])
+                candidates = [FactSet(**item) for item in entry["facts"]]
             decision = resolve_album(
-                [FactSet(**item) for item in entry["facts"]],
-                AlbumSeed(**task["seed"]),
+                candidates,
+                seed,
                 task["members"],
                 kb=kb,
                 fact_version=task["fact_version"],
@@ -405,7 +417,8 @@ def main():
     if not all((args.snapshot, args.bindings, args.output)):
         parser.error("expected SHARD SNAPSHOT BASE_BINDINGS CANDIDATE_ROOT")
     envelope, tasks = load(args.shard)
-    facts = json.loads(args.facts.read_bytes(), object_pairs_hook=unique) if args.facts else {}
+    facts = json.loads(args.facts.read_bytes(), object_pairs_hook=unique) if args.facts else None
+    require(not args.facts or isinstance(facts, dict))
     print(publish(args, envelope, tasks, facts))
 
 

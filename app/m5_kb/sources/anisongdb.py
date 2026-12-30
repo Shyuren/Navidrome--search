@@ -6,9 +6,11 @@ from dataclasses import dataclass, field
 
 from ..build import person_alias_key
 from ..match import (
-    _aligned_title, _artist_names, _main_title, _title_parts, _titles_match, title_stem, versions,
+    _aligned_title, _artist_names, _main_title, performer_title_match, title_candidates,
+    title_stem, versions,
 )
-from ..normalize import JAPANESE, keys, norm, romaji_keys
+from ..normalize import JAPANESE, hepburn, keys, norm, romaji_keys
+from ..recording import compact_readings, loanword_key
 from . import wikidata
 from .cache import check
 
@@ -37,6 +39,7 @@ class Track:
     name: str
     relation: str
     credits: dict[str, list[int]]
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass
@@ -166,7 +169,9 @@ def load(cache):
                             if mid not in credits[role]:
                                 credits[role].append(mid)
             if credits["performer"]:
-                anime[ann].tracks.append(Track(row["annSongId"], row["songName"], rel, credits))
+                names = (row.get("songJPName"), row.get("songKana"), row.get("songENName"))
+                aliases = tuple(n for n in names if usable(n) and n != row["songName"])
+                anime[ann].tracks.append(Track(row["annSongId"], row["songName"], rel, credits, aliases))
     # Keep the two cached Wikidata batch sequences stable before adding member-only people.
     works = wikidata.works(cache, index)
     musicians = wikidata.musicians(cache, people)
@@ -195,6 +200,16 @@ def _work_key(name):
 
 def title_key(name):
     return romaji_keys(_main_title(title_stem(name))[0])[1]
+
+
+def discovery_keys(name):
+    result = {title_key(name)}
+    for candidate in title_candidates(name):
+        main = _main_title(candidate)[0]
+        result.update(compact_readings(main))
+        if re.fullmatch("[ァ-ヺー]{3,}", main) or re.fullmatch("[a-z]{4,}", main):
+            result.add("loan:" + loanword_key(hepburn(main) or main))
+    return result - {"", "loan:"}
 
 
 def _compatible(wid, media):
@@ -378,16 +393,16 @@ class Importer:
 
     def related(self, anime, titles):
         for track in anime.tracks:
-            candidates = titles.get(title_key(track.name), ())
-            for name, singers in candidates:
-                if _titles_match(_title_parts(name), track.name) and (
-                    not singers
-                    or any(
-                        singers & _artist_keys(self.names(num))
-                        for num in track.credits["performer"]
-                    )
-                ):
-                    return True
+            for spelling in (track.name, *track.aliases):
+                for key in discovery_keys(spelling):
+                    for name, singers in titles.get(key, ()):
+                        if not performer_title_match(name, spelling):
+                            continue
+                        if (not singers and not key.startswith("loan:")) or any(
+                            singers & _artist_keys(self.names(num))
+                            for num in track.credits["performer"]
+                        ):
+                            return True
         return False
 
     def aliases(self, rows, uid, names, bridge):
@@ -414,6 +429,12 @@ class Importer:
             lookup = [name for name in lookup if not re.fullmatch("[a-z]+", norm(name))]
         keys = _artist_keys(lookup)
         matches = {pid for key in keys for pid in self.artists.get(key, ())}
+        # A character project (e.g. "REIRA starring ...") can have its own MBID.
+        # Prefer a unique original credit over conflicting bridge-only stage names.
+        if len(matches) > 1:
+            direct = {pid for name in names for pid in self.artists.get(norm(name), ())}
+            if len(direct) == 1:
+                matches = direct
         if bridge and bridge.qid in self.by_qid:
             matches.add(self.by_qid[bridge.qid])
         if len(matches) > 1:
@@ -474,6 +495,7 @@ class Importer:
             self.known.add(rid)
         else:
             self.aliases(rows, rid, [track.name], None)
+        self.aliases(rows, rid, track.aliases, None)
         rows.append(dict(kind="edge", rid=rid, wid=wid, relation=track.relation))
         self.stats["edges"] += 1
         for role in ("composer", "arranger"):

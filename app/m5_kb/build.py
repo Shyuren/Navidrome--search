@@ -17,6 +17,7 @@ from pathlib import Path
 from app.m4_edge.wire import DEFS, validate
 
 from .normalize import dictionary_digest, keys, norm
+from .recording import compact_readings
 from .schema import PUBLIC, immutable
 from .sources import adapt
 from .sources.cache import canonical, check, decode, digest, pages, publish, sync
@@ -331,7 +332,15 @@ def entities(db):
             )
         for r, locale in rows:
             rank = 0 if r["kind"] != "alias" else (1 if r.get("verified") else 2)
-            for form, key in keys(r["name"], locale).items():
+            forms = keys(r["name"], locale)
+            if kind == "recording" and rank <= 1:
+                # Private lookup only. The Rust dictionary exports work/person aliases.
+                for compact in sorted(compact_readings(r["name"])):
+                    db.execute(
+                        "INSERT OR IGNORE INTO alias VALUES(?,?,?,?,?,'compact',0,?)",
+                        (kind, uid, locale, compact, compact, rank),
+                    )
+            for form, key in forms.items():
                 check(key)
                 db.execute(
                     "INSERT INTO alias VALUES(?,?,?,?,?,?,0,?) ON CONFLICT DO UPDATE SET priority=min(priority,excluded.priority)",
@@ -403,12 +412,73 @@ def relations(db, resolve):
             db.execute("INSERT INTO credit VALUES(?,?,?,?)", (rid, target, rel, confidence))
 
 
-def overrides(db, path, resolve):
+def _curated_data(path):
     data = decode(Path(path).read_bytes()) if path else {"rules": []}
-    check({"rules"} <= data.keys() <= {"rules", "examples"} and type(data["rules"]) is list)
+    check(isinstance(data, dict) and {"rules"} <= data.keys() <= {"rules", "examples", "artists", "songs"}
+          and all(type(v) is list for v in data.values()))
+    for section, fields in (("artists", {"id", "names"}),
+                            ("songs", {"rid", "wid", "pid", "name", "relation", "citation"})):
+        for item in data.get(section, ()):
+            check(isinstance(item, dict) and set(item) == fields)
+            for key in fields & {"id", "rid", "pid", "wid", "citation"}:
+                public(item[key])
+    return data
+
+
+def curated_facts(db, data):
+    """Apply reviewed additions only to catalogs containing the named public IDs."""
+    if not (data.get("artists") or data.get("songs")):
+        return
+    ids = {item[k] for item in data.get("songs", ()) for k in ("wid", "pid", "rid")}
+    ids.update(item["id"] for item in data.get("artists", ()))
+    known, performers, edges = {}, set(), set()
+    for _, row, _ in facts(db):
+        if row.get("id") in ids and row["kind"] in ("person", "work", "recording"):
+            known[row["id"]] = row
+        if row.get("rid") in ids:
+            if row["kind"] == "performer":
+                performers.add((row["rid"], row["pid"]))
+            elif row["kind"] == "edge":
+                edges.add((row["rid"], row["wid"], row["relation"]))
+
+    def add(item, citation, row, locale="und"):
+        _save_proof(db, dict(source="curated", public_id=citation, revision=digest(item),
+                             field=row["kind"], digest=digest(row), license="unspecified",
+                             origin="curated", locale=locale, row=row))
+
+    for item in data.get("artists", ()):
+        check(type(item["names"]) is list and item["names"])
+        pid = item["id"]
+        for name in item["names"]:
+            validate(name, DEFS["Query"])
+            check(norm(name))
+            if pid in known:
+                check(known[pid]["kind"] == "person")
+                locale = "zh" if re.search("[一-鿿]", name) else "und"
+                add(item, pid, dict(kind="alias", id=pid, name=name, verified=True), locale)
+    for item in data.get("songs", ()):
+        rid, wid, pid, citation = (item[k] for k in ("rid", "wid", "pid", "citation"))
+        name, rel = item["name"], item["relation"]
+        validate(name, DEFS["Query"])
+        check(norm(name) and rel in RELATIONS and rid.startswith("anisongdb:recording:"))
+        if pid not in known or wid not in known:
+            continue
+        check(known[pid]["kind"] == "person" and known[wid]["kind"] == "work")
+        if rid in known:
+            check(known[rid]["kind"] == "recording" and norm(known[rid]["name"]) == norm(name)
+                  and (rid, pid) in performers)
+        else:
+            add(item, citation, dict(kind="recording", id=rid, name=name))
+            add(item, citation, dict(kind="performer", rid=rid, pid=pid))
+        if (rid, wid, rel) not in edges:
+            add(item, citation, dict(kind="edge", rid=rid, wid=wid, relation=rel))
+
+
+def overrides(db, path, resolve):
+    data = path if isinstance(path, dict) else _curated_data(path)
     pins = {}
-    for section in data:
-        for rule in data[section]:
+    for section in ("rules", "examples"):
+        for rule in data.get(section, []):
             check(
                 set(rule)
                 == {"selector", "version", "target", "relation", "action", "reason", "citation"}
@@ -445,7 +515,20 @@ def overrides(db, path, resolve):
                 "INSERT INTO override_rule VALUES(?,?,?,?,?,?,?,?)",
                 (digest(rule), rid, action, target, rel, version, rule["reason"], rule["citation"]),
             )
-    return digest({k: sorted(v, key=digest) for k, v in data.items()})
+    # Supplemental facts are already hashed into input_digest with their provenance.
+    return digest({k: sorted(data[k], key=digest) for k in ("rules", "examples") if k in data})
+
+
+def _dual_themes(db):
+    # AniSongDB can list the same cut as an opening and a later ending. Keep
+    # both proofs, project one role so the Rust conflict filter retains the work.
+    db.execute("""DELETE FROM work_recording AS ed WHERE ed.relation='ed'
+        AND EXISTS (SELECT 1 FROM work_recording op JOIN proof p USING(proof_id)
+                    WHERE op.rid=ed.rid AND op.wid=ed.wid AND op.relation='op'
+                    AND op.confidence>=ed.confidence AND p.source='anisongdb')
+        AND ed.proof_id IN (SELECT proof_id FROM proof WHERE source='anisongdb')
+        AND NOT EXISTS (SELECT 1 FROM override_rule WHERE selector=ed.rid AND target=ed.wid)
+    """)
 
 
 def logical_digest(db):
@@ -478,10 +561,15 @@ def rules_digest():
                 for file in (
                     "build.py",
                     "match.py",
+                    "recording.py",
                     "m6_album.py",
                     "bindings.py",
                     "sources/__init__.py",
                     "sources/cache.py",
+                    "sources/anisongdb.py",
+                    "m6_discovery/l1.py",
+                    "m6_discovery/l2.py",
+                    "m6_discovery/pipeline.py",
                 )
             ),
         ]
@@ -593,6 +681,8 @@ def build(cache, root, curated=None, *, strict=False, foreign_aliases=None, aggr
                 db.execute("BEGIN")
                 db.execute("PRAGMA defer_foreign_keys=ON")
                 read_facts(cache, db)
+                data = _curated_data(curated)
+                curated_facts(db, data)
                 resolve = entities(db)
                 if foreign_aliases:
                     _foreign_people(db, foreign_aliases)
@@ -605,8 +695,9 @@ def build(cache, root, curated=None, *, strict=False, foreign_aliases=None, aggr
                     "norm_version": dictionary_digest(),
                     "rules_version": rules_digest(),
                     "input_digest": inputs.hexdigest(),
-                    "overrides": overrides(db, curated, resolve),
+                    "overrides": overrides(db, data, resolve),
                 }
+                _dual_themes(db)
                 if strict:
                     from .m6_album import validate_publish
 

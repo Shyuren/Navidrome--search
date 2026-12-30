@@ -1,5 +1,21 @@
 {
   "rules": [],
+  "artists": [
+    {"id": "anisongdb:artist:159", "names": ["彩虹乐队", "L'Arc~en~Ciel"]},
+    {"id": "anisongdb:artist:3324", "names": ["川濑智子", "川瀬智子", "Tommy heavenly⁶"]},
+    {"id": "anisongdb:artist:4466", "names": ["爆轰乐团", "THE BACK HORN"]},
+    {"id": "mb:artist:4dbe211d-c208-41e3-9810-ab17149412e0", "names": ["Yuna Ito", "伊藤由奈"]}
+  ],
+  "songs": [
+    {
+      "rid": "anisongdb:recording:9743",
+      "wid": "tmdb:tv:21732",
+      "pid": "mb:artist:4dbe211d-c208-41e3-9810-ab17149412e0",
+      "name": "trust you",
+      "relation": "ed",
+      "citation": "anisongdb:anime:10157"
+    }
+  ],
   "examples": [
     {
       "selector": "mb:recording:00000000-0000-4000-8000-000000000001",

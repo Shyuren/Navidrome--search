@@ -20,7 +20,7 @@ from .l1 import DEFAULT_LEXICON, canonical_name_digest
 from .l2 import ProviderError
 from .l3 import schema_version
 
-DEFAULT_RULE_VERSION = "m6-l1-v3"
+DEFAULT_RULE_VERSION = "m9-l1-v1"
 DEFAULT_SOURCE_VERSION = "v1"
 DEFAULT_LEASE_TTL = 30.0
 DEFAULT_RETRY_AFTER = 5.0
