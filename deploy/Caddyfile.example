@@ -1,4 +1,9 @@
-# Keep your existing site address and TLS settings. Send every Navidrome route to Sonara.
-music.example.net {
-    reverse_proxy 127.0.0.1:4534
+# Use your own site address. Keep diagnostics on the local listener.
+music.example.com {
+	@localOnly path /statusz /statusz/* /metrics /metrics/*
+	respond @localOnly 404
+
+	reverse_proxy 127.0.0.1:4534 {
+		header_up -X-Sonara-Internal-Token
+	}
 }

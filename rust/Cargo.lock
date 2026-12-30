@@ -783,7 +783,7 @@ checksum = "2195bf6aa996a481483b29d62a7663eed3fe39600c460e323f8ff41e90bdd89b"
 
 [[package]]
 name = "navidrome-search"
-version = "3.0.2"
+version = "3.3.0"
 dependencies = [
  "axum",
  "form_urlencoded",
