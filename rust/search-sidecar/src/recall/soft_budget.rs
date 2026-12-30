@@ -862,3 +862,54 @@ fn submission_checks_exact_live_entity_and_revision() {
     assert!(current.contains(2, &keys[1..]).unwrap());
     assert!(original.contains(1, &keys).unwrap());
 }
+
+#[test]
+fn first_submission_checks_large_batch_across_segments_with_deletes() {
+    use tantivy::{merge_policy::NoMergePolicy, TantivyDocument};
+
+    let schema = index::schema();
+    let index = Index::create_in_ram(schema.clone());
+    let mut writer = index.writer_with_num_threads(1, 32_000_000).unwrap();
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    let field = |name| schema.get_field(name).unwrap();
+    let keys: Vec<_> = (0..158).map(|i| doc(i, "entity").key).collect();
+    let add = |writer: &tantivy::IndexWriter, key: &Key, library: &str| {
+        let mut doc = TantivyDocument::new();
+        doc.add_text(field("pk"), index::pk(key, library));
+        doc.add_text(field("entity"), index::pk(key, ""));
+        doc.add_text(field("kind"), index::kind(key.kind));
+        writer.add_document(doc).unwrap();
+    };
+    for chunk in keys.chunks(53) {
+        for key in chunk {
+            add(&writer, key, "one");
+        }
+        let mut other_kind = chunk[0].clone();
+        other_kind.kind = Kind::Artist;
+        add(&writer, &other_kind, "one");
+        // The last segment also keeps a second live posting for the first key.
+        if chunk.len() < 53 {
+            add(&writer, &keys[0], "two");
+        }
+        writer.commit().unwrap();
+    }
+    let absent = &keys[106];
+    for key in [&keys[0], absent] {
+        writer.delete_term(Term::from_field_text(field("pk"), &index::pk(key, "one")));
+    }
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+
+    let engine = Engine::open_recovered(&index, "recovered".into(), 7, 1).unwrap();
+    assert_eq!(engine.searcher.segment_readers().len(), 3);
+    assert_eq!(engine.contains(6, &keys), Err(Error::Stale));
+    let mut live = keys.clone();
+    live.remove(106);
+    assert!(engine.contains(7, &live).unwrap());
+    assert!(!engine.contains(7, &keys).unwrap());
+    let artist = Key {
+        kind: Kind::Artist,
+        id: absent.id.clone(),
+    };
+    assert!(engine.contains(7, &[artist]).unwrap());
+}

@@ -630,27 +630,88 @@ pub(crate) fn visit_documents(
     }
     Ok(())
 }
-pub(crate) fn contains(searcher: &tantivy::Searcher, refs: &[Key]) -> Result<bool, Error> {
-    use tantivy::{collector::Count, query::TermQuery};
-    // encode() writes one length-prefixed (kind,id) term per document. A
-    // live posting proves the same intersection without opening the dense
-    // kind list for every key. Count respects deletes, unlike doc_freq.
-    let field = searcher
-        .schema()
-        .get_field("entity")
-        .map_err(|_| Error::Schema)?;
-    for key in refs {
-        let term = tantivy::Term::from_field_text(field, &pk(key, ""));
-        let query = TermQuery::new(term, IndexRecordOption::Basic);
-        if searcher
-            .search(&query, &Count)
-            .map_err(|_| Error::Corrupt)?
-            == 0
-        {
-            return Ok(false);
-        }
+/// Exact live terms copied from the admitted reader. Keep a compact sorted
+/// table per segment, so the submission fence does not fault in postings or
+/// dictionaries after cold recovery. No hash or probabilistic membership.
+pub(crate) struct EntityPostings(Vec<EntitySegment>);
+#[derive(Default)]
+struct EntitySegment {
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+}
+impl EntitySegment {
+    fn insert(&mut self, key: &[u8]) -> Result<(), Error> {
+        let end = self.bytes.len().checked_add(key.len()).ok_or(Error::Size)?;
+        self.ends.push(u32::try_from(end).map_err(|_| Error::Size)?);
+        self.bytes.extend_from_slice(key);
+        Ok(())
     }
-    Ok(true)
+
+    fn contains(&self, key: &[u8]) -> bool {
+        let (mut start, mut end) = (0, self.ends.len());
+        while start < end {
+            let mid = start + (end - start) / 2;
+            let offset = if mid == 0 {
+                0
+            } else {
+                self.ends[mid - 1] as usize
+            };
+            let item = &self.bytes[offset..self.ends[mid] as usize];
+            match item.cmp(key) {
+                std::cmp::Ordering::Less => start = mid + 1,
+                std::cmp::Ordering::Greater => end = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+}
+impl EntityPostings {
+    pub(crate) fn open(searcher: &tantivy::Searcher) -> Result<Self, Error> {
+        use tantivy::{DocSet, TERMINATED};
+
+        let field = searcher
+            .schema()
+            .get_field("entity")
+            .map_err(|_| Error::Schema)?;
+        let segments = searcher
+            .segment_readers()
+            .iter()
+            .map(|segment| {
+                let reader = segment.inverted_index(field).map_err(|_| Error::Corrupt)?;
+                let mut terms = reader.terms().stream().map_err(|_| Error::Corrupt)?;
+                let mut live = EntitySegment::default();
+                while let Some((key, info)) = terms.next() {
+                    if info.doc_freq == 0 {
+                        continue;
+                    }
+                    if let Some(alive) = segment.alive_bitset() {
+                        let mut postings = reader
+                            .read_postings_from_terminfo(info, IndexRecordOption::Basic)
+                            .map_err(|_| Error::Corrupt)?;
+                        while postings.doc() != TERMINATED && !alive.is_alive(postings.doc()) {
+                            postings.advance();
+                        }
+                        if postings.doc() == TERMINATED {
+                            continue;
+                        }
+                    }
+                    live.insert(key)?;
+                }
+                Ok(live)
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Self(segments))
+    }
+
+    pub(crate) fn contains(&self, refs: &[Key]) -> bool {
+        refs.iter().all(|key| {
+            let term = pk(key, "");
+            self.0
+                .iter()
+                .any(|segment| segment.contains(term.as_bytes()))
+        })
+    }
 }
 
 // Reverse terms let a delta load only the affected records and the context

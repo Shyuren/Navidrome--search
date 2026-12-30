@@ -76,6 +76,7 @@ pub struct Engine {
     kb_window: Duration,
     work_kb: crate::work_kb::WorkKbHandle,
     searcher: Searcher,
+    entities: index::EntityPostings,
     kinds: typo::Kinds,
     projections: OnceLock<projections::Projections>,
     gen: String,
@@ -552,6 +553,7 @@ impl Engine {
         let searcher = index.reader().map_err(|_| Error::Unready)?.searcher();
         Ok(Self {
             kinds: typo::Kinds::load(&searcher)?,
+            entities: index::EntityPostings::open(&searcher)?,
             kb_window: Duration::from_millis(4),
             work_kb: crate::work_kb::WorkKbHandle::disabled(),
             projections: Default::default(),
@@ -586,7 +588,7 @@ impl Engine {
         if rev != self.rev {
             return Err(Error::Stale);
         }
-        index::contains(&self.searcher, refs)
+        Ok(self.entities.contains(refs))
     }
     pub(crate) fn active_contexts(&self) -> Result<usize, Error> {
         Ok(self.contexts.lock().map_err(|_| Error::Corrupt)?.len())

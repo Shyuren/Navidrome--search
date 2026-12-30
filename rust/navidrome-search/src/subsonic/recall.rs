@@ -405,10 +405,23 @@ impl<S: SearchSession> Catalog<S> {
     pub fn commit_budget(&self) -> Budget {
         self.budget.stage(self.end, Budget::HARD)
     }
-    pub fn check_commit(&self, refs: &[EntityRef], commit: &Budget) -> Flow<()> {
-        commit.check(Instant::now()).map_err(|_| Stale)?;
-        self.check_sessions(refs)?;
-        commit.check(Instant::now()).map_err(|_| Stale)
+    pub fn check_commit(
+        &self,
+        refs: &[EntityRef],
+        commit: &Budget,
+        trace: CommitTrace,
+    ) -> Flow<()> {
+        trace
+            .engine(commit.check(Instant::now()), CommitReason::CommitBudget)
+            .map_err(|_| Stale)?;
+        for session in &self.sessions {
+            trace
+                .engine(session.check(refs), CommitReason::RetainedSession)
+                .map_err(|_| Stale)?;
+        }
+        trace
+            .engine(commit.check(Instant::now()), CommitReason::CommitBudget)
+            .map_err(|_| Stale)
     }
     fn check_sessions(&self, refs: &[EntityRef]) -> Flow<()> {
         for session in &self.sessions {

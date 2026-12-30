@@ -104,11 +104,19 @@ impl Source {
         stamp: &ReadStamp,
         refs: &[EntityRef],
     ) -> Result<SnapshotSession, SearchError> {
-        let session = self.session(&Budget::default(), true)?;
+        let start = std::time::Instant::now();
+        let failed = |phase: &'static str, error: &SearchError| {
+            eprintln!("runtime_commit_guard_failed phase={phase} error_kind={} refs_count={} elapsed_ms={:.3}",
+                http::diagnostics::error_kind(error), refs.len(), start.elapsed().as_secs_f64() * 1000.0);
+        };
+        let session = self
+            .session(&Budget::default(), true)
+            .inspect_err(|e| failed("acquire", e))?;
         if session.stamp() != *stamp {
+            failed("stamp", &SearchError::Stale);
             return Err(SearchError::Stale);
         }
-        session.check(refs)?;
+        session.check(refs).inspect_err(|e| failed("entities", e))?;
         Ok(session)
     }
     fn resolve(&self, stamp: &ReadStamp, key: &EntityRef) -> Option<InstanceRef> {
@@ -204,10 +212,18 @@ impl subsonic::Runtime for Source {
         route: RoutingEpoch,
         refs: &[EntityRef],
     ) -> Option<Self::Guard> {
+        self.guard_checked(stamp, route, refs).ok()
+    }
+    fn guard_checked(
+        &self,
+        stamp: &ReadStamp,
+        route: RoutingEpoch,
+        refs: &[EntityRef],
+    ) -> Result<Self::Guard, SearchError> {
         if route != self.route().routing_epoch {
-            return None;
+            return Err(SearchError::Stale);
         }
-        self.checked(stamp, refs).ok()
+        self.checked(stamp, refs)
     }
     fn approval(
         &self,
@@ -498,6 +514,8 @@ fn status_response(
         "last_poll": poll,
         "last_publish": publish,
         "search_counts": http::diagnostics::snapshot(),
+        "last_subsonic_503_commit_reason": http::diagnostics::last_commit(false),
+        "last_native_503_commit_reason": http::diagnostics::last_commit(true),
         "errors": errors
     });
     memory(&mut body);

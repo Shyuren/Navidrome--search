@@ -1,4 +1,5 @@
 use crate::http::diagnostics::Event;
+use crate::http::diagnostics::{CommitReason, CommitTrace};
 mod json;
 mod recall;
 mod spec;
@@ -398,6 +399,7 @@ impl<Source: Backend> NativeHook<Source> {
         };
         *committing = true;
         *stage = Event::native_503_commit;
+        let trace = CommitTrace::native();
         let source = self.source.clone();
         let (start, end) = (spec.start, spec.end);
         let check = budget.clone();
@@ -406,29 +408,57 @@ impl<Source: Backend> NativeHook<Source> {
         let total = rows.len();
         let proof = VerifiedRefs(stamp.clone(), refs.clone());
         let fence = move || {
-            let guard = source
-                .commit_guard(&stamp, &refs, &records)
+            let guard = trace
+                .engine(
+                    source.commit_guard(&stamp, &refs, &records),
+                    CommitReason::RuntimeGuard,
+                )
                 .map_err(|_| Stop::Unavailable)?;
             if check.is_cancelled() {
+                trace.fail(CommitReason::Cancelled);
                 return Err(Stop::Cancelled);
             }
-            if source.aliases().alias_version != aliases.alias_version
-                || source.approvals(&stamp).as_deref() != Ok(records.as_ref())
-                || session.stamp() != stamp
-                || source.check_submission(&session, &refs, &commit).is_err()
-                || check.is_cancelled()
-                || Instant::now() >= deadline
+            let reason = if source.aliases().alias_version != aliases.alias_version {
+                Some(CommitReason::AliasChanged)
+            } else if source.approvals(&stamp).as_deref() != Ok(records.as_ref()) {
+                Some(CommitReason::ApprovalChanged)
+            } else if session.stamp() != stamp {
+                Some(CommitReason::SessionStampChanged)
+            } else if trace
+                .engine(
+                    source.check_submission(&session, &refs, &commit),
+                    CommitReason::RetainedSession,
+                )
+                .is_err()
             {
+                return Err(Stop::Unavailable);
+            } else if check.is_cancelled() {
+                Some(CommitReason::Cancelled)
+            } else if Instant::now() >= deadline {
+                Some(CommitReason::CommitBudget)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                trace.fail(reason);
                 return Err(Stop::Unavailable);
             }
             Ok(Box::new(guard) as Box<dyn Send>)
         };
-        let (data, fence) = self
-            .work(move || {
-                let _guard = fence()?;
-                Ok((transport::encode(&rows, start, end), fence))
-            })
-            .await?;
+        let slot = self.workers.clone().try_acquire_owned().map_err(|_| {
+            trace.fail(CommitReason::WorkerCapacity);
+            Stop::Unavailable
+        })?;
+        let (data, fence) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let _guard = fence()?;
+            Ok::<_, Stop>((transport::encode(&rows, start, end), fence))
+        })
+        .await
+        .map_err(|_| {
+            trace.fail(CommitReason::WorkerJoin);
+            Stop::Unavailable
+        })??;
         let mut response = render(headers, data, total, fence()?);
         if truncated || spec.end > WINDOW {
             response.headers_mut().insert(
@@ -473,6 +503,7 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
         };
         let mut committing = false;
         let mut stage = Event::native_503_recall;
+        let request_trace = CommitTrace::native();
         match tokio::time::timeout_at(
             end,
             self.enhance(
@@ -493,6 +524,9 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
                 if committing
                     || matches!(stage, Event::native_503_library | Event::native_503_second) =>
             {
+                if committing {
+                    request_trace.fail(CommitReason::RequestDeadline);
+                }
                 stage.record();
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             }

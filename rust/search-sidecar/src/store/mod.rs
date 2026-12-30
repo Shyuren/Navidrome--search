@@ -1734,15 +1734,27 @@ impl Catalog {
             e.rank_cancel(r, cancel)
         }
     }
-    fn lease_kb(&self, id: &str, enhanced: bool) -> R<Option<Arc<dyn KbReader>>> {
-        let s = self.lock()?;
-        let l = s.leases.get(id).ok_or(Error::Stale)?;
-        require(l.enhanced == enhanced)?;
-        Ok(l.kb.clone())
-    }
     pub fn check_endpoint(&self, r: Check, enhanced: bool) -> R<CheckReply> {
-        self.lease_kb(&r.lease, enhanced)?;
-        self.check(r)
+        self.check_locked(r, Some(enhanced))
+    }
+    fn check_locked(&self, r: Check, enhanced: Option<bool>) -> R<CheckReply> {
+        // Validate the catalog once and bind both endpoint identity and the
+        // entity check to the same published revision under this lock.
+        let s = self.lock()?;
+        let l = s.leases.get(&r.lease).ok_or(Error::Stale)?;
+        require(enhanced.is_none_or(|mode| l.enhanced == mode))?;
+        let valid = l.rev == r.rev
+            && l.rev == s.m.rev
+            && s.engine
+                .as_ref()
+                .ok_or(Error::Unready)?
+                .contains(r.rev, &r.refs)?;
+        Ok(CheckReply {
+            v: 1,
+            rid: r.rid,
+            valid,
+            epoch: s.m.rev,
+        })
     }
     pub fn release_endpoint(&self, r: Release, enhanced: bool) -> R<ReleaseReply> {
         // Releasing memory must also work after a failed manifest validation.
@@ -2542,20 +2554,7 @@ impl Store for Catalog {
         self.acquire_endpoint(r, false)
     }
     fn check(&self, r: Check) -> R<CheckReply> {
-        let s = self.lock()?;
-        let l = s.leases.get(&r.lease).ok_or(Error::Stale)?;
-        let valid = l.rev == r.rev
-            && l.rev == s.m.rev
-            // The active engine is replaced under this lock on every revision.
-            // Recheck live postings on its reader, never the lease's old engine
-            // or a newly opened writer reader inside the first-write fence.
-            && s.engine.as_ref().ok_or(Error::Unready)?.contains(r.rev, &r.refs)?;
-        Ok(CheckReply {
-            v: 1,
-            rid: r.rid,
-            valid,
-            epoch: s.m.rev,
-        })
+        self.check_locked(r, None)
     }
     fn release(&self, r: Release) -> R<ReleaseReply> {
         let mut s = self.lock()?;

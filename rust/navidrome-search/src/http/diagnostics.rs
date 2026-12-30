@@ -1,5 +1,104 @@
 //! Process totals. Closed field names only, no request-derived labels.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::{sync::Mutex, time::Instant};
+
+/// Closed labels only: never format an engine error or request data here.
+#[derive(Clone, Copy)]
+pub(crate) enum CommitReason {
+    PrimaryDeadline,
+    CommitBudget,
+    RuntimeGuard,
+    RetainedSession,
+    EncodeDeadline,
+    AliasChanged,
+    RouteStampChanged,
+    ApprovalChanged,
+    SessionStampChanged,
+    RequestDeadline,
+    Cancelled,
+    ProofInsert,
+    WorkerCapacity,
+    WorkerJoin,
+}
+impl CommitReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::PrimaryDeadline => "primary_deadline",
+            Self::CommitBudget => "commit_budget_expired",
+            Self::RuntimeGuard => "runtime_guard",
+            Self::RetainedSession => "retained_session_check_commit",
+            Self::EncodeDeadline => "encode_deadline",
+            Self::AliasChanged => "alias_changed",
+            Self::RouteStampChanged => "route_stamp_changed",
+            Self::ApprovalChanged => "approval_changed",
+            Self::SessionStampChanged => "session_stamp_changed",
+            Self::RequestDeadline => "request_deadline",
+            Self::Cancelled => "cancelled",
+            Self::ProofInsert => "proof_insert",
+            Self::WorkerCapacity => "commit_worker_capacity",
+            Self::WorkerJoin => "commit_worker_join",
+        }
+    }
+}
+static SUBSONIC_COMMIT: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+static NATIVE_COMMIT: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+pub(crate) struct CommitTrace {
+    native: bool,
+    start: Instant,
+}
+impl CommitTrace {
+    pub(crate) fn subsonic() -> Self {
+        Self {
+            native: false,
+            start: Instant::now(),
+        }
+    }
+    pub(crate) fn native() -> Self {
+        Self {
+            native: true,
+            start: Instant::now(),
+        }
+    }
+    pub(crate) fn fail(self, reason: CommitReason) {
+        self.failure(reason, None);
+    }
+    fn failure(self, reason: CommitReason, error_kind: Option<&'static str>) {
+        let protocol = if self.native { "native" } else { "subsonic" };
+        let reason = reason.label();
+        let elapsed_ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("search_commit_failed protocol={protocol} reason={reason} error_kind={} elapsed_ms={elapsed_ms:.3}", error_kind.unwrap_or("none"));
+        let slot = if self.native {
+            &NATIVE_COMMIT
+        } else {
+            &SUBSONIC_COMMIT
+        };
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+            serde_json::json!({"reason":reason,"elapsed_ms":elapsed_ms,"error_kind":error_kind}),
+        );
+    }
+    pub(crate) fn observe<T, E>(self, result: Result<T, E>, reason: CommitReason) -> Result<T, E> {
+        result.inspect_err(|_| self.fail(reason))
+    }
+    pub(crate) fn engine<T>(
+        self,
+        result: Result<T, search_runtime::SearchError>,
+        reason: CommitReason,
+    ) -> Result<T, search_runtime::SearchError> {
+        result.inspect_err(|error| self.failure(reason, Some(error_kind(error))))
+    }
+}
+pub(crate) fn last_commit(native: bool) -> serde_json::Value {
+    let slot = if native {
+        &NATIVE_COMMIT
+    } else {
+        &SUBSONIC_COMMIT
+    };
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or(serde_json::Value::Null)
+}
 macro_rules! counters {
     ($($id:ident),*)=>{
         #[allow(non_camel_case_types)]
@@ -100,3 +199,27 @@ counters!(
     native_503_projection_evidence,
     extensions_merged
 );
+
+// Exhaustive matching prevents request-derived error text from reaching logs.
+pub(crate) fn error_kind(error: &search_runtime::SearchError) -> &'static str {
+    match error {
+        search_runtime::SearchError::Deadline => "deadline",
+        search_runtime::SearchError::Cancelled => "cancelled",
+        search_runtime::SearchError::Stale => "stale",
+        search_runtime::SearchError::Engine(error) => {
+            use search_runtime::search_sidecar::wire::Error;
+            match error {
+                Error::Invalid => "engine_invalid",
+                Error::Denied => "engine_denied",
+                Error::Stale => "engine_stale",
+                Error::Conflict => "engine_conflict",
+                Error::Size => "engine_size",
+                Error::Schema => "engine_schema",
+                Error::Busy => "engine_busy",
+                Error::Unready => "engine_unready",
+                Error::Corrupt => "engine_corrupt",
+                Error::Deadline => "engine_deadline",
+            }
+        }
+    }
+}

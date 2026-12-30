@@ -1,4 +1,5 @@
 mod fixture;
+mod overflow;
 mod production;
 mod sealed;
 use axum::{
@@ -265,6 +266,7 @@ async fn main() {
     let sub = "/rest/search3.view?query=%E9%AB%98%E8%BE%BEseed&songCount=20&f=json";
     let native =
         "/api/song?filter=%7B%22title%22%3A%22%E9%AB%98%E8%BE%BEseed%22%7D&_start=0&_end=20";
+    overflow::check(&temp.0, &authority.rows).await;
     sealed::check(&temp.0, &url, &authority.rows, sub, &mock).await;
     production::check(&temp.0, &url, &authority.rows, sub, native).await;
     production::wan::check(&temp.0, &authority.rows).await;

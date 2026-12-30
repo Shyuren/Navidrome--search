@@ -1,6 +1,7 @@
 //! Subsonic IDs hook. Install with http::managed_router and the same publication
 //! control as Runtime. Apply legacy_query as an outer middleware for old clients.
 use crate::http::diagnostics::Event as Metric;
+use crate::http::diagnostics::{CommitReason, CommitTrace};
 mod codec;
 mod recall;
 #[cfg(test)]
@@ -99,6 +100,14 @@ pub trait Runtime: Send + Sync + 'static {
         route: RoutingEpoch,
         refs: &[EntityRef],
     ) -> Option<Self::Guard>;
+    fn guard_checked(
+        &self,
+        stamp: &ReadStamp,
+        route: RoutingEpoch,
+        refs: &[EntityRef],
+    ) -> Result<Self::Guard, SearchError> {
+        self.guard(stamp, route, refs).ok_or(SearchError::Stale)
+    }
     /// Return only unique, instance-bound approvals for this exact ReadStamp.
     fn approval(&self, stamp: &ReadStamp, library: &str, key: &EntityRef) -> Option<Approval>;
 }
@@ -408,11 +417,18 @@ impl<R: Runtime> Hook<R> {
         let meta = &scope.meta;
         if scope.target.is_empty() {
             *stage = Metric::subsonic_503_commit;
+            let trace = CommitTrace::subsonic();
             let deadline = (Instant::now() + Budget::HARD).min(c.deadline.into_std());
             let (stamp, route) = self.runtime.current();
-            let _guard = self.runtime.guard(&stamp, route, &[]).ok_or(Stale)?;
+            let _guard = trace
+                .engine(
+                    self.runtime.guard_checked(&stamp, route, &[]),
+                    CommitReason::RuntimeGuard,
+                )
+                .map_err(|_| Stale)?;
             let response = render(s, meta, vec![])?;
             if Instant::now() >= deadline {
+                trace.fail(CommitReason::EncodeDeadline);
                 return Err(Stale);
             }
             proof
@@ -423,7 +439,10 @@ impl<R: Runtime> Hook<R> {
                     route,
                     refs: vec![],
                 })
-                .map_err(|_| Stale)?;
+                .map_err(|_| {
+                    trace.fail(CommitReason::ProofInsert);
+                    Stale
+                })?;
             return Ok(response);
         }
         if s.pages.iter().any(|p| p.end() > 5000) {
@@ -577,24 +596,39 @@ impl<R: Runtime> Hook<R> {
         // checks run under the request deadline, outside the commit stage.
         c.recheck(&scope).await?;
         *stage = Metric::subsonic_503_commit;
+        let trace = CommitTrace::subsonic();
         if !self.config.wan && plan.items.is_empty() {
-            catalog.check_primary()?;
+            trace.observe(catalog.check_primary(), CommitReason::PrimaryDeadline)?;
         }
         let commit = catalog.commit_budget();
-        commit.check(Instant::now()).map_err(|_| Stale)?;
-        let _guard = self
-            .runtime
-            .guard(&catalog.stamp, catalog.route, &refs)
-            .ok_or(Stale)?;
-        catalog.check_commit(&refs, &commit)?;
+        trace
+            .engine(commit.check(Instant::now()), CommitReason::CommitBudget)
+            .map_err(|_| Stale)?;
+        let _guard = trace
+            .engine(
+                self.runtime
+                    .guard_checked(&catalog.stamp, catalog.route, &refs),
+                CommitReason::RuntimeGuard,
+            )
+            .map_err(|_| Stale)?;
+        catalog.check_commit(&refs, &commit, trace)?;
         let response = render(s, meta, ranked)?;
-        if !self.expander.is_current(&catalog.aliases)
-            || self.runtime.current() != (catalog.stamp.clone(), catalog.route)
-            || tokio::time::Instant::now() >= c.deadline
-        {
+        let reason = if !self.expander.is_current(&catalog.aliases) {
+            Some(CommitReason::AliasChanged)
+        } else if self.runtime.current() != (catalog.stamp.clone(), catalog.route) {
+            Some(CommitReason::RouteStampChanged)
+        } else if tokio::time::Instant::now() >= c.deadline {
+            Some(CommitReason::RequestDeadline)
+        } else if commit.check(Instant::now()).is_err() {
+            Some(CommitReason::EncodeDeadline)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            trace.fail(reason);
             return Err(Stale);
         }
-        catalog.check_commit(&refs, &commit)?;
+        catalog.check_commit(&refs, &commit, trace)?;
         proof
             .0
             .set(CommitGuard {
@@ -603,7 +637,10 @@ impl<R: Runtime> Hook<R> {
                 route: catalog.route,
                 refs,
             })
-            .map_err(|_| Stale)?;
+            .map_err(|_| {
+                trace.fail(CommitReason::ProofInsert);
+                Stale
+            })?;
         Ok(response)
     }
 }
