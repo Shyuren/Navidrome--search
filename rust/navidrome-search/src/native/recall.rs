@@ -20,7 +20,7 @@ impl Drop for Cancel {
 fn usable(set: &CandidateSet, spec: &NativeSpec, libraries: &[String], term: &str) -> bool {
     let mut seen = HashSet::new();
     let length = term.chars().count() as u64;
-    set.hits.len() <= 65
+    set.hits.len() <= super::RECALL_LIMIT
         && set.hits.iter().all(|hit| {
             hit.key.kind == spec.kind
                 && libraries.contains(&hit.library)
@@ -66,11 +66,15 @@ pub(super) fn merge(
     }
     let (mut strong, weak): (Vec<_>, Vec<_>) =
         hits.into_iter().partition(|candidate| !candidate.weak());
-    Event::extensions_merged.add(added.len().min(65usize.saturating_sub(strong.len())));
+    Event::extensions_merged.add(
+        added
+            .len()
+            .min(super::RECALL_LIMIT.saturating_sub(strong.len())),
+    );
     strong.extend(added);
     strong.extend(weak);
-    *truncated |= strong.len() > 65;
-    strong.truncate(65);
+    *truncated |= strong.len() > super::RECALL_LIMIT;
+    strong.truncate(super::RECALL_LIMIT);
     strong
 }
 

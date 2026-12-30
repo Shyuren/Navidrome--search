@@ -32,6 +32,9 @@ pub use verify::Approval;
 pub(crate) use verify::{echo, metadata, number_echo, PublicScope};
 use verify::{entities, Verified};
 
+const WINDOW: usize = 128;
+const RECALL_LIMIT: usize = WINDOW + 1;
+
 impl crate::http::NativeScope {
     async fn resolve(self, caller: &Caller<'_>) -> Result<Vec<i32>, Stop> {
         match self {
@@ -156,6 +159,32 @@ impl<Source: Backend> NativeHook<Source> {
         .await
         .map_err(|_| Stop::Unavailable)?
     }
+    async fn hydrate(
+        &self,
+        caller: &Caller<'_>,
+        batches: &[spec::Batch],
+        reread: bool,
+    ) -> Result<(axum::http::HeaderMap, Vec<json::Object>), Stop> {
+        let mut headers = axum::http::HeaderMap::new();
+        let mut rows = Vec::new();
+        let mut remaining = transport::LIMIT;
+        for batch in batches {
+            let unreadable = if reread {
+                Stop::Unavailable
+            } else {
+                Stop::Fallback
+            };
+            let (response, data) = caller.read(&batch.uri, unreadable).await?;
+            remaining = remaining.checked_sub(data.len()).ok_or(Stop::Unavailable)?;
+            headers = response;
+            let selected = batch.selected.clone();
+            rows.extend(
+                self.work(move || entities(&data, &selected).ok_or(Stop::Unavailable))
+                    .await?,
+            );
+        }
+        Ok((headers, rows))
+    }
     async fn enhance(
         &self,
         spec: &NativeSpec,
@@ -164,7 +193,7 @@ impl<Source: Backend> NativeHook<Source> {
         committing: &mut bool,
         stage: &mut Event,
     ) -> Result<Response, Stop> {
-        if spec.start >= 64 || !self.source.ready() {
+        if spec.start >= WINDOW || !self.source.ready() {
             return Err(Stop::Fallback);
         }
         let _slot = self.slots.try_acquire().map_err(|_| Stop::Fallback)?;
@@ -201,18 +230,17 @@ impl<Source: Backend> NativeHook<Source> {
             (headers, vec![], vec![])
         } else {
             let primary_count = hits.len();
-            let batch = spec
-                .batch(
+            truncated |= hits.len() > WINDOW;
+            let batches = spec
+                .batches(
                     self.base,
-                    hits.iter().map(|candidate| candidate.hit.key.id.as_str()),
+                    hits.iter()
+                        .take(WINDOW)
+                        .map(|candidate| candidate.hit.key.id.as_str()),
                 )
                 .ok_or(Stop::Fallback)?;
             *stage = Event::native_503_decode;
-            let (_, initial) = caller.get(&batch.uri).await?;
-            let selected = batch.selected.clone();
-            let initial = self
-                .work(move || entities(&initial, &selected).ok_or(Stop::Unavailable))
-                .await?;
+            let (_, initial) = self.hydrate(&caller, &batches, false).await?;
             let inferred = if infer && initial.iter().any(verify::missing_library) {
                 // A successful same-pool Native ID read proves caller access. Only
                 // an artist may omit its library in the managed catalog.
@@ -318,10 +346,14 @@ impl<Source: Backend> NativeHook<Source> {
                 .await?;
             *stage = Event::native_503_second;
             let request_kind = spec.kind;
-            let (headers, data) = caller.read(&batch.uri, Stop::Unavailable).await?;
+            let (headers, final_rows) = self.hydrate(&caller, &batches, true).await?;
+            let sort = spec.sort.clone().filter(|_| upstream && batches.len() > 1);
+            let desc = spec
+                .params
+                .iter()
+                .any(|(k, v)| k == "_order" && v == "DESC");
             let rows = self
                 .work(move || {
-                    let final_rows = entities(&data, &batch.selected).ok_or(Stop::Unavailable)?;
                     let changed = initial != final_rows;
                     if final_rows.iter().any(|row| {
                         !PublicScope::row(request_kind).safe_reread(row, !changed, &secrets)
@@ -337,16 +369,32 @@ impl<Source: Backend> NativeHook<Source> {
                             .interleave(&mut ranked, &recordings, |id| Some(id.as_str()))
                             .ok_or(Stop::Unavailable)?;
                     }
-                    verified.ordered(ranked, upstream).ok_or(Stop::Unavailable)
+                    let mut rows = verified
+                        .ordered(ranked, upstream)
+                        .ok_or(Stop::Unavailable)?;
+                    // Explicit upstream ordering is local to each ID batch.
+                    if let Some(field) = sort {
+                        rows.sort_by(|a, b| {
+                            let order = a
+                                .get(&field)
+                                .and_then(json::Value::text)
+                                .cmp(&b.get(&field).and_then(json::Value::text));
+                            if desc {
+                                order.reverse()
+                            } else {
+                                order
+                            }
+                        });
+                    }
+                    Ok(rows)
                 })
                 .await?;
             // A missed optional worker may still serve the fully verified primary
             // prefix on page one. Never infer exhaustion or serve an empty page.
             let verified_prefix = primary_only && spec.start == 0 && rows.len() == primary_count;
-            if (batch.truncated || (truncated && !verified_prefix)) && rows.len() < spec.end {
+            if truncated && !verified_prefix && spec.end <= WINDOW && rows.len() < spec.end {
                 return Err(Stop::Fallback);
             }
-            truncated |= batch.truncated;
             (headers, rows, refs)
         };
         *committing = true;
@@ -383,7 +431,7 @@ impl<Source: Backend> NativeHook<Source> {
             })
             .await?;
         let mut response = render(headers, data, total, fence()?);
-        if truncated {
+        if truncated || spec.end > WINDOW {
             response.headers_mut().insert(
                 "x-search-truncated",
                 axum::http::HeaderValue::from_static("true"),

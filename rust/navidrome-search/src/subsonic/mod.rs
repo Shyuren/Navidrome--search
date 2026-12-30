@@ -37,6 +37,9 @@ use upstream::*;
 use verify::*;
 use Kind::*;
 const LIMIT: usize = 4 << 20;
+const STOCK_WINDOW: usize = 64;
+const WIDE_WINDOW: usize = 128;
+const WAN_READS: usize = 12;
 const AUTH: [&str; 9] = ["u", "t", "s", "p", "c", "v", "f", "format", "player"];
 const GROUPS: [Kind; 3] = [Artist, Album, Song];
 pub(crate) fn caller_libraries(body: &[u8]) -> Option<Vec<i32>> {
@@ -124,7 +127,7 @@ impl<R: Runtime> Hook<R> {
             expander: expander.into(),
             config,
             searches: Semaphore::new(4),
-            reads: Arc::new(Semaphore::new(12)),
+            reads: Arc::new(Semaphore::new(WAN_READS)),
             batch_slot: Semaphore::new(1),
         }
     }
@@ -465,6 +468,14 @@ impl<R: Runtime> Hook<R> {
             reason.record();
             return Err(Unavailable);
         }
+        if !s.legacy()
+            && s.pages
+                .iter()
+                .all(|p| p.count == 0 || p.offset >= WIDE_WINDOW)
+        {
+            Metric::subsonic_fallback_window.record();
+            return Err(Unavailable);
+        }
         let wide = batch.is_none()
             && self.config.wan
             && !s.legacy()
@@ -473,7 +484,13 @@ impl<R: Runtime> Hook<R> {
                 > Duration::from_millis(800);
         *stage = Metric::subsonic_503_recall;
         let catalog = self.recall(s, &scope, wide, c.deadline.into_std())?;
-        let cap = if wide {
+        let cap = if s.legacy() {
+            if batch.is_some() || catalog.work_songs() {
+                64
+            } else {
+                24
+            }
+        } else if wide {
             // The first authorization includes a cold connection. Measure the
             // mandatory pre-read recheck too before sizing the spare window.
             *stage = Metric::subsonic_503_hydrate;
@@ -487,19 +504,20 @@ impl<R: Runtime> Hook<R> {
                 .saturating_duration_since(tokio::time::Instant::now())
                 .saturating_sub(Budget::HARD);
             let rounds = remaining.as_millis() / rtt.as_millis().max(1);
-            let estimate = ((rounds.saturating_sub(2) / 2) * 12).min(64) as usize;
+            let estimate = ((rounds.saturating_sub(2) / 2) * WAN_READS as u128)
+                .min(WIDE_WINDOW as u128) as usize;
             // RTT can trim spares but cannot rule out the requested page.
             let required = s
                 .pages
                 .iter()
-                .filter(|page| page.count > 0)
-                .map(Page::end)
+                .filter(|page| page.count > 0 && page.offset < WIDE_WINDOW)
+                .map(|page| page.end().min(WIDE_WINDOW))
                 .sum::<usize>();
-            estimate.max(required.min(64))
+            estimate.max(required.min(WIDE_WINDOW))
         } else if batch.is_some() || catalog.work_songs() {
-            64
+            WIDE_WINDOW
         } else {
-            24
+            STOCK_WINDOW
         };
         let plan = catalog
             .plan(s, cap)

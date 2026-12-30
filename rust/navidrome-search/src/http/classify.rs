@@ -373,7 +373,7 @@ fn native_aliases_canonicalize_before_fallback() {
         ("NaMe=&%71=demo", "name", Endpoint::Artist),
         ("q=demo&%4Eame=demo", "name", Endpoint::Album),
     ] {
-        let mut req = Request::get(format!("/?{key}&_start=64&_end=65"))
+        let mut req = Request::get(format!("/?{key}&_start=128&_end=129"))
             .body(Body::empty())
             .unwrap();
         let (_, term) = native_params(&mut req, endpoint, Mode::Ids)
@@ -382,7 +382,7 @@ fn native_aliases_canonicalize_before_fallback() {
         assert_eq!(term, "demo");
         assert_eq!(
             req.uri().query().unwrap(),
-            format!("{field}=demo&_start=64&_end=65")
+            format!("{field}=demo&_start=128&_end=129")
         );
     }
     let mut req = Request::get("/?TITLE=other&%71=demo")

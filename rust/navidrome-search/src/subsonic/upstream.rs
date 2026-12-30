@@ -356,7 +356,7 @@ impl Caller {
         let mut pending = None;
         loop {
             if pending.is_none() && (wide || reads.is_empty()) {
-                let width = if wide { 12 } else { 6 };
+                let width = if wide { WAN_READS } else { 6 };
                 for (i, candidate) in queue.by_ref().take(width - reads.len()) {
                     let (caller, scope, slots, key) = (
                         self.clone(),
@@ -402,14 +402,14 @@ impl Caller {
         scope: &Scope,
         plan: &Plan<'_>,
     ) -> Flow<Vec<Option<Obj>>> {
-        let peer = b.peer();
+        let mut peer = b.peer();
         if !self.batch_auth || !peer.valid(stamp) {
             return Err(Unavailable);
         }
         if plan.items.is_empty() {
             return Ok(vec![]);
         }
-        let mut form = format!(
+        let mut prefix = format!(
             "{}&shape={}",
             self.auth,
             match s.op {
@@ -419,18 +419,35 @@ impl Caller {
             }
         );
         for id in &scope.target {
-            form.push_str(&format!("&musicFolderId={id}"))
+            prefix.push_str(&format!("&musicFolderId={id}"))
         }
-        for c in &plan.items {
-            form.push_str(&format!(
-                "&{}Id={}",
-                name(c.hit.key.kind),
-                escape(&c.hit.key.id)
-            ))
+        let mut rows = Vec::with_capacity(plan.items.len());
+        let max_items = 64.min(128usize.saturating_sub(prefix.split('&').count()));
+        loop {
+            let start = rows.len();
+            let mut form = prefix.clone();
+            let mut end = start;
+            for candidate in plan.items[start..].iter().take(max_items) {
+                let key = &candidate.hit.key;
+                let pair = format!("&{}Id={}", name(key.kind), escape(&key.id));
+                if form.len() + pair.len() > 65536 {
+                    break;
+                }
+                form.push_str(&pair);
+                end += 1;
+            }
+            require(end > start)?;
+            let m = self.frame(b.resolve(peer, form).await).await?;
+            rows.extend(batch_rows(&m, scope, &plan.items[start..end])?);
+            if end == plan.items.len() {
+                break;
+            }
+            peer = b.peer();
+            if !peer.valid(stamp) {
+                return Err(Unavailable);
+            }
         }
-        require(form.len() <= 65536 && form.split('&').count() <= 128 && plan.items.len() <= 64)?;
-        let m = self.frame(b.resolve(peer, form).await).await?;
-        batch_rows(&m, scope, plan)
+        Ok(rows)
     }
     fn inspect(
         &self,
@@ -582,7 +599,7 @@ impl Scope {
         (&self.allowed, &self.meta)
     }
 }
-pub(super) fn batch_rows(m: &Obj, scope: &Scope, plan: &Plan<'_>) -> Flow<Vec<Option<Obj>>> {
+pub(super) fn batch_rows(m: &Obj, scope: &Scope, items: &[&Candidate]) -> Flow<Vec<Option<Obj>>> {
     require(m.get("version").and_then(V::string) == Some("1.16.1"))?;
     let data = m.get("resolve").and_then(V::object).ok_or(Unsafe)?;
     require(
@@ -599,13 +616,12 @@ pub(super) fn batch_rows(m: &Obj, scope: &Scope, plan: &Plan<'_>) -> Flow<Vec<Op
                 .as_ref()
                 == Some(&scope.target),
     )?;
-    let mut rows = vec![None; plan.items.len()];
+    let mut rows = vec![None; items.len()];
     for k in GROUPS {
         for item in array(data, name(k)).ok_or(Unsafe)? {
             let obj = item.object().ok_or(Unsafe)?;
             let id = obj.get("id").and_then(V::string).ok_or(Unsafe)?;
-            let i = plan
-                .items
+            let i = items
                 .iter()
                 .position(|c| c.hit.key.kind == k && c.hit.key.id == id)
                 .ok_or(Unsafe)?;

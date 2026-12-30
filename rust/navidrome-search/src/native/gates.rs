@@ -118,16 +118,23 @@ async fn fixture(count: usize) -> Harness {
 async fn bounds_and_windows() {
     for (count, visible, start, end, enhanced) in [
         (64, 64, 63, 64, true),
-        (65, 64, 63, 64, true),
-        (65, 63, 63, 64, false),
-        (65, 19, 0, 20, false),
-        (65, 20, 0, 20, true),
+        (128, 128, 127, 128, true),
+        (129, 128, 127, 128, true),
+        (129, 127, 127, 128, false),
+        (129, 19, 0, 20, false),
+        (129, 20, 0, 20, true),
         (12, 9, 10, 20, true),
         (37, 37, 0, 10, true),
     ] {
         let harness = fixture(count).await;
+        let batches = count.min(128).div_ceil(64);
         for _ in 0..2 {
-            harness.push(reply(200, rows("title", visible)))
+            for i in 0..batches {
+                harness.push(reply(
+                    200,
+                    rows_for("title", i * 64..visible.min((i + 1) * 64)),
+                ))
+            }
         }
         if !enhanced {
             harness.push(reply(200, "[]"))
@@ -144,12 +151,14 @@ async fn bounds_and_windows() {
             assert_eq!(items.len(), visible.min(end).saturating_sub(start))
         }
         let log = harness.seen.lock().unwrap();
-        assert_eq!(log.len(), if enhanced { 2 } else { 3 });
+        assert_eq!(log.len(), batches * 2 + usize::from(!enhanced));
         assert_eq!(log[0].0.matches("id=").count(), count.min(64));
-        assert_eq!(log[0].0, log[1].0)
+        for i in 0..batches {
+            assert_eq!(log[i].0, log[i + batches].0)
+        }
     }
     for raw in [
-        "q=test&_start=64&_end=65",
+        "q=test&_start=128&_end=129",
         "q=test&library_id=2",
         "q=test&id=absent",
     ] {
@@ -492,7 +501,7 @@ async fn fallback_errors_discard_upstream_credentials() {
     ] {
         let harness = fixture(1).await;
         harness.push(reply(status, data));
-        let result = harness.run(SONG, "q=test&_start=64&_end=65").await;
+        let result = harness.run(SONG, "q=test&_start=128&_end=129").await;
         assert_eq!(result.status(), status);
         assert!(body(result).await.is_empty());
         assert_eq!(harness.seen.lock().unwrap().len(), 1);
@@ -642,7 +651,7 @@ async fn song_fallback_allows_only_public_extension_fields() {
         let h = fixture(1).await;
         let row = serde_json::json!([{"extension":{(key):"blue"}}]).to_string();
         h.push(reply(200, row.clone()));
-        let response = h.run(SONG, "q=test&_start=64&_end=65").await;
+        let response = h.run(SONG, "q=test&_start=128&_end=129").await;
         assert_eq!(response.status(), status, "{key}");
         if status == 200 {
             assert_eq!(body(response).await, row);
@@ -662,7 +671,7 @@ async fn song_credentials_and_shape_fail_closed_at_each_read() {
         ("blue", json!({"myToken":"other"}), false),
     ] {
         for (raw, reads) in [
-            ("q=test&_start=64&_end=65", 1),
+            ("q=test&_start=128&_end=129", 1),
             ("q=test", 1),
             ("q=test", 2),
         ] {
@@ -720,8 +729,8 @@ async fn bearer_song(h: &Harness, query: &str, secret: &str) -> Response {
     response
 }
 
-const DEEP: &str = "q=test&_start=64&_end=65";
-const PERCENT: &str = "_filters=%7B%22title%22%3A%22100%25real%22%7D&_start=64&_end=65";
+const DEEP: &str = "q=test&_start=128&_end=129";
+const PERCENT: &str = "_filters=%7B%22title%22%3A%22100%25real%22%7D&_start=128&_end=129";
 
 #[tokio::test]
 async fn unparsed_filters_still_validate_the_fallback() {
@@ -920,4 +929,100 @@ async fn native_passthrough_keeps_unrelated_set_cookie_after_echo() {
     let mut cookies = response.headers().get_all("set-cookie").iter();
     assert_eq!(cookies.next().unwrap(), session);
     assert!(cookies.next().is_none());
+}
+
+#[tokio::test]
+async fn window_pages_verify_each_shard_before_global_pagination() {
+    for (path, field) in [
+        (SONG, "title"),
+        ("/api/artist", "name"),
+        ("/api/album", "name"),
+    ] {
+        for (count, visible, start, end, truncated) in [
+            (100, 100, 0, 100, false),
+            (128, 128, 0, 128, false),
+            (129, 128, 0, 100, true),
+            (129, 128, 0, 500, true),
+            (129, 103, 90, 500, true),
+        ] {
+            let h = fixture(count).await;
+            for _ in 0..2 {
+                h.push(reply(200, rows(field, 64)));
+                h.push(reply(200, rows_for(field, 64..visible)));
+            }
+            let r = h
+                .run(path, &format!("q=test&_start={start}&_end={end}"))
+                .await;
+            assert_eq!(r.status(), 200);
+            assert_eq!(r.headers()["x-total-count"], visible.to_string());
+            assert_eq!(
+                r.headers()
+                    .get("x-search-truncated")
+                    .map(|v| v.to_str().unwrap()),
+                truncated.then_some("true")
+            );
+            let page: Vec<serde_json::Value> = serde_json::from_str(&body(r).await).unwrap();
+            assert_eq!(page.len(), visible.min(end) - start);
+            for (i, row) in page.iter().enumerate() {
+                assert_eq!(row["id"], id(start + i));
+            }
+            let log = h.seen.lock().unwrap();
+            assert_eq!(log.len(), 4);
+            for (i, (uri, headers)) in log.iter().enumerate() {
+                assert_eq!(headers["authorization"], "fixture");
+                assert_eq!(headers["cookie"], "caller=1");
+                assert_eq!(uri, &log[i % 2].0);
+                assert_eq!(
+                    uri.matches("id=").count(),
+                    if i % 2 == 0 { 64 } else { count.min(128) - 64 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn encoded_urls_split_before_id_limit() {
+    let spec = parse(SONG, "q=test&year=2000").unwrap();
+    let ids = (0..80)
+        .map(|i| format!("{i}{}", "曲&".repeat(20)))
+        .collect::<Vec<_>>();
+    let batches = spec.batches(32, ids.iter().map(String::as_str)).unwrap();
+    assert!(batches.len() > 2);
+    let mut actual = vec![];
+    for b in batches {
+        assert!(32 + b.uri.len() <= 4096 && b.selected.len() <= 64);
+        assert!(b.uri.starts_with("/api/song?year=2000&"));
+        assert!(b
+            .uri
+            .ends_with(&format!("&_start=0&_end={}", b.selected.len())));
+        actual.extend(
+            form_urlencoded::parse(b.uri.split_once('?').unwrap().1.as_bytes())
+                .filter(|(k, _)| k == "id")
+                .map(|(_, v)| v.into_owned()),
+        );
+    }
+    assert_eq!(actual, ids);
+}
+
+#[tokio::test]
+async fn later_shard_cannot_swap_ids_or_echo_on_reread() {
+    for echo in [false, true] {
+        let h = fixture(65).await;
+        h.push(reply(200, rows("title", 64)));
+        if echo {
+            h.push(reply(200, rows_for("title", 64..65)));
+            h.push(reply(200, rows("title", 64)));
+            h.push(reply(
+                200,
+                rows_for("title", 64..65).replace("same", "fixture"),
+            ));
+        } else {
+            h.push(reply(200, rows("title", 1)));
+        }
+        let r = h.run(SONG, "q=test&_end=500").await;
+        assert_eq!(r.status(), 503);
+        assert!(!body(r).await.contains("fixture"));
+        assert_eq!(h.seen.lock().unwrap().len(), if echo { 4 } else { 2 });
+    }
 }

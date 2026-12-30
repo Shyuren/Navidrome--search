@@ -11,7 +11,7 @@ use axum::{
 };
 use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
-const LIMIT: usize = 2 * 1024 * 1024;
+pub(super) const LIMIT: usize = 2 * 1024 * 1024;
 const TOTAL: &str = "x-total-count";
 fn identity(headers: &HeaderMap) -> bool {
     headers

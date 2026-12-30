@@ -313,56 +313,65 @@ impl NativeSpec {
                 year_max: None,
                 genres: vec![],
             },
-            limit: 65,
+            limit: super::RECALL_LIMIT,
             offset: 0,
             semantic_mode: Default::default(),
             diversity: Default::default(),
         }
     }
-    pub(super) fn batch<'a>(
+    pub(super) fn batches<'a>(
         &self,
         base: usize,
         candidates: impl Iterator<Item = &'a str>,
-    ) -> Option<Batch> {
+    ) -> Option<Vec<Batch>> {
         let path = match self.kind {
             Kind::Song => "/api/song",
             Kind::Album => "/api/album",
             Kind::Artist => "/api/artist",
         };
-        let mut selected = HashSet::new();
         let mut prefix = format!("{path}?{}", query(&self.params));
         if !self.params.is_empty() {
             prefix.push('&')
         }
-        let mut uri = String::new();
-        let mut truncated = false;
+        let mut batches = Vec::new();
+        let mut seen = HashSet::new();
+        let mut batch = Batch::default();
+        let mut ids = prefix.clone();
         for id in candidates {
             if !valid_id(id) {
                 return None;
             }
-            if selected.contains(id)
-                || !self.restrict_ids.is_empty() && !self.restrict_ids.contains(id)
+            if !seen.insert(id) || !self.restrict_ids.is_empty() && !self.restrict_ids.contains(id)
             {
                 continue;
             }
-            prefix.push_str(&format!("id={}&", component(id)));
-            let trial = format!("{prefix}_start=0&_end={}", selected.len() + 1);
-            if selected.len() == 64 || base + trial.len() > 4096 {
-                truncated = true;
-                break;
+            let param = format!("id={}&", component(id));
+            let mut tail = format!("_start=0&_end={}", batch.selected.len() + 1);
+            if batch.selected.len() == 64 || base + ids.len() + param.len() + tail.len() > 4096 {
+                if batch.selected.is_empty() {
+                    return None;
+                }
+                batches.push(batch);
+                batch = Batch::default();
+                ids.clone_from(&prefix);
+                tail = "_start=0&_end=1".into();
+                if base + ids.len() + param.len() + tail.len() > 4096 {
+                    return None;
+                }
             }
-            uri = trial;
-            selected.insert(id.to_owned());
+            ids.push_str(&param);
+            batch.uri = format!("{ids}{tail}");
+            batch.selected.insert(id.to_owned());
         }
-        (!selected.is_empty()).then_some(Batch {
-            uri,
-            selected,
-            truncated,
-        })
+        if batch.selected.is_empty() {
+            return None;
+        }
+        batches.push(batch);
+        Some(batches)
     }
 }
+#[derive(Default)]
 pub(super) struct Batch {
     pub uri: String,
     pub selected: HashSet<String>,
-    pub truncated: bool,
 }

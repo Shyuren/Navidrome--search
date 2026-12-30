@@ -1662,7 +1662,7 @@ async fn repeated_native_aliases_reach_field_only_upstream() {
         let state = origin.clone();
         async move {
             let query = req.uri().query().unwrap_or_default();
-            if !query.contains("_start=64") {
+            if !query.contains("_start=128") {
                 return state.respond(req).await;
             }
             let field = if req.uri().path() == "/api/song" {
@@ -1670,7 +1670,7 @@ async fn repeated_native_aliases_reach_field_only_upstream() {
             } else {
                 "name"
             };
-            let filtered = query == format!("{field}=demo&_start=64&_end=65");
+            let filtered = query == format!("{field}=demo&_start=128&_end=129");
             json!([{"id":"one",field:if filtered {"demo"} else {"unfiltered"}}])
                 .to_string()
                 .into_response()
@@ -1680,9 +1680,9 @@ async fn repeated_native_aliases_reach_field_only_upstream() {
     let edge = Edge::launch(&root, &url, false, false).await;
     edge.wait("ready", json!(true)).await;
     for path in [
-        "/api/song?q=demo&q=demo&_start=64&_end=65",
-        "/api/album?query=demo&query=demo&_start=64&_end=65",
-        "/api/artist?q=demo&query=demo&_start=64&_end=65",
+        "/api/song?q=demo&q=demo&_start=128&_end=129",
+        "/api/album?query=demo&query=demo&_start=128&_end=129",
+        "/api/artist?q=demo&query=demo&_start=128&_end=129",
     ] {
         let response = edge.get(path).await;
         assert!(
@@ -1694,7 +1694,7 @@ async fn repeated_native_aliases_reach_field_only_upstream() {
     }
     for keys in ["q=demo&q=other", "query=demo&q=other"] {
         let response = edge
-            .get(&format!("/api/song?{keys}&_start=64&_end=65"))
+            .get(&format!("/api/song?{keys}&_start=128&_end=129"))
             .await;
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     }

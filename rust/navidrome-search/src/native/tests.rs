@@ -97,16 +97,16 @@ fn filters() {
         assert_eq!(parse(path, raw).unwrap().restrict_ids.len(), count)
     }
     let spec = parse(path, r#"q=x&id=b&id=c&_filters={"id":["z"]}"#).unwrap();
-    assert!(spec.batch(0, ["z"].into_iter()).is_none());
+    assert!(spec.batches(0, ["z"].into_iter()).is_none());
     assert_eq!(
-        spec.batch(0, ["c", "c", "b", "z"].into_iter()).unwrap().uri,
+        spec.batches(0, ["c", "c", "b", "z"].into_iter()).unwrap()[0].uri,
         "/api/song?_filters=%7B%7D&id=c&id=b&_start=0&_end=2"
     );
     let spec = parse(path, "q=x").unwrap();
-    let len = spec.batch(0, ["a"].into_iter()).unwrap().uri.len();
-    assert!(spec.batch(4096 - len, ["a"].into_iter()).is_some());
-    assert!(spec.batch(4097 - len, ["a"].into_iter()).is_none());
-    assert!(spec.batch(4096 - len, ["ab", "a"].into_iter()).is_none());
+    let len = spec.batches(0, ["a"].into_iter()).unwrap()[0].uri.len();
+    assert!(spec.batches(4096 - len, ["a"].into_iter()).is_some());
+    assert!(spec.batches(4097 - len, ["a"].into_iter()).is_none());
+    assert!(spec.batches(4096 - len, ["ab", "a"].into_iter()).is_none());
 }
 #[test]
 fn bounded_json() {
@@ -212,7 +212,7 @@ impl SearchSession for Session {
         stamp()
     }
     fn search(&self, plan: SearchPlan, budget: &Budget) -> Result<CandidateSet, SearchError> {
-        assert_eq!(plan.limit, 65);
+        assert_eq!(plan.limit, 129);
         assert_eq!(plan.offset, 0);
         assert_eq!(plan.filters.year_min, None);
         assert_eq!(plan.filters.year_max, None);
@@ -390,9 +390,12 @@ async fn body(response: Response) -> String {
     .unwrap()
 }
 fn rows(field: &str, count: usize) -> String {
+    rows_for(field, 0..count)
+}
+fn rows_for(field: &str, indices: std::ops::Range<usize>) -> String {
     format!(
         "[{}]",
-        (0..count)
+        indices
             .rev()
             .map(|index| format!(r#"{{"id":"{}","{field}":"same","libraryId":1}}"#, id(index)))
             .collect::<Vec<_>>()
@@ -771,7 +774,7 @@ fn work_kb_precedes_full_typo_window() {
         ))
         .unwrap(),
     };
-    let main = (0..65)
+    let main = (0..129)
         .map(|i| Candidate {
             hit: hit(i, "typo"),
             index: Some(i as u64),
@@ -782,25 +785,25 @@ fn work_kb_precedes_full_typo_window() {
         main,
         vec![CandidateSet {
             stamp: stamp(),
-            hits: vec![hit(65, "work_kb")],
+            hits: vec![hit(129, "work_kb")],
             cut: vec![],
         }],
         &mut cut,
     );
     assert!(cut);
-    assert_eq!(rows.len(), 65);
-    assert_eq!(rows[0].hit.key.id, "65");
+    assert_eq!(rows.len(), 129);
+    assert_eq!(rows[0].hit.key.id, "129");
     assert!(rows[1..].iter().all(Candidate::weak));
-    assert_eq!(rows[64].index, Some(63));
+    assert_eq!(rows[128].index, Some(127));
 }
 
 #[tokio::test]
 async fn validation_batch_cut_reports_truncation_and_keeps_work_kb() {
     fn hits(term: &str) -> Vec<Hit> {
         let (indices, lane) = if term == "gundamAB" {
-            (0..64, "typo")
+            (0..128, "typo")
         } else {
-            (64..65, "work_kb")
+            (128..129, "work_kb")
         };
         indices
             .map(|index| Hit {
@@ -826,13 +829,14 @@ async fn validation_batch_cut_reports_truncation_and_keeps_work_kb() {
         vec![1],
     )
     .await;
-    let selected = rows("title", 64).replace(r#""id":"63""#, r#""id":"64""#);
+    let selected = rows("title", 64).replace(r#""id":"63""#, r#""id":"128""#);
     for _ in 0..2 {
         h.push(reply(200, selected.clone()));
+        h.push(reply(200, rows_for("title", 63..127)));
     }
     let response = h.run(SONG, "q=gundamAB&_start=0&_end=20").await;
-    assert_eq!(response.headers()["x-total-count"], "64");
+    assert_eq!(response.headers()["x-total-count"], "128");
     assert_eq!(response.headers()["x-search-truncated"], "true");
     let page: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
-    assert_eq!(page[0]["id"], "64");
+    assert_eq!(page[0]["id"], "128");
 }

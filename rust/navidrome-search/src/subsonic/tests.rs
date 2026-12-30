@@ -642,13 +642,13 @@ fn identity_and_scope() {
     };
     assert!(p.complete(&[]).is_err());
     let m = r#"{"subsonic-response":{"version":"1.16.1","resolve":{"musicFolderId":[1],"song":[{"id":"0"}]}}}"#;
-    assert!(batch_rows(&decode(m.as_bytes()).unwrap(), &scope, &p).is_ok());
+    assert!(batch_rows(&decode(m.as_bytes()).unwrap(), &scope, &p.items).is_ok());
     for bad in [
         m.replace("[1]", "[2]"),
         m.replace("\"0\"", "\"9\""),
         m.replace("[{", "[{\"id\":\"0\"},{"),
     ] {
-        assert!(batch_rows(&decode(bad.as_bytes()).unwrap(), &scope, &p).is_err())
+        assert!(batch_rows(&decode(bad.as_bytes()).unwrap(), &scope, &p.items).is_err())
     }
 }
 #[test]
@@ -676,7 +676,7 @@ fn budget_and_cut() {
         assert!(run(false).is_err());
         let catalog = run(true).ok().unwrap();
         assert_eq!(
-            catalog.plan(&spec(), 64).is_ok(),
+            catalog.plan(&spec(), 128).is_ok(),
             matches!(cut, Cut::Soft | Cut::Forms)
         );
     }
@@ -910,21 +910,18 @@ fn rank_contract_and_caps() {
         .ok()
         .unwrap();
     let mut h = hook(Fixture {
-        n: 80,
+        n: 160,
         ..Default::default()
     });
     let mut s = spec();
-    for cap in [24, 64] {
+    for cap in [64, 128] {
         for count in [cap - 1, cap, cap + 1] {
             s.pages[0].count = count;
             let catalog = h
                 .recall(&s, &scope, true, Instant::now() + Duration::from_secs(1))
                 .ok()
                 .unwrap();
-            assert_eq!(
-                catalog.plan(&s, cap).ok().map(|p| p.items.len()),
-                (count <= cap).then_some(cap)
-            );
+            assert_eq!(catalog.plan(&s, cap).ok().map(|p| p.items.len()), Some(cap));
         }
     }
     h.runtime.n = 2;
@@ -1573,7 +1570,7 @@ fn parity_song_quota_requires_complete_prefix() {
         let result = h.recall(&s, &scope, false, Instant::now() + Duration::from_secs(1));
         assert_eq!(result.is_ok(), ok);
         if let Ok(catalog) = result {
-            let plan = catalog.plan(&s, 24).ok().unwrap();
+            let plan = catalog.plan(&s, 64).ok().unwrap();
             assert_eq!(plan.items.len(), 22);
             assert!(plan.complete(&[]).is_err());
         }
@@ -2129,7 +2126,7 @@ impl SearchSession for ColdRecall {
         self.stamp.clone()
     }
     fn search(&self, plan: SearchPlan, b: &Budget) -> Result<CandidateSet, SearchError> {
-        assert_eq!(plan.limit, 65);
+        assert_eq!(plan.limit, 129);
         let mut set = CandidateSet {
             hits: vec![],
             stamp: self.stamp(),
@@ -2243,4 +2240,224 @@ async fn cold_recall_retries_only_deadline_and_filters_unproven_alias() {
         }
     }
     server.abort();
+}
+
+#[derive(Clone)]
+struct WindowRuntime {
+    stamp: ReadStamp,
+    work: bool,
+}
+impl Runtime for WindowRuntime {
+    type Session = Self;
+    type Guard = ();
+    fn current(&self) -> (ReadStamp, RoutingEpoch) {
+        (self.stamp(), RoutingEpoch(1))
+    }
+    fn acquire(&self, _: &Budget) -> Result<Self, SearchError> {
+        Ok(self.clone())
+    }
+    fn instance(&self, _: &ReadStamp, _: &str, _: &EntityRef, _: Option<&str>) -> bool {
+        true
+    }
+    fn guard(&self, _: &ReadStamp, _: RoutingEpoch, _: &[EntityRef]) -> Option<()> {
+        Some(())
+    }
+    fn approval(&self, _: &ReadStamp, _: &str, _: &EntityRef) -> Option<Approval> {
+        None
+    }
+}
+impl SearchSession for WindowRuntime {
+    fn stamp(&self) -> ReadStamp {
+        self.stamp.clone()
+    }
+    fn search(&self, p: SearchPlan, _: &Budget) -> Result<CandidateSet, SearchError> {
+        let lane = if self.work { "work_kb" } else { "literal" };
+        let evidence: Vec<_> = serde_json::from_value(serde_json::json!([{
+            "lane":lane,"role":"title","start":0,"end":1,"confidence":1
+        }]))
+        .unwrap();
+        let hits = if p.kinds.contains(&Song) {
+            (0..p.limit)
+                .map(|i| {
+                    let mut hit = candidate(Song, i).hit;
+                    hit.mask = if self.work { 32 } else { 1 };
+                    hit.evidence = evidence.clone();
+                    hit
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let cut = if hits.is_empty() {
+            vec![]
+        } else {
+            vec![Cut::Quota]
+        };
+        Ok(CandidateSet {
+            stamp: self.stamp(),
+            hits,
+            cut,
+        })
+    }
+    fn rank(&self, hits: VerifiedHits, _: &Budget) -> Result<RankedSet, SearchError> {
+        assert!(hits.accepted.iter().all(|a| !a.proof.is_empty()));
+        Ok(RankedSet {
+            order: hits.accepted.into_iter().map(|a| a.hit).collect(),
+            folded: vec![],
+        })
+    }
+    fn check(&self, _: &[EntityRef]) -> Result<(), SearchError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn stock_pages_clamp_before_quota_and_only_fallback_for_deep_offsets() {
+    let fallbacks = Arc::new(AtomicUsize::new(0));
+    let calls = fallbacks.clone();
+    let (config,server) = serve(Router::new().fallback(move |r: Request| {
+        let calls = calls.clone();
+        async move {
+            let query = r.uri().query().unwrap();
+            match r.uri().path() {
+                "/rest/getMusicFolders.view" => FOLDERS.to_string(),
+                "/rest/getSong.view" => {
+                    assert!(query.contains("u=caller") && query.contains("p=sentinel"));
+                    let id = query.split_once("&id=").unwrap().1;
+                    serde_json::json!({"subsonic-response":{"status":"ok","serverVersion":"test","song":{"musicFolderId":1,"id":id,"title":"中文"}}}).to_string()
+                }
+                "/rest/search3" => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(query.contains("songOffset=128&songCount=20"));
+                    r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[]}}}"#.into()
+                }
+                _ => panic!("unexpected upstream request"),
+            }
+        }
+    })).await;
+    let pool = Pool::new(config).unwrap();
+    for (op, work, wan, offset, count, expected) in [
+        (Endpoint::Search2, true, false, 0, 100, 100),
+        (Endpoint::Search3, true, false, 0, 128, 128),
+        (Endpoint::Search3, true, false, 0, 500, 128),
+        (Endpoint::Search3, true, false, 100, 200, 28),
+        (Endpoint::Search3, false, false, 0, 50, 50),
+        (Endpoint::Search3, false, false, 0, 500, 64),
+        (Endpoint::Search3, false, true, 0, 500, 128),
+        (Endpoint::Search3, true, false, 128, 20, 0),
+    ] {
+        let mut base = hook(Fixture::default());
+        base.config.wan = wan;
+        let source = WindowRuntime {
+            stamp: base.runtime.current().0,
+            work,
+        };
+        let h = Hook::new(source, base.expander, base.config);
+        let mut s = search();
+        s.endpoint = op;
+        let mut params = format!("songOffset={offset}&songCount={count}");
+        if count != 100 {
+            params.push_str("&artistCount=0&albumCount=0");
+        }
+        s.params
+            .extend(form_urlencoded::parse(params.as_bytes()).into_owned());
+        let version = if op == Endpoint::Search2 { 2 } else { 3 };
+        let request = Request::get(format!("/rest/search{version}?{params}"))
+            .body(Body::empty())
+            .unwrap();
+        let r = h.handle(s, request, pool.clone()).await;
+        assert_eq!(r.status(), 200);
+        let data: serde_json::Value = serde_json::from_str(&body(r).await).unwrap();
+        let songs = data["subsonic-response"][format!("searchResult{version}")]["song"]
+            .as_array()
+            .unwrap();
+        assert_eq!(songs.len(), expected);
+        for (i, song) in songs.iter().enumerate() {
+            assert_eq!(song["id"], (offset + i).to_string());
+        }
+        assert_eq!(fallbacks.load(Ordering::SeqCst), usize::from(offset == 128));
+    }
+    server.abort();
+}
+
+struct WindowBatch(std::sync::Mutex<Vec<usize>>);
+impl PrivateBatch for WindowBatch {
+    fn peer(&self) -> BatchPeer {
+        BatchPeer {
+            ip: "127.0.0.1".parse().unwrap(),
+            https: true,
+            ca_verified: true,
+            client_certificate: true,
+            source: stamp(),
+        }
+    }
+    fn resolve(
+        &self,
+        peer: BatchPeer,
+        form: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send + '_>> {
+        assert!(peer.valid(&stamp()));
+        assert!(form.len() <= 65536 && form.split('&').count() <= 128);
+        assert!(
+            form.contains("shape=search3&musicFolderId=1")
+                && form.contains("u=caller")
+                && form.contains("p=sentinel")
+        );
+        let mut songs: Vec<_> = form_urlencoded::parse(form.as_bytes())
+            .filter(|(k, _)| k == "songId")
+            .map(|(_, id)| serde_json::json!({"id":id}))
+            .collect();
+        assert!((1..=64).contains(&songs.len()));
+        self.0.lock().unwrap().push(songs.len());
+        songs.reverse();
+        Box::pin(async move {
+            serde_json::json!({"subsonic-response":{"status":"ok","version":"1.16.1","resolve":{"musicFolderId":[1],"song":songs}}}).to_string().into_response()
+        })
+    }
+}
+
+#[tokio::test]
+async fn batch_splits_on_count_and_encoded_length_and_restores_plan_order() {
+    let scope = directories(&decode(FOLDERS.as_bytes()).unwrap(), &[], true)
+        .ok()
+        .unwrap();
+    for long in [false, true] {
+        let caller = Caller::new(
+            &search(),
+            &Default::default(),
+            Pool::new(Default::default()).unwrap(),
+        );
+        let batch = WindowBatch(Default::default());
+        let candidates: Vec<_> = (0..128)
+            .map(|i| {
+                let mut c = candidate(Song, i);
+                if long {
+                    c.hit.key.id.push_str(&"曲".repeat(240));
+                }
+                c
+            })
+            .collect();
+        let plan = Plan {
+            items: candidates.iter().collect(),
+            required: vec![(Song, 128)],
+        };
+        let rows = caller
+            .batch(&batch, &stamp(), &spec(), &scope, &plan)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(rows.len(), 128);
+        for (row, candidate) in rows.into_iter().zip(candidates) {
+            assert_eq!(
+                row.unwrap()["id"].string(),
+                Some(candidate.hit.key.id.as_str())
+            );
+        }
+        let sizes = batch.0.into_inner().unwrap();
+        if long {
+            assert!(sizes.len() > 2)
+        } else {
+            assert_eq!(sizes, [64, 64])
+        }
+    }
 }

@@ -104,6 +104,9 @@ fn merge(
     Metric::extensions_merged.add(strong.iter().filter(|c| c.index.is_none()).count());
     strong
 }
+fn work_song(hit: &Hit) -> bool {
+    hit.key.kind == Song && hit.mask & 32 != 0
+}
 fn weak(hit: &Hit) -> bool {
     hit.evidence
         .iter()
@@ -125,19 +128,23 @@ impl<R: Runtime> Hook<R> {
             return Err(Stale);
         }
         let aliases = self.expander.snapshot();
-        let pages: Vec<_> = s.pages.iter().filter(|p| p.count > 0).collect();
+        let pages: Vec<_> = s
+            .pages
+            .iter()
+            .filter(|p| p.count > 0 && (s.legacy() || p.offset < WIDE_WINDOW))
+            .collect();
         let kinds: Vec<_> = pages.iter().map(|p| p.kind).collect();
-        // Stock can read at most 64 rows. Keep one overflow candidate, as
+        // Keep one overflow candidate for the widest WAN song window, as
         // Native does, so clipping still requires a full verified page.
         let wan_songs = wide && self.config.wan && kinds == [Song];
         let limit = if wan_songs {
-            65
+            WIDE_WINDOW + 1
         } else if wide || kinds == [Song] {
             WorkKbDiversityPolicy::MAX_LIMIT
         } else {
             pages
                 .iter()
-                .map(|page| page.end() + 2)
+                .map(|page| page.end().min(WIDE_WINDOW) + 2)
                 .sum::<usize>()
                 .clamp(1, WorkKbDiversityPolicy::MAX_LIMIT)
         };
@@ -257,7 +264,8 @@ impl<R: Runtime> Hook<R> {
                 Err(RecallDeadline) => true,
                 Ok((_, set, _)) => {
                     set.cut.contains(&Cut::Hard)
-                        || set.cut.contains(&Cut::Soft) && set.hits.len() < pages[0].end()
+                        || set.cut.contains(&Cut::Soft)
+                            && set.hits.len() < pages[0].end().min(WIDE_WINDOW)
                 }
                 _ => false,
             }
@@ -291,8 +299,25 @@ impl<R: Runtime> Hook<R> {
         if quota {
             Metric::subsonic_quota.record()
         }
-        let prefix = quota && kinds == [Song] && set.hits.len() >= pages[0].end();
-        if !set.cut.is_empty() && (!wide || set.hits.is_empty()) && !prefix {
+        let song_cap = if wide
+            || self.config.batch.is_some()
+            || !recordings.is_empty()
+            || set.hits.iter().chain(&extra).any(work_song)
+        {
+            WIDE_WINDOW
+        } else {
+            STOCK_WINDOW
+        };
+        let song_end = |page: &Page| {
+            if s.legacy() {
+                page.end()
+            } else {
+                page.end().min(song_cap)
+            }
+        };
+        let prefix = quota && kinds == [Song] && set.hits.len() >= song_end(pages[0]);
+        let split_quota = quota && kinds.contains(&Song) && kinds.len() > 1;
+        if !set.cut.is_empty() && (!wide || set.hits.is_empty()) && !prefix && !split_quota {
             return Err(Unavailable);
         }
         let mut strict = set
@@ -310,18 +335,7 @@ impl<R: Runtime> Hook<R> {
                 index: Some((part, i as u64)),
             }))
         };
-        if quota && kinds.contains(&Song) && kinds.len() > 1 {
-            if pages
-                .iter()
-                .map(|p| {
-                    p.end()
-                        .min(set.hits.iter().filter(|h| h.key.kind == p.kind).count())
-                })
-                .sum::<usize>()
-                > 64
-            {
-                return Err(Unavailable);
-            }
+        if split_quota {
             for song in [true, false] {
                 let (session, split, metadata) = fetch(
                     s.query.clone(),
@@ -332,7 +346,14 @@ impl<R: Runtime> Hook<R> {
                         .collect(),
                     &budget,
                 )?;
-                if !split.cut.is_empty() {
+                if song
+                    && split.cut == [Cut::Quota]
+                    && pages
+                        .iter()
+                        .any(|page| page.kind == Song && split.hits.len() >= song_end(page))
+                {
+                    truncated.insert(Song);
+                } else if !split.cut.is_empty() {
                     return Err(Unavailable);
                 }
                 recordings.extend(metadata);
@@ -396,35 +417,48 @@ impl<S: SearchSession> Catalog<S> {
         Ok(())
     }
     pub fn work_songs(&self) -> bool {
-        !self.recordings.is_empty()
+        !self.recordings.is_empty() || self.items.iter().any(|c| work_song(&c.hit))
     }
     pub fn plan(&self, s: &Spec, cap: usize) -> Flow<Plan<'_>> {
         let mut items = vec![];
         let mut required = vec![];
         let mut groups = vec![];
-        for p in s.pages.iter().filter(|p| p.count > 0) {
+        let work = self.work_songs();
+        for p in s
+            .pages
+            .iter()
+            .filter(|p| p.count > 0 && (s.legacy() || p.offset < cap))
+        {
+            let end = if s.legacy() {
+                p.end()
+            } else {
+                p.end().min(cap)
+            };
             let rows: Vec<_> = self
                 .items
                 .iter()
                 .filter(|c| c.hit.key.kind == p.kind)
                 .collect();
-            if (self.strict || self.truncated.contains(&p.kind)) && rows.len() < p.end() {
+            if (self.strict || self.truncated.contains(&p.kind)) && rows.len() < end {
                 return Err(Unavailable);
             }
-            groups.push((p, rows, 0usize))
+            groups.push((p.kind, end, rows, 0usize))
+        }
+        if groups.is_empty() {
+            return Err(Unavailable);
         }
         for extra in [0, 2] {
             loop {
                 let before = items.len();
-                for (p, rows, n) in &mut groups {
-                    let window = if extra > 0 && p.kind == Song && self.work_songs() {
+                for (kind, end, rows, n) in &mut groups {
+                    let window = if extra > 0 && *kind == Song && work {
                         cap
                     } else {
-                        p.end() + extra
+                        *end + extra
                     };
                     if *n < rows.len().min(window) {
                         if items.len() == cap {
-                            if extra == 0 {
+                            if extra == 0 && s.legacy() {
                                 return Err(Unavailable);
                             }
                             break;
@@ -438,9 +472,11 @@ impl<S: SearchSession> Catalog<S> {
                 }
             }
         }
-        for (p, rows, n) in groups {
-            if self.strict || self.truncated.contains(&p.kind) || n < rows.len() {
-                required.push((p.kind, p.end()))
+        for (kind, end, rows, n) in groups {
+            if self.strict || self.truncated.contains(&kind) || n < rows.len() {
+                // Mixed requests share one bounded window. Verify every slot
+                // granted to this kind before and after ranking.
+                required.push((kind, end.min(n)))
             }
         }
         Ok(Plan { items, required })

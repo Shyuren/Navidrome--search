@@ -87,7 +87,7 @@ pub async fn check(parent: &Path, rows: &[Doc]) {
             let ids:Vec<_>=q.split('&').filter_map(|pair|pair.strip_prefix("id=")).collect();
             if path.starts_with("/api/") && ids.is_empty(){
                 let field=if path=="/api/song"{"title"}else{"name"};
-                let filtered=q.contains(&format!("{field}=Wanted")) && q.contains("genre_id=x&genre_id=y") && q.contains("_start=64&_end=65");
+                let filtered=q.contains(&format!("{field}=Wanted")) && q.contains("genre_id=x&genre_id=y") && q.contains("_start=128&_end=129");
                 return json!([{"id":"result",field:if filtered{"Wanted"}else{"A-Lin"}}]).to_string();
             }
             let result:Vec<_>=ids.iter().map(|id|{
@@ -141,7 +141,7 @@ pub async fn check(parent: &Path, rows: &[Doc]) {
     assert!(baseline["rss_anon_kib"].is_u64() && baseline["rss_file_kib"].is_u64());
     for kind in ["song", "album", "artist"] {
         for key in ["q", "query", if kind == "song" { "title" } else { "name" }] {
-            let path = format!("/api/{kind}?{key}=Wanted&genre_id=x&genre_id=y&_start=64&_end=65");
+            let path = format!("/api/{kind}?{key}=Wanted&genre_id=x&genre_id=y&_start=128&_end=129");
             let (head, body) = send(addr, &path, None).await;
             assert!(
                 head.contains("200") && body.contains("Wanted") && !body.contains("A-Lin"),
