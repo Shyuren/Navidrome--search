@@ -40,6 +40,14 @@ fn fixture(
     artist: impl Fn(usize) -> String,
     count: u64,
 ) -> AlbumIndex {
+    fixture_with_counts(n, title, artist, |_| count)
+}
+fn fixture_with_counts(
+    n: usize,
+    title: impl Fn(usize) -> String,
+    artist: impl Fn(usize) -> String,
+    song_count: impl Fn(usize) -> u64,
+) -> AlbumIndex {
     let mut rows = vec![];
     let mut hints = Hints::default();
     for i in 0..n {
@@ -47,6 +55,7 @@ fn fixture(
         let mut row = member(Kind::Album, &id, &title(i));
         row.public.as_mut().unwrap().year = Some(1990 + i as u64);
         rows.push(row);
+        let count = song_count(i);
         hints.observe(
             &id,
             "1",
@@ -125,6 +134,69 @@ fn disc_suffix_and_volumes() {
     assert_eq!(g.display_name, "仮面ライダー電王 超·CD-BOX");
     assert!(fixture(2, |i| format!("Box Vol. {i}"), |_| "A".into(), 1).is_empty());
     assert!(fixture(2, |i| format!("Box [CD{}]", i + 1), |i| i.to_string(), 1).is_empty());
+}
+#[test]
+fn den_ou_box_merges_all_nineteen_discs_across_five_credits() {
+    // Disc 1 has two Various Artists entries.
+    let index = fixture_with_counts(
+        20,
+        |i| format!("仮面ライダー電王 超·CD-BOX [Disc {}]", i.max(1)),
+        |i| {
+            match i {
+                0..=9 => "Various Artists",
+                10..=15 => "佐橋俊彦",
+                16..=17 => "鈴村健一",
+                18 => "関俊彦",
+                _ => "遊佐浩二",
+            }
+            .into()
+        },
+        |i| 7 + i.max(1) as u64 - 1,
+    );
+    let group = index.get("a00").unwrap();
+    assert_eq!(group.member_ids.len(), 20);
+    assert_eq!(group.display_name, "仮面ライダー電王 超·CD-BOX");
+    assert_eq!(group.total_songs, 311);
+    for i in 0..20 {
+        let id = format!("a{i:02}");
+        assert!(Arc::ptr_eq(group, index.get(&id).unwrap()));
+        assert_eq!(group.discs[&id], i.max(1));
+    }
+}
+#[test]
+fn generic_discs_with_distinct_artists_stay_separate() {
+    for title in ["Greatest Hits", "Best", "Love", "OST"] {
+        let index = fixture(
+            2,
+            |i| format!("{title} [Disc {}]", i + 1),
+            |i| ["Artist A", "Artist B"][i].into(),
+            8,
+        );
+        assert!(index.is_empty(), "{title}");
+    }
+}
+#[test]
+fn a_second_disc_cannot_bridge_conflicting_full_albums_on_disc_one() {
+    let index = fixture(
+        3,
+        |i| ["Box [CD1]", "Box [CD1]", "Box [CD2]"][i].into(),
+        |i| ["A", "B", "C"][i].into(),
+        8,
+    );
+    assert!(index.is_empty());
+}
+#[test]
+fn explicit_box_accepts_a_fragment_but_not_another_full_album() {
+    let build = |count| {
+        fixture_with_counts(
+            3,
+            |i| ["Box [CD1]", "Box (Disc 1)", "Box [CD2]"][i].into(),
+            |i| ["A", "B", "C"][i].into(),
+            |i| [4, count, 8][i],
+        )
+    };
+    assert_eq!(build(3).get("a01").unwrap().member_ids.len(), 3);
+    assert!(build(4).is_empty());
 }
 #[test]
 fn complete_albums_with_shared_secondary_credit_stay_separate() {

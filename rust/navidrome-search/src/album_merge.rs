@@ -151,6 +151,28 @@ struct Album {
     ms: u64,
     fallback: (u64, u64),
 }
+#[derive(Clone, Copy)]
+enum DiscEvidence {
+    None,
+    Partial,
+    ExplicitSet,
+}
+impl DiscEvidence {
+    fn for_group(group: &[Album]) -> Self {
+        let Some(first) = group.iter().find_map(|a| a.disc_num) else {
+            return Self::None;
+        };
+        // Numbered singles alone still need supporting artist evidence.
+        if group.iter().all(|a| a.disc_num.is_some())
+            && group.iter().any(|a| a.disc_num != Some(first))
+            && group.iter().any(|a| a.songs >= 4)
+        {
+            Self::ExplicitSet
+        } else {
+            Self::Partial
+        }
+    }
+}
 impl Album {
     fn artist(&mut self, artist: &str) {
         self.artist = artist.to_owned();
@@ -175,7 +197,7 @@ impl Album {
             "various artists" | "various" | "v.a." | "va" | "群星"
         )
     }
-    fn compatible(&self, b: &Self, series: bool, short: bool) -> bool {
+    fn compatible(&self, b: &Self, discs: DiscEvidence, short: bool) -> bool {
         if self.aa == b.aa {
             return true;
         }
@@ -186,10 +208,13 @@ impl Album {
         {
             return false;
         }
-        if self.core.iter().any(|a| b.core.contains(a)) {
+        // The full-album guard above still applies to every pair on one disc.
+        if matches!(discs, DiscEvidence::ExplicitSet)
+            || self.core.iter().any(|a| b.core.contains(a))
+        {
             return true;
         }
-        if series {
+        if matches!(discs, DiscEvidence::Partial) {
             return self.various()
                 || b.various()
                 || self.composers.iter().any(|id| b.composers.contains(id));
@@ -275,14 +300,14 @@ impl AlbumIndex {
                 .push(album);
         }
         for group in releases.into_values() {
-            let series = group.iter().any(|a| a.disc_num.is_some());
+            let discs = DiscEvidence::for_group(&group);
             let short = group.iter().filter(|a| a.songs <= 3).count() * 2 >= group.len();
             let compatible = group.len() <= 64
                 && !generic(title)
                 && group
                     .iter()
                     .enumerate()
-                    .all(|(i, a)| group[..i].iter().all(|b| a.compatible(b, series, short)));
+                    .all(|(i, a)| group[..i].iter().all(|b| a.compatible(b, discs, short)));
             if compatible {
                 self.insert(group)
             } else {
