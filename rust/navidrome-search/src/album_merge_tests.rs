@@ -200,6 +200,7 @@ fn generic_title_variants_cannot_bridge_numbered_discs() {
     ]
     .into_iter()
     .filter(|title| {
+        assert!(is_generic_title(&norm(title)), "{title}");
         !fixture(
             2,
             |i| format!("{title} [Disc {}]", i + 1),
@@ -232,10 +233,142 @@ fn generic_guard_preserves_exact_artist_groups_and_specific_titles() {
         let index = fixture(
             2,
             |i| format!("{title} [CD{}]", i + 1),
-            |i| ["Artist A", "Artist B"][i].into(),
+            |i| ["Various Artists", "Artist B"][i].into(),
             8,
         );
         assert_eq!(index.get("a00").unwrap().member_ids.len(), 2, "{title}");
+    }
+}
+#[test]
+fn generic_editions_stay_separate_even_with_compilation_evidence() {
+    for title in [
+        "Greatest Hits (Remastered)",
+        "Greatest Hits (Deluxe Edition)",
+        "Greatest Hits: The Collection",
+        "Greatest Hits Vol. 1",
+        "Love Songs [2020] Volume II",
+        "The Best (25th Anniversary Edition) Pt. IV",
+        "Best of the Hits & Singles and Ballads Part 3 [Stereo]",
+        "Collection: Midnight in Tokyo",
+        "Greatest Hits CD-BOX",
+        "CD-BOX Greatest Hits (Expanded)",
+        "Love Songs [Special Edition] CD Box Set",
+        "O:S:T [Reissue]",
+    ] {
+        for artist in ["Artist A", "Various Artists"] {
+            let index = fixture(
+                2,
+                |i| format!("{title} [Disc {}]", i + 1),
+                |i| [artist, "Artist B"][i].into(),
+                8,
+            );
+            assert!(index.is_empty(), "{title} / {artist}");
+        }
+    }
+}
+#[test]
+fn unrelated_credits_need_a_compilation_or_a_three_disc_box() {
+    for title in [
+        "All Delicious Collection",
+        "The Best of Tokyo",
+        "Alive",
+        "City Lights",
+        "City Lights (Remastered)",
+        "City Lights (Deluxe Edition)",
+        "City Lights Vol. 1",
+        "City Lights CD-BOX",
+    ] {
+        let index = fixture(
+            2,
+            |i| format!("{title} [Disc {}]", i + 1),
+            |i| ["Artist A", "Artist B"][i].into(),
+            8,
+        );
+        assert!(index.is_empty(), "{title}");
+    }
+    let fragment = fixture_with_counts(
+        3,
+        |i| ["Box [CD1]", "Box (Disc 1)", "Box [CD2]"][i].into(),
+        |i| ["A", "B", "C"][i].into(),
+        |i| [4, 3, 8][i],
+    );
+    assert!(fragment.is_empty());
+    for anchor in ["Various Artists", "V.A.", "群星", "オムニバス"] {
+        let index = fixture(
+            2,
+            |i| format!("City Lights [Disc {}]", i + 1),
+            |i| [anchor, "Artist B"][i].into(),
+            8,
+        );
+        assert_eq!(index.get("a00").unwrap().member_ids.len(), 2, "{anchor}");
+    }
+    for marker in ["CD-BOX", "CD Box", "Box Set", "Complete Box"] {
+        let build = |numbers: [u32; 3]| {
+            fixture_with_counts(
+                3,
+                |i| format!("City Lights {marker} [Disc {}]", numbers[i]),
+                |i| format!("Artist {i}"),
+                |i| [8, 2, 8][i],
+            )
+        };
+        assert!(build([1, 1, 2]).is_empty(), "{marker}");
+        assert_eq!(
+            build([1, 2, 3]).get("a00").unwrap().member_ids.len(),
+            3,
+            "{marker}"
+        );
+    }
+    for title in ["City Lights", "Music Box Settings", "Greatest Hits CD-BOX"] {
+        assert!(
+            fixture(
+                3,
+                |i| format!("{title} [Disc {}]", i + 1),
+                |i| format!("Artist {i}"),
+                8
+            )
+            .is_empty(),
+            "{title}"
+        );
+    }
+}
+#[test]
+fn compilation_anchor_requires_numbered_members_and_stays_with_its_release() {
+    let mut rows = ["City Lights [CD1]", "City Lights [CD2]", "City Lights"]
+        .map(|title| member(Kind::Album, title, title));
+    let mut hints = Hints::default();
+    for (row, artist) in rows.iter().zip(["Alpha", "Beta", "Various Artists"]) {
+        hints.observe(
+            &row.identity.id,
+            "1",
+            1,
+            &json!({"albumArtist":artist,"songCount":8}),
+        );
+    }
+    assert!(Builder::new(&rows, &hints).finish().is_empty());
+    rows[2].public.as_mut().unwrap().name = "City Lights [CD3]".into();
+    assert_eq!(Builder::new(&rows, &hints).finish().by_id.len(), 3);
+    for (row, mbid) in rows.iter_mut().zip(["one", "one", "two"]) {
+        row.public.as_mut().unwrap().mbid = Some(mbid.into());
+    }
+    assert!(Builder::new(&rows, &hints).finish().is_empty());
+}
+#[test]
+fn fourze_box_unites_six_distinct_credits_without_various_artists() {
+    let title = "KAMEN RIDER FOURZE CD-BOX";
+    let index = fixture(
+        6,
+        |i| format!("{title} [Disc {}]", i + 1),
+        |i| format!("Artist {i}"),
+        8,
+    );
+    let group = index.get("a00").unwrap();
+    assert_eq!(group.display_name, title);
+    assert_eq!(group.member_ids.len(), 6);
+    assert_eq!(group.total_songs, 48);
+    for i in 0..6 {
+        let id = format!("a{i:02}");
+        assert!(Arc::ptr_eq(group, index.get(&id).unwrap()));
+        assert_eq!(group.discs[&id], i + 1);
     }
 }
 #[test]
@@ -254,7 +387,7 @@ fn explicit_box_accepts_a_fragment_but_not_another_full_album() {
         fixture_with_counts(
             3,
             |i| ["Box [CD1]", "Box (Disc 1)", "Box [CD2]"][i].into(),
-            |i| ["A", "B", "C"][i].into(),
+            |i| ["A", "B", "Various Artists"][i].into(),
             |i| [4, count, 8][i],
         )
     };

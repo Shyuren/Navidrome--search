@@ -105,15 +105,92 @@ impl Hints {
         );
     }
 }
-fn generic(s: &str) -> bool {
-    // Strip modifiers only at word boundaries: "Alive" is not "A Live".
-    let mut words = s
-        .split(|c: char| !c.is_alphanumeric())
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
+}
+fn edition_word(word: &str) -> bool {
+    matches!(
+        word,
+        "remaster"
+            | "remastered"
+            | "deluxe"
+            | "edition"
+            | "expanded"
+            | "anniversary"
+            | "special"
+            | "bonus"
+            | "version"
+            | "reissue"
+            | "mono"
+            | "stereo"
+            | "explicit"
+            | "clean"
+    ) || word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit())
+}
+fn title_words(mut title: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    while let Some(start) = title.find(['(', '[']) {
+        let close = if title.as_bytes()[start] == b'(' {
+            ')'
+        } else {
+            ']'
+        };
+        let Some((inside, tail)) = title[start + 1..].split_once(close) else {
+            break;
+        };
+        tokens.extend(words(&title[..start]));
+        if !words(inside).any(edition_word) {
+            tokens.extend(words(inside));
+        }
+        title = tail;
+    }
+    tokens.extend(words(title));
+    tokens
+}
+fn volume_number(s: &str) -> bool {
+    !s.is_empty()
+        && (s.bytes().all(|b| b.is_ascii_digit()) || s.bytes().all(|b| b"ivxlcdm".contains(&b)))
+}
+fn box_marker(pair: &[&str]) -> bool {
+    matches!(pair, ["cd" | "complete", "box"] | ["box", "set"])
+}
+fn is_generic_title(title: &str) -> bool {
+    title
+        .split_once([':', '：'])
+        .is_some_and(|(core, _)| generic_core(core))
+        || generic_core(title)
+}
+fn generic_core(title: &str) -> bool {
+    let tokens = title_words(title);
+    let mut tokens = tokens.as_slice();
+    // Packaging is evidence for a set, but cannot make a generic title specific.
+    const VOLUME: [&str; 4] = ["vol", "volume", "part", "pt"];
+    loop {
+        match tokens {
+            [rest @ .., label, n] if VOLUME.contains(label) && volume_number(n) => tokens = rest,
+            [rest @ .., last]
+                if VOLUME
+                    .iter()
+                    .any(|v| last.strip_prefix(v).is_some_and(volume_number)) =>
+            {
+                tokens = rest
+            }
+            [rest @ .., "cd", "box", "set"] => tokens = rest,
+            [rest @ .., a, b] if box_marker(&[a, b]) => tokens = rest,
+            [a, b, rest @ ..] if box_marker(&[a, b]) => tokens = rest,
+            _ => break,
+        }
+    }
+    // Strip modifiers only at word boundaries: "Alive" is not "A Live".
+    let mut words = tokens
+        .iter()
+        .copied()
+        .filter(|w| !matches!(*w, "the" | "of" | "and"))
         .peekable();
     while let Some(&word) = words.peek() {
         match word {
-            "the" | "a" | "an" | "my" | "complete" | "ultimate" | "golden" | "super" | "very" => {
+            "a" | "an" | "my" | "complete" | "ultimate" | "golden" | "super" | "very" => {
                 words.next();
             }
             "all" => {
@@ -201,14 +278,18 @@ enum DiscEvidence {
     ExplicitSet,
 }
 impl DiscEvidence {
-    fn for_group(group: &[Album]) -> Self {
-        let Some(first) = group.iter().find_map(|a| a.disc_num) else {
+    fn for_group(title: &str, group: &[Album]) -> Self {
+        let numbers: HashSet<_> = group.iter().filter_map(|a| a.disc_num).collect();
+        if numbers.is_empty() {
             return Self::None;
-        };
-        // Numbered singles alone still need supporting artist evidence.
-        if group.iter().all(|a| a.disc_num.is_some())
-            && group.iter().any(|a| a.disc_num != Some(first))
+        }
+        // Only the current release may supply a compilation credit or disc count.
+        if numbers.len() >= 2
+            && group.iter().all(|a| a.disc_num.is_some())
             && group.iter().any(|a| a.songs >= 4)
+            && (group.iter().any(Album::various)
+                || numbers.len() >= 3
+                    && words(title).collect::<Vec<_>>().windows(2).any(box_marker))
         {
             Self::ExplicitSet
         } else {
@@ -237,7 +318,7 @@ impl Album {
     fn various(&self) -> bool {
         matches!(
             self.aa.as_str(),
-            "various artists" | "various" | "v.a." | "va" | "群星"
+            "various artists" | "various" | "v.a." | "v.a" | "va" | "群星" | "オムニバス"
         )
     }
     fn compatible(&self, b: &Self, discs: DiscEvidence, short: bool) -> bool {
@@ -258,9 +339,7 @@ impl Album {
             return true;
         }
         if matches!(discs, DiscEvidence::Partial) {
-            return self.various()
-                || b.various()
-                || self.composers.iter().any(|id| b.composers.contains(id));
+            return self.composers.iter().any(|id| b.composers.contains(id));
         }
         short
             || [self, b].iter().any(|x| {
@@ -342,9 +421,9 @@ impl AlbumIndex {
                 .or_insert_with(Vec::new)
                 .push(album);
         }
-        let generic_title = generic(title);
+        let generic_title = is_generic_title(title);
         for group in releases.into_values() {
-            let discs = DiscEvidence::for_group(&group);
+            let discs = DiscEvidence::for_group(title, &group);
             let short = group.iter().filter(|a| a.songs <= 3).count() * 2 >= group.len();
             let compatible = group.len() <= 64
                 && !generic_title
