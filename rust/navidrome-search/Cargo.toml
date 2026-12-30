@@ -29,6 +29,7 @@ webpki-roots.workspace = true
 http-body-util.workspace = true
 quick-xml.workspace = true
 tracing.workspace = true
+serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 md-5 = "0.10"
 getrandom = "0.3"

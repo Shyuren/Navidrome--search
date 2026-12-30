@@ -72,6 +72,7 @@ impl SessionFactory for Authority {
 #[derive(Default)]
 struct Mock {
     calls: AtomicUsize,
+    scans: AtomicUsize,
     reading: tokio::sync::Notify,
     mode: AtomicUsize,
     authority: std::sync::OnceLock<Arc<Authority>>,
@@ -85,6 +86,12 @@ impl Mock {
             .split('&')
             .filter_map(|item| item.strip_prefix("id="))
             .collect();
+        if path.starts_with("/api/") && ids.is_empty()
+            || path.starts_with("/rest/search")
+                && query.split('&').any(|part| part == "query=")
+        {
+            self.scans.fetch_add(1, SeqCst);
+        }
         if path.starts_with("/rest/search") && query.contains("newerThan=") {
             return r#"<subsonic-response status="ok"><searchResult3><song><title>secret-value</title></song></searchResult3></subsonic-response>"#.into_response();
         }
@@ -268,6 +275,8 @@ async fn main() {
         "/api/song?filter=%7B%22title%22%3A%22%E9%AB%98%E8%BE%BEseed%22%7D&_start=0&_end=20";
     overflow::check(&temp.0, &authority.rows).await;
     sealed::check(&temp.0, &url, &authority.rows, sub, &mock).await;
+    sealed::transitions(&temp.0.join("transitions"), &url, &authority.rows, &mock).await;
+    sealed::api_reprojection::check(&temp.0.join("api-reprojection"), &authority.rows).await;
     production::check(&temp.0, &url, &authority.rows, sub, native).await;
     production::wan::check(&temp.0, &authority.rows).await;
     let (head, body) = get(sub).await;

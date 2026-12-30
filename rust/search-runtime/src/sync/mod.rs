@@ -1,5 +1,6 @@
 //! One store per source. Only Outbox stages work. Publication belongs to the coordinator.
 mod delta;
+pub(crate) use delta::frame as delta_frame;
 mod online;
 pub use online::{OnlineReader, SnapshotSession};
 mod outbox;

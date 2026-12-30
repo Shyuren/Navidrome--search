@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, HeaderValue},
 };
 use md5::{Digest, Md5};
+mod authorization;
 mod projection;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,8 @@ use search_runtime::{isolation::Record, AuthEpoch, Kind};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
+    io,
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::Handle;
@@ -195,6 +198,7 @@ pub(super) struct Upstream {
     cancel: sync::Cancellation,
     token: Option<HeaderValue>,
     libraries: BTreeSet<String>,
+    authorization: authorization::Lease,
 }
 impl Upstream {
     pub fn new(
@@ -203,6 +207,7 @@ impl Upstream {
         pool: Pool,
         url: String,
         stop: watch::Receiver<sync::Cancellation>,
+        root: &Path,
     ) -> Self {
         let cancel = stop.borrow().clone();
         Self {
@@ -229,6 +234,7 @@ impl Upstream {
             known: Default::default(),
             token: None,
             libraries: Default::default(),
+            authorization: authorization::Lease::new(root),
         }
     }
     pub fn refuse(&mut self, code: &'static str) -> super::journal::Failure {
@@ -318,13 +324,16 @@ impl Upstream {
                 let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| Error::Invalid)?;
                 Ok(Some((parts.headers, body)))
             };
-            let Some((headers, body)) = Handle::current().block_on(async {
+            let result = Handle::current().block_on(async {
                 tokio::select! {
                     _ = self.stop.changed() => Err(Error::Deadline),
                     result = exchange => result,
                 }
-            })?
-            else {
+            });
+            if matches!(result, Err(Error::Unauthorized | Error::Forbidden)) {
+                self.authorization.revoke().map_err(|_| Error::Storage)?;
+            }
+            let Some((headers, body)) = result? else {
                 continue;
             };
             if let Some(token) = headers.get("x-nd-authorization") {
@@ -370,14 +379,32 @@ impl Source for Upstream {
     }
 }
 impl Upstream {
-    pub fn authorize(mut self: &mut Self, expected: &Scope) -> Result<()> {
+    pub fn authorize_local(&mut self, expected: &Scope) -> io::Result<()> {
+        match self.config.mode {
+            "api" => self.authorization.verify(expected),
+            "db" => self
+                .authorize(expected)
+                .map_err(|_| io::ErrorKind::InvalidData.into()),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+
+    pub fn authorize(&mut self, expected: &Scope) -> Result<()> {
         let current = match self.config.mode {
             "api" => self.probe(Instant::now() + Duration::from_secs(60))?.0,
             "db" => self.read_database(None, None, true)?.before,
             _ => return Ok(()),
         };
         if current != *expected {
+            if self.config.mode == "api" {
+                self.authorization.revoke().map_err(|_| Error::Storage)?;
+            }
             return Err(Error::Scope);
+        }
+        if self.config.mode == "api" {
+            self.authorization
+                .record(&current)
+                .map_err(|_| Error::Storage)?;
         }
         Ok(())
     }
@@ -452,6 +479,18 @@ impl Upstream {
             }
             Ok(scan)
         });
+        let result = if self.config.mode == "api" {
+            let update = match &result {
+                Ok(scan) => self.authorization.record(&scan.after),
+                Err(Error::Scope | Error::Unauthorized | Error::Forbidden) => {
+                    self.authorization.revoke()
+                }
+                _ => Ok(()),
+            };
+            update.map_err(|_| Error::Storage).and(result)
+        } else {
+            result
+        };
         if let Err(error) = &result {
             self.diag.error(error)
         } else {
@@ -502,6 +541,36 @@ impl Api for &mut Upstream {
         });
     }
     fn probe(&mut self, deadline: Instant) -> Result<(Scope, String)> {
+        Upstream::probe(self, deadline)
+    }
+    fn descending(
+        &mut self,
+        kind: Kind,
+        start: usize,
+        end: usize,
+        deadline: Instant,
+    ) -> Result<Response> {
+        self.page_api(kind, start, end, deadline)
+    }
+}
+
+impl Upstream {
+    fn probe(&mut self, deadline: Instant) -> Result<(Scope, String)> {
+        let result = self.probe_api(deadline);
+        if matches!(
+            result,
+            Err(Error::Unauthorized | Error::Forbidden | Error::Scope | Error::Isolation(..))
+        ) || result.as_ref().is_ok_and(|(current, _)| {
+            self.expected
+                .as_ref()
+                .is_some_and(|expected| expected != current)
+        }) {
+            self.authorization.revoke().map_err(|_| Error::Storage)?;
+        }
+        result
+    }
+
+    fn probe_api(&mut self, deadline: Instant) -> Result<(Scope, String)> {
         self.diag.stage("probe");
         let user = self.config.user.as_deref().ok_or(Error::Invalid)?;
         let password = self.config.password.as_deref().ok_or(Error::Invalid)?;
@@ -590,7 +659,7 @@ impl Api for &mut Upstream {
         let scope = self.scope(uuid, generation, None);
         Ok((scope, hash(root["musicFolders"].to_string().as_bytes())))
     }
-    fn descending(
+    fn page_api(
         &mut self,
         kind: Kind,
         start: usize,

@@ -33,6 +33,8 @@ pub use diagnostic::{Diagnostic, Install};
 thread_local! {pub(crate) static READER_DELAY:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 mod delta;
 pub use delta::{PollCursor, VerifiedCheckpoint};
+mod hot;
+pub use hot::DeltaRebind;
 mod sealed;
 pub use sealed::SealedBindings;
 #[cfg(test)]
@@ -166,6 +168,8 @@ pub(crate) struct Private {
     rebind_stage: Option<String>,
     pub(crate) bundle: Option<Bundle>,
     batch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebind_delta: Option<sync::RebindBatch>,
     scope: sync::SourceProof,
 }
 pub(crate) fn load(root: &Path, id: &str) -> Result<Vec<u8>> {
@@ -241,6 +245,7 @@ fn project(
 }
 pub struct Candidate {
     rebind: bool,
+    local: Option<search_sidecar::store::BaseDocuments>,
     staged_frozen: bool,
     sealed: String,
     cp: Checkpoint,
@@ -356,7 +361,7 @@ impl PublishAuthority {
     ) -> Result<Evidence<stream::VerifiedShadow>> {
         let phase = |code| self.trace.phase("publish.readback", code);
         let disk = checked(self.catalog.readback_with(phase))?.ok_or(Invalid)?;
-        self.confirm_disk(m, borrowed, disk, &mut None)
+        self.confirm_disk(m, borrowed, disk, &mut None, false)
     }
     pub(crate) fn confirm_disk(
         &self,
@@ -364,6 +369,7 @@ impl PublishAuthority {
         borrowed: Option<&Checkpoint>,
         disk: search_sidecar::store::Readback,
         recovered: &mut Option<Checkpoint>,
+        base_only: bool,
     ) -> Result<Evidence<stream::VerifiedShadow>> {
         let active: Manifest = serde_json::from_str(&disk.publication)?;
 
@@ -431,32 +437,36 @@ impl PublishAuthority {
             src.bundle.as_ref().is_some_and(|b| b.sealed.is_some()),
             |visit| disk.visit_documents(visit),
         )?;
-        checked(self.catalog.admit_reader(&disk))?;
-        self.trace.phase("publish.reader", "identity");
-        let start = std::time::Instant::now();
-        let session = self.session(
-            &s,
-            disk.kb.is_some(),
-            disk.kb.as_ref().map(|kb| kb.source_instance.as_str()),
-            &Budget::publication(),
-        );
-        self.trace
-            .update(|d| d.publish_reader_acquire_ms = start.elapsed().as_millis() as u64);
-        let reader = session
-            .map_err(|error| {
-                self.trace.phase(
-                    "publish.reader",
-                    match error {
-                        SearchError::Deadline => "deadline",
-                        SearchError::Stale => "stale",
-                        SearchError::Engine(wire::Error::Unready | wire::Error::Busy)
-                        | SearchError::Cancelled => "unready",
-                        _ => "identity",
-                    },
-                );
-                Invalid
-            })?
-            .stamp();
+        let reader = if base_only {
+            s
+        } else {
+            checked(self.catalog.admit_reader(&disk))?;
+            self.trace.phase("publish.reader", "identity");
+            let start = std::time::Instant::now();
+            let session = self.session(
+                &s,
+                disk.kb.is_some(),
+                disk.kb.as_ref().map(|kb| kb.source_instance.as_str()),
+                &Budget::publication(),
+            );
+            self.trace
+                .update(|d| d.publish_reader_acquire_ms = start.elapsed().as_millis() as u64);
+            session
+                .map_err(|error| {
+                    self.trace.phase(
+                        "publish.reader",
+                        match error {
+                            SearchError::Deadline => "deadline",
+                            SearchError::Stale => "stale",
+                            SearchError::Engine(wire::Error::Unready | wire::Error::Busy)
+                            | SearchError::Cancelled => "unready",
+                            _ => "identity",
+                        },
+                    );
+                    Invalid
+                })?
+                .stamp()
+        };
         self.trace.phase("publish.confirm", "intent");
         let intent = self.intent(m)?;
         let e = Evidence {
@@ -511,7 +521,7 @@ impl PublishAuthority {
         self.validate(cp)?;
         let stamp = stamp(cp)?;
         let mut fences = vec![];
-        if let Some(old) = self.active()? {
+        if let Some(old) = self.active()?.filter(|_| !removed.is_empty()) {
             let prior = self.shadow(&old)?;
             for id in removed {
                 let member = prior
@@ -645,15 +655,18 @@ impl PublishAuthority {
                         doc.instance.clone_from(&doc.key.id);
                     }
                 }
-                let reply = checked(self.catalog.delta(wire::Delta {
-                    v: 1,
-                    rid,
-                    budget_ms: 5000,
-                    gen: gen.clone(),
-                    rev: *rev,
-                    from: *from,
-                    events,
-                }))?;
+                let reply = checked(self.catalog.delta_with_bindings(
+                    wire::Delta {
+                        v: 1,
+                        rid,
+                        budget_ms: 5000,
+                        gen: gen.clone(),
+                        rev: *rev,
+                        from: *from,
+                        events,
+                    },
+                    src.rebind_delta.map(|batch| batch.hot),
+                ))?;
                 self.trace.update(|d| d.publish_catalog_applied = true);
                 self.trace.phase("publish.apply", "reply_seq");
                 ensure(

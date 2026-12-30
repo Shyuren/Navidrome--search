@@ -30,7 +30,11 @@ impl Drop for Temp {
     }
 }
 
-fn upstream(config: SyncConfig, url: String) -> (Upstream, watch::Sender<sync::Cancellation>) {
+fn upstream(
+    root: &Temp,
+    config: SyncConfig,
+    url: String,
+) -> (Upstream, watch::Sender<sync::Cancellation>) {
     let (stop, watch) = watch::channel(sync::Cancellation::default());
     let pool = Pool::new(crate::config::Config {
         upstream: url.parse().unwrap(),
@@ -49,6 +53,7 @@ fn upstream(config: SyncConfig, url: String) -> (Upstream, watch::Sender<sync::C
             pool,
             url,
             watch,
+            &root.0,
         ),
         stop,
     )
@@ -131,7 +136,9 @@ async fn api_inventory_rejects_missing_song_library_drift() {
         }
     });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = Temp::new();
     let (mut source, _stop) = upstream(
+        &root,
         SyncConfig {
             user: Some("reader".into()),
             password: Some("fixture".into()),
@@ -139,7 +146,7 @@ async fn api_inventory_rejects_missing_song_library_drift() {
         },
         url,
     );
-    tokio::task::spawn_blocking(move || reject_deletion(&Temp::new(), &mut source))
+    tokio::task::spawn_blocking(move || reject_deletion(&root, &mut source))
         .await
         .unwrap();
     server.abort();
@@ -197,6 +204,7 @@ fn wal_inventory_rejects_missing_song_library_and_raw_attribute_drift() {
         )
         .unwrap();
         let (upstream, _stop) = upstream(
+            &root,
             SyncConfig {
                 mode: "db",
                 db: Some(path),
@@ -291,6 +299,7 @@ fn wal_missing_blank_artist_is_rejected_before_filtering() {
     )
     .unwrap();
     let (mut source, _stop) = upstream(
+        &root,
         SyncConfig {
             mode: "db",
             db: Some(path),
@@ -325,6 +334,7 @@ fn wal_missing_album_and_artist_are_pruned_at_exact_budget() {
          CASE WHEN n=1 THEN 'gone-ar' ELSE 'ar' END, CASE WHEN n=1 THEN 'gone-al' ELSE 'al' END FROM seq;"
     ).unwrap();
     let (mut source, _stop) = upstream(
+        &root,
         SyncConfig {
             mode: "db",
             db: Some(path),
@@ -425,7 +435,8 @@ async fn transport_honors_retry_after_and_retries_service_unavailable() {
         }
     });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (mut source, _stop) = upstream(SyncConfig::default(), url);
+    let root = Temp::new();
+    let (mut source, _stop) = upstream(&root, SyncConfig::default(), url);
     tokio::task::spawn_blocking(move || {
         source
             .fetch(

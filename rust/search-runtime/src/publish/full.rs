@@ -58,12 +58,40 @@ impl PublishAuthority {
         let sealed = self.save_json(&(&cp, &base))?;
         let staged_frozen = base.is_some() && self.rebuild_checkpoint()?.frozen;
         Ok(Candidate {
+            local: None,
             rebind: false,
             cp,
             base,
             sealed,
             staged_frozen,
         })
+    }
+    pub fn reproject_local(
+        &mut self,
+        verified: VerifiedCheckpoint,
+        generation: String,
+        bindings: &SealedBindings,
+    ) -> Result<Receipt> {
+        let base = self.active()?.ok_or(Invalid)?;
+        let mut cp = verified.into_reprojection(self, &base)?;
+        let local = checked(self.catalog.base_documents(
+            &base.stamp.generation,
+            base.stamp.physical_revision.0,
+            base.stamp.visible_seq.0,
+        ))?;
+        let sealed = digest(&(&base, &generation))?;
+        cp.position.generation = generation;
+        self.publish_sealed(
+            Candidate {
+                local: Some(local),
+                rebind: false,
+                cp,
+                base: Some(base),
+                sealed,
+                staged_frozen: false,
+            },
+            bindings,
+        )
     }
     /// Stage a new binding generation from the current, authorized catalog.
     pub fn stage_rebind(&self, generation: String) -> Result<Candidate> {
@@ -316,7 +344,7 @@ impl PublishAuthority {
     ) -> Result<Receipt> {
         self.full_mounted(c, bundle, None, recheck)
     }
-    fn full_mounted(
+    pub(super) fn full_mounted(
         &self,
         c: Candidate,
         bundle: Option<Bundle>,
@@ -324,7 +352,9 @@ impl PublishAuthority {
         recheck: impl FnOnce() -> Result<()>,
     ) -> Result<Receipt> {
         self.trace.phase("publish.project", "seal");
-        stream::verify(&self.root, &c.sealed, &(&c.cp, &c.base))?;
+        if c.local.is_none() {
+            stream::verify(&self.root, &c.sealed, &(&c.cp, &c.base))?;
+        }
         self.trace.phase("publish.project", "candidate");
         hit(Cut::Catch);
         let active = self.active()?;
@@ -333,8 +363,11 @@ impl PublishAuthority {
         let mut rebuilding = false;
         let mut removed = BTreeSet::new();
         let parent = active.as_ref().map(|m| m.stamp.generation.clone());
+        let local_reprojection = c.local.is_some();
         ensure(parent == c.base.as_ref().map(|m| m.stamp.generation.clone()))?;
-        if let Some(m) = &active {
+        if c.local.is_some() {
+            ensure(active.is_some() && c.base == active && parent.as_ref() != Some(&gen))?;
+        } else if let Some(m) = &active {
             let old = self.rebuild_checkpoint()?;
             rebuilding = old.frozen;
             ensure(!rebuilding || (c.staged_frozen && c.base == active))?;
@@ -404,14 +437,9 @@ impl PublishAuthority {
         ensure(checked(self.catalog.begin(begin))?.tx == gen)?;
         let mut parts = vec![];
         let mut counts = vec![0; 3];
-        let mut docs = cp.rows.iter().filter_map(|m| m.public.as_ref()).cloned();
         self.trace.phase("publish.project", "projection");
         let verifier = verifier(&bundle)?;
-        loop {
-            let mut chunk: Vec<_> = docs.by_ref().take(sync::MAX_DOCS).collect();
-            if chunk.is_empty() {
-                break;
-            }
+        let mut send = |mut chunk: Vec<Doc>| -> Result<()> {
             for d in &mut chunk {
                 counts[d.key.kind as usize] += 1;
                 project(&verifier, &kb, d, |code| {
@@ -432,6 +460,38 @@ impl PublishAuthority {
             };
             ensure(checked(self.catalog.batch(batch))?.next_part == part as u64 + 1)?;
             parts.push(sha);
+            Ok(())
+        };
+        if let Some(local) = c.local {
+            let mut chunk = Vec::with_capacity(sync::MAX_DOCS);
+            let mut batch_result = Ok(());
+            let result = local.visit(|doc| {
+                chunk.push(doc);
+                if chunk.len() == sync::MAX_DOCS {
+                    batch_result = send(std::mem::replace(
+                        &mut chunk,
+                        Vec::with_capacity(sync::MAX_DOCS),
+                    ));
+                    if batch_result.is_err() {
+                        return Err(wire::Error::Invalid);
+                    }
+                }
+                Ok(())
+            });
+            batch_result?;
+            checked(result)?;
+            if !chunk.is_empty() {
+                send(chunk)?;
+            }
+        } else {
+            let mut docs = cp.rows.iter().filter_map(|m| m.public.as_ref()).cloned();
+            loop {
+                let chunk: Vec<_> = docs.by_ref().take(sync::MAX_DOCS).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                send(chunk)?;
+            }
         }
         let chain = chain_digest(&parts);
         self.trace.phase("publish.project", "candidate");
@@ -457,6 +517,15 @@ impl PublishAuthority {
         self.trace.phase("publish.outbox", "open");
         let held = rebuilding.then(|| Self::held(&cp));
         let out = self.outbox(held.as_ref().unwrap_or(&cp), true)?;
+        if local_reprojection {
+            let parent = parent_for_fences(&active)?;
+            let previous = checked(Outbox::existing(
+                &self
+                    .root
+                    .join(format!("outbox-{}", hash(parent.as_bytes()))),
+            ))?;
+            checked(previous.copy_fences(&out))?;
+        }
         let receipt = self.publish(
             &cp,
             Private {
@@ -464,6 +533,7 @@ impl PublishAuthority {
                 scope: cp.proof.clone(),
                 bundle,
                 batch: None,
+                rebind_delta: None,
             },
             body,
             chain,
@@ -475,4 +545,8 @@ impl PublishAuthority {
         }
         Ok(receipt)
     }
+}
+
+fn parent_for_fences(active: &Option<Manifest>) -> Result<&str> {
+    Ok(&active.as_ref().ok_or(Invalid)?.stamp.generation)
 }

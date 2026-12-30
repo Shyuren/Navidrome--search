@@ -270,6 +270,49 @@ pub fn base_doc(row: &Doc) -> Doc {
     base.credits.clear();
     base
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotBindings {
+    pub library: String,
+    pub rows: BTreeMap<String, HotBinding>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotBinding {
+    pub base_sha256: String,
+    pub projection: BindingProjection,
+    pub rid: Option<String>,
+}
+impl HotBindings {
+    pub fn get(&self, row: &Doc) -> Option<&HotBinding> {
+        (row.key.kind == Kind::Song && row.library == self.library)
+            .then(|| self.rows.get(&row.key.id))
+            .flatten()
+    }
+    pub fn projection(&self, row: &Doc) -> R<Option<BindingProjection>> {
+        let Some(binding) = self.get(row) else {
+            return Ok(None);
+        };
+        if binding.base_sha256 != crate::ingest::projection_digest(row)? {
+            return Ok(None);
+        }
+        let mut projection = binding.projection.clone();
+        projection.recording_rid.clone_from(&binding.rid);
+        Ok(Some(projection))
+    }
+}
+fn hot_at(
+    history: &BTreeMap<u64, HotBindings>,
+    row: &Doc,
+    through: u64,
+) -> R<Option<BindingProjection>> {
+    let Some(batch) = history
+        .range(..=through)
+        .rev()
+        .find_map(|(_, batch)| batch.get(row).map(|_| batch))
+    else {
+        return Ok(None);
+    };
+    batch.projection(row)
+}
 /// T-22 adapter. Mount must return a reader fixed at the supplied revision.
 pub trait KbSnapshot: Send + Sync {
     fn work_snapshot(&self) -> Option<&WorkKbSnapshot> {
@@ -306,6 +349,8 @@ pub struct KbChanges<'a> {
     previous: Identity,
     added: &'a [Doc],
     removed: &'a [String],
+    hot: &'a BTreeMap<u64, HotBindings>,
+    through: u64,
 }
 
 mod dictionary;
@@ -478,15 +523,9 @@ impl WorkKbSnapshot {
     }
 }
 
-impl KbSnapshot for WorkKbSnapshot {
-    fn work_snapshot(&self) -> Option<&WorkKbSnapshot> {
-        Some(self)
-    }
-    fn identity(&self) -> KbIdentity {
-        self.identity.clone()
-    }
-    fn lookup(&self, row: &Doc) -> R<BindingProjection> {
-        let projection = self.lookup.lock().map_err(bad)?.lookup(row)?;
+impl WorkKbSnapshot {
+    pub fn verify_projection(&self, projection: &BindingProjection) -> R<()> {
+        projection.validate()?;
         let verify = |kind: &str, id: &str, primary: &str, aliases: &[String]| {
             std::iter::once(primary)
                 .chain(aliases.iter().map(String::as_str))
@@ -502,6 +541,19 @@ impl KbSnapshot for WorkKbSnapshot {
         for (credit, (pid, _, _)) in projection.credits.iter().zip(&projection.slots) {
             require(verify("person", pid, &credit.name, &credit.aliases))?;
         }
+        Ok(())
+    }
+}
+impl KbSnapshot for WorkKbSnapshot {
+    fn work_snapshot(&self) -> Option<&WorkKbSnapshot> {
+        Some(self)
+    }
+    fn identity(&self) -> KbIdentity {
+        self.identity.clone()
+    }
+    fn lookup(&self, row: &Doc) -> R<BindingProjection> {
+        let projection = self.lookup.lock().map_err(bad)?.lookup(row)?;
+        self.verify_projection(&projection)?;
         Ok(projection)
     }
     fn mount(&self, gen: &str, rev: u64, seq: u64, rows: &[Doc]) -> R<Arc<dyn KbReader>> {
@@ -534,6 +586,8 @@ impl KbSnapshot for WorkKbSnapshot {
             previous,
             added,
             removed,
+            hot,
+            through,
             ..
         }) = changes
         {
@@ -560,7 +614,17 @@ impl KbSnapshot for WorkKbSnapshot {
                         .map_err(bad)?;
                     retired.remove(&stage)?;
                 }
-                let puts = self.bindings(added)?;
+                let puts = added
+                    .iter()
+                    .filter(|doc| doc.key.kind == Kind::Song)
+                    .map(|doc| {
+                        let projection = match hot_at(hot, doc, through)? {
+                            Some(projection) => projection,
+                            None => self.lookup(doc)?,
+                        };
+                        projection.into_binding(doc)
+                    })
+                    .collect::<R<Vec<_>>>()?;
                 let retained: HashSet<_> = puts
                     .iter()
                     .map(|row| index::pk(&row.key, &row.library))
@@ -634,6 +698,8 @@ struct Generation {
     wire_deltas: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     delta_refs: BTreeMap<u64, Vec<Vec<Vec<String>>>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hot: BTreeMap<u64, HotBindings>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Disk {
@@ -851,6 +917,54 @@ pub struct Catalog {
     snapshots: Mutex<Vec<Arc<dyn KbSnapshot>>>,
 }
 impl Catalog {
+    pub fn hot_binding(&self, generation: &str, row: &Doc) -> R<Option<BindingProjection>> {
+        let state = self.lock()?;
+        let target = state.m.gens.get(generation).ok_or(Error::Conflict)?;
+        hot_at(&target.hot, row, state.m.seq)
+    }
+    pub fn delta_with_bindings(&self, r: Delta, hot: Option<HotBindings>) -> R<DeltaReply> {
+        require(
+            !r.events.is_empty()
+                && r.events
+                    .iter()
+                    .enumerate()
+                    .all(|(i, e)| r.from.checked_add(i as u64) == Some(e.seq)),
+        )?;
+        Message::Delta(r.clone()).encode()?;
+        let mut s = self.lock()?;
+        let reply = DeltaReply {
+            v: 1,
+            rid: r.rid.clone(),
+            applied: r.events.len() as u64,
+            visible: r.events.last().ok_or(Error::Invalid)?.seq,
+        };
+        if let Some(d) = s.m.log.iter().find(|d| d.from == r.from) {
+            let t = s.m.gens.get(&r.gen).ok_or(Error::Conflict)?;
+            require(
+                d.gen == r.gen
+                    && t.hot.get(&r.from) == hot.as_ref()
+                    && d.rev == r.rev
+                    && if t.kb.is_some() {
+                        t.wire_deltas.get(&r.from)
+                            == Some(&hash(&serde_json::to_vec(&r.events).map_err(bad)?))
+                    } else {
+                        d.events == r.events
+                    },
+            )?;
+            return Ok(reply);
+        }
+        require(s.m.active.as_ref() == Some(&r.gen) && s.m.rev == r.rev && s.m.seq + 1 == r.from)?;
+        // A retired cache can own tens of thousands of allocations. Keep
+        // its last reference alive until after releasing the query mutex.
+        let retired = s.kb.clone();
+        #[cfg(test)]
+        crate::recall::soft_budget::delta_locked();
+        let result = self.apply(&mut s, r, hot);
+        drop(s);
+        drop(retired);
+        result?;
+        Ok(reply)
+    }
     fn install_reader(&self, s: &mut Inner, reader: Option<Arc<dyn KbReader>>) {
         s.kb = reader;
         if s.kb.is_none() {
@@ -1521,7 +1635,12 @@ impl Catalog {
                         for (row, refs) in event.doc.iter_mut().flatten().zip(slots) {
                             let p = Self::restore_projection(t, refs)?;
                             if verify_binding {
-                                require(self.projection(t, row, false)? == p)?;
+                                let mut expected = match hot_at(&t.hot, row, d.from)? {
+                                    Some(projection) => projection,
+                                    None => self.projection(t, row, false)?,
+                                };
+                                expected.recording_rid = None;
+                                require(expected == p)?;
                             }
                             p.apply(row);
                         }
@@ -1806,10 +1925,11 @@ impl Catalog {
             events,
         })
     }
-    fn apply(&self, s: &mut Inner, d: Delta) -> R<()> {
+    fn apply(&self, s: &mut Inner, d: Delta, hot: Option<HotBindings>) -> R<()> {
         let mut m = s.m.clone();
         let mut d = d;
         let t = m.gens.get_mut(&d.gen).ok_or(Error::Corrupt)?;
+        require(hot.is_none() || t.kb.is_some())?;
         if t.kb.is_some() {
             let digest = hash(&serde_json::to_vec(&d.events).map_err(bad)?);
             let enabled = t.detached_from.is_none()
@@ -1820,14 +1940,36 @@ impl Catalog {
                     .iter()
                     .any(|hook| Some(&hook.identity()) == t.kb.as_ref());
             if !enabled {
+                require(hot.is_none())?;
                 t.detached_from.get_or_insert(d.from);
+            }
+            if let Some(hot) = hot {
+                let mut matched = 0;
+                for row in d.events.iter().flat_map(|event| event.doc.iter().flatten()) {
+                    if let Some(binding) = hot.get(row) {
+                        require(binding.base_sha256 == crate::ingest::projection_digest(row)?)?;
+                        matched += 1;
+                    }
+                }
+                require(matched > 0 && matched == hot.rows.len())?;
+                t.hot.insert(d.from, hot);
             }
             let mut refs = vec![];
             for event in &mut d.events {
                 let mut slots = vec![];
                 for row in event.doc.iter_mut().flatten() {
                     let p = if enabled {
-                        self.projection(t, row, true)?
+                        match hot_at(&t.hot, row, d.from)? {
+                            Some(mut projection) => {
+                                require(
+                                    row.works == projection.works
+                                        && row.credits == projection.credits,
+                                )?;
+                                projection.recording_rid = None;
+                                projection
+                            }
+                            None => self.projection(t, row, true)?,
+                        }
                     } else {
                         require(row.works.is_empty() && row.credits.is_empty())?;
                         BindingProjection::default()
@@ -1968,6 +2110,7 @@ impl Catalog {
         }
         t.disk = Some(disk);
         let gen = p.delta.gen.clone();
+        let t = m.gens.get(&gen).ok_or(Error::Corrupt)?;
         let changes = t.kb.as_ref().map(|identity| KbChanges {
             prior: s
                 .kb
@@ -1977,6 +2120,8 @@ impl Catalog {
             previous: identity.tuple(&gen, m.rev, m.seq),
             added: &p.add,
             removed: &p.remove,
+            hot: &t.hot,
+            through: p.delta.from,
         });
         m.seq = p.delta.events.last().ok_or(Error::Corrupt)?.seq;
         m.log.push(Logged(Arc::new(p.delta)));
@@ -2253,6 +2398,7 @@ impl Store for Catalog {
                 dictionary: BTreeMap::new(),
                 wire_deltas: BTreeMap::new(),
                 delta_refs: BTreeMap::new(),
+                hot: BTreeMap::new(),
             },
         );
         self.commit(&mut s, m)?;
@@ -2509,46 +2655,7 @@ impl Store for Catalog {
         Ok(reply)
     }
     fn delta(&self, r: Delta) -> R<DeltaReply> {
-        require(
-            !r.events.is_empty()
-                && r.events
-                    .iter()
-                    .enumerate()
-                    .all(|(i, e)| r.from.checked_add(i as u64) == Some(e.seq)),
-        )?;
-        Message::Delta(r.clone()).encode()?;
-        let mut s = self.lock()?;
-        let reply = DeltaReply {
-            v: 1,
-            rid: r.rid.clone(),
-            applied: r.events.len() as u64,
-            visible: r.events.last().ok_or(Error::Invalid)?.seq,
-        };
-        if let Some(d) = s.m.log.iter().find(|d| d.from == r.from) {
-            let t = s.m.gens.get(&r.gen).ok_or(Error::Conflict)?;
-            require(
-                d.gen == r.gen
-                    && d.rev == r.rev
-                    && if t.kb.is_some() {
-                        t.wire_deltas.get(&r.from)
-                            == Some(&hash(&serde_json::to_vec(&r.events).map_err(bad)?))
-                    } else {
-                        d.events == r.events
-                    },
-            )?;
-            return Ok(reply);
-        }
-        require(s.m.active.as_ref() == Some(&r.gen) && s.m.rev == r.rev && s.m.seq + 1 == r.from)?;
-        // A retired cache can own tens of thousands of allocations. Keep
-        // its last reference alive until after releasing the query mutex.
-        let retired = s.kb.clone();
-        #[cfg(test)]
-        crate::recall::soft_budget::delta_locked();
-        let result = self.apply(&mut s, r);
-        drop(s);
-        drop(retired);
-        result?;
-        Ok(reply)
+        self.delta_with_bindings(r, None)
     }
     fn acquire(&self, r: Acquire) -> R<AcquireReply> {
         self.acquire_endpoint(r, false)

@@ -187,6 +187,15 @@ fn checksum(path: &Path) -> Result<String> {
 #[derive(Clone)]
 pub struct SealedBindings(Bundle);
 impl SealedBindings {
+    pub(crate) fn matches(&self, saved: Option<&Bundle>) -> bool {
+        saved.is_some_and(|saved| {
+            saved.sealed == self.0.sealed
+                && saved.path == self.0.path
+                && saved.identity() == self.0.identity()
+                && saved.manifest.kb_sha256 == self.0.manifest.kb_sha256
+                && saved.manifest.rules_version == self.0.manifest.rules_version
+        })
+    }
     pub fn open(
         snapshot: &Path,
         bindings: &Path,
@@ -265,12 +274,7 @@ impl PublishAuthority {
             return Ok(false);
         };
         let saved = private(&self.root, &active)?.bundle;
-        Ok(saved.is_some_and(|saved| {
-            saved.sealed == configured.0.sealed
-                && saved.path == configured.0.path
-                && saved.identity() == configured.0.identity()
-                && saved.manifest.kb_sha256 == configured.0.manifest.kb_sha256
-        }))
+        Ok(configured.matches(saved.as_ref()))
     }
     pub fn publish_sealed(
         &mut self,
@@ -297,10 +301,22 @@ impl PublishAuthority {
         self.trace.phase("bindings.open", "marks");
         bundle.recheck()?;
         hit(Cut::Checked);
-        self.full(candidate, Some(bundle), || configured.0.recheck())
+        let mounted = bundle.mount(&self.root)?;
+        if candidate.local.is_some() {
+            checked(mounted.work_snapshot().ok_or(Invalid)?.preflight())?;
+        }
+        self.full_mounted(candidate, Some(bundle), Some(mounted), || {
+            configured.0.recheck()
+        })
     }
 }
 impl Bundle {
+    pub(super) fn hot_verifier(&self) -> Result<super::hot::Dictionary> {
+        self.recheck()?;
+        Ok(super::hot::Dictionary(checked(Connection::sealed(
+            &self.public(),
+        ))?))
+    }
     pub(super) fn recheck(&self) -> Result<()> {
         if let Some(files) = &self.sealed {
             ensure(
@@ -336,6 +352,97 @@ impl Bundle {
             identity: self.identity(),
         }))
     }
+}
+pub(super) fn explicit_projection(
+    db: &Connection,
+    entry: &super::hot::Entry,
+) -> Result<search_sidecar::store::BindingProjection> {
+    if entry.remove {
+        ensure(
+            entry.works.is_empty()
+                && entry.relations.is_empty()
+                && entry.credits.is_empty()
+                && entry.rid.is_none(),
+        )?;
+        return Ok(Default::default());
+    }
+    ensure(
+        entry.works.len().saturating_add(entry.relations.len()) <= 32 && entry.credits.len() <= 32,
+    )?;
+    let mut projected = Projection::default();
+    if let Some(rid) = &entry.rid {
+        ensure(
+            !rid.is_empty() && scalar(db, "SELECT rid FROM recording WHERE rid=?", &[rid])? == *rid,
+        )?;
+    }
+    let mut seen = BTreeSet::new();
+    for edge in entry.works.iter().chain(&entry.relations) {
+        ensure(
+            RELATIONS.contains(&edge.relation.as_str())
+                && (850..=1000).contains(&edge.confidence)
+                && seen.insert((&edge.work_id, &edge.relation)),
+        )?;
+        projected.work(
+            db,
+            &edge.work_id,
+            &edge.relation,
+            edge.confidence,
+            "curated",
+        )?;
+        let work = projected.refs.works.last().ok_or(Invalid)?;
+        verify_alias_owner(db, "work", &work.work_id, &work.title, &work.aliases)?;
+    }
+    let mut seen = BTreeSet::new();
+    let mut slots = Vec::new();
+    for edge in &entry.credits {
+        ensure(
+            ROLES.contains(&edge.role.as_str())
+                && (850..=1000).contains(&edge.confidence)
+                && seen.insert((&edge.person_id, &edge.role)),
+        )?;
+        let name = scalar(
+            db,
+            "SELECT name FROM person WHERE pid=?",
+            &[&edge.person_id],
+        )?;
+        let aliases = display(db, &edge.person_id, &name, 8, &mut projected.truncated)?;
+        verify_alias_owner(db, "person", &edge.person_id, &name, &aliases)?;
+        let credit: wire::CreditRef =
+            serde_json::from_value(json!({"name":name,"role":edge.role,"aliases":aliases}))?;
+        slots.push((edge.person_id.clone(), credit.role, edge.confidence));
+        projected.refs.credits.push(credit);
+    }
+    let projection = search_sidecar::store::BindingProjection {
+        recording_rid: None,
+        works: projected.refs.works,
+        credits: projected.refs.credits,
+        slots,
+    };
+    checked(projection.validate())?;
+    Ok(projection)
+}
+fn verify_alias_owner(
+    db: &Connection,
+    kind: &str,
+    id: &str,
+    primary: &str,
+    aliases: &[String],
+) -> Result<()> {
+    for name in std::iter::once(primary).chain(aliases.iter().map(String::as_str)) {
+        let norm = search_sidecar::work_kb::normalize(name);
+        let owners = query::<2>(
+            db,
+            "SELECT entity_id,ambiguous FROM alias WHERE form='norm' AND norm=? AND kind=?",
+            &[&norm, kind],
+        )?;
+        ensure(
+            !owners.is_empty()
+                && owners
+                    .iter()
+                    .all(|[owner, ambiguous]| owner == id && ambiguous == "0"),
+        )?;
+    }
+    Ok(())
 }
 pub(super) struct Verifier {
     kb: Connection,

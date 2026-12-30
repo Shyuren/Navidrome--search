@@ -800,6 +800,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "search-runtime",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
@@ -1164,6 +1165,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "unicode-normalization",
 ]
 
 [[package]]

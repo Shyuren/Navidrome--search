@@ -2,6 +2,12 @@ use super::*;
 use wire::{Delta, Event, Message, Op};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RebindBatch {
+    pub id: String,
+    pub seal: String,
+    pub hot: search_sidecar::store::HotBindings,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StagedDelta {
     pub expected: Checkpoint,
     pub checkpoint: Checkpoint,
@@ -11,6 +17,8 @@ pub struct StagedDelta {
     pub digest: String,
     pub frame: String,
     pub removed: BTreeSet<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rebind: Option<RebindBatch>,
 }
 fn grouped<'a>(
     rows: &'a [Member],
@@ -224,7 +232,7 @@ fn limit(n: usize, max: usize, reason: &'static str) -> Result<()> {
     }
     Ok(())
 }
-fn frame(old: &Position, events: &[Event], digest: &str) -> Result<String> {
+pub(crate) fn frame(old: &Position, events: &[Event], digest: &str) -> Result<String> {
     if events.is_empty() {
         return Ok(String::new());
     }
@@ -261,6 +269,62 @@ fn frame(old: &Position, events: &[Event], digest: &str) -> Result<String> {
     String::from_utf8(raw).map_err(|_| Error::Invalid)
 }
 impl StagedDelta {
+    pub(crate) fn rebind(old: &Checkpoint, batch: RebindBatch) -> Result<Self> {
+        let mut checkpoint = old.clone();
+        let position = &mut checkpoint.position;
+        let mut events = Vec::with_capacity(batch.hot.rows.len());
+        for id in batch.hot.rows.keys() {
+            let start = old.rows.partition_point(|row| {
+                (row.identity.kind.as_str(), row.identity.id.as_str()) < ("song", id.as_str())
+            });
+            let docs = old.rows[start..]
+                .iter()
+                .take_while(|row| row.identity.kind == "song" && row.identity.id == *id)
+                .filter_map(|row| row.public.clone())
+                .collect::<Vec<_>>();
+            if !docs.iter().any(|doc| doc.library == batch.hot.library) {
+                return Err(Error::Conflict);
+            }
+            limit(docs.len(), MAX_DOCS, "key_docs")?;
+            position.seq = position.seq.checked_add(1).ok_or(Error::Invalid)?;
+            position.wire()?;
+            events.push(Event {
+                seq: position.seq as u64,
+                key: docs[0].key.clone(),
+                op: Op::Put,
+                doc: Some(docs),
+            });
+        }
+        if events.is_empty() {
+            return Err(Error::Invalid);
+        }
+        position.logical_rev = LogicalRevision(
+            position
+                .logical_rev
+                .0
+                .checked_add(1)
+                .ok_or(Error::Invalid)?,
+        );
+        position.physical_rev = PhysicalRevision(
+            position
+                .physical_rev
+                .0
+                .checked_add(1)
+                .ok_or(Error::Invalid)?,
+        );
+        let digest = digest(&(&old.position, &checkpoint.position, &events, &batch))?;
+        let frame = frame(&old.position, &events, &digest)?;
+        Ok(Self {
+            expected: old.clone(),
+            checkpoint,
+            events,
+            affected_albums: BTreeSet::new(),
+            digest,
+            frame,
+            removed: BTreeSet::new(),
+            rebind: Some(batch),
+        })
+    }
     pub(super) fn build(
         old: &Checkpoint,
         mut new: Checkpoint,
@@ -320,6 +384,7 @@ impl StagedDelta {
             digest,
             frame,
             removed,
+            rebind: None,
         })
     }
 }

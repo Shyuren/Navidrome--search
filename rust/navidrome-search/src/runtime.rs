@@ -44,6 +44,9 @@ pub trait SessionFactory: Send + Sync + 'static {
         None
     }
     fn control(&self) -> &CoordinatorControl;
+    fn ready_gate(&self) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        None
+    }
     fn probe(&self, route: &RouteSnapshot) -> bool;
     fn open(&self, fence: SessionFence, budget: &Budget) -> Result<SnapshotSession, SearchError>;
     fn resolve(&self, stamp: &ReadStamp, key: &EntityRef) -> Option<InstanceRef>;
@@ -694,6 +697,14 @@ pub async fn serve(
                 async move {
                     let path = http::classify::path(request.uri().path());
                     let endpoint = path.trim_end_matches('/');
+                    if endpoint == "/readyz" {
+                        let gate = status.as_ref().and_then(|factory| factory.ready_gate());
+                        let _read = match gate {
+                            Some(gate) => Some(gate.read_owned().await),
+                            None => None,
+                        };
+                        return next.run(request).await;
+                    }
                     if !matches!(endpoint, "/metrics" | "/statusz") {
                         return next.run(request).await;
                     }

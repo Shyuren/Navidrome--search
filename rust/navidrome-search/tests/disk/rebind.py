@@ -25,8 +25,8 @@ from app.m5_kb.schema import PUBLIC
 
 binary, scenario = sys.argv[1:]
 version = 'a' * 64
-schema, rules, _ = json.loads((repo / 'rust/search-runtime/src/knowledge/aliases/versions.json').read_text())
-norm = '6760c72ca892ef1cfe5d9599b380e9b49c3a20187c8b4e85815b7273b520018b'
+schema, rules, current_norm = json.loads((repo / 'rust/search-runtime/src/knowledge/aliases/versions.json').read_text())
+norm = current_norm if scenario == "worker" else '6760c72ca892ef1cfe5d9599b380e9b49c3a20187c8b4e85815b7273b520018b'
 
 
 def encode(obj):

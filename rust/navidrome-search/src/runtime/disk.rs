@@ -10,9 +10,10 @@ use std::{
     collections::HashMap,
     fs,
     sync::RwLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
+mod hot;
 mod quarantine;
 mod rebind;
 mod upstream;
@@ -69,6 +70,7 @@ struct Disk {
     mode: &'static str,
     view: RwLock<Option<View>>,
     activity: RwLock<Activity>,
+    ready_gate: Option<Arc<tokio::sync::RwLock<()>>>,
 }
 impl Disk {
     fn check_running(&self) -> journal::Result<()> {
@@ -136,6 +138,9 @@ impl Disk {
 impl SessionFactory for Disk {
     fn control(&self) -> &CoordinatorControl {
         self.reader.control()
+    }
+    fn ready_gate(&self) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        self.ready_gate.clone()
     }
     fn probe(&self, route: &RouteSnapshot) -> bool {
         self.view
@@ -219,10 +224,72 @@ struct Worker {
     writer: PublishAuthority,
     bindings: Option<SealedBindings>,
     rebind: Option<rebind::Rebind>,
+    hot: Option<hot::Queue>,
     disk: Arc<Disk>,
     upstream: upstream::Upstream,
 }
 impl Worker {
+    fn apply_hot(&mut self) -> journal::Result<()> {
+        use search_runtime::publish::DeltaRebind;
+        let (Some(queue), Some(cursor)) = (&self.hot, &self.cursor) else {
+            return Ok(());
+        };
+        let Ok(Some((path, raw))) = queue.next() else {
+            return Ok(());
+        };
+        if queue.rejected(&raw, false).unwrap_or(false) {
+            let _ = fs::remove_file(path);
+            return Ok(());
+        }
+        let _fence = self
+            .disk
+            .ready_gate
+            .as_ref()
+            .map(|gate| gate.blocking_write());
+        match self.writer.delta_rebind(cursor, &raw).map_err(|error| {
+            if self.log_level != LogLevel::Off {
+                let diag = self.writer.diagnostic();
+                eprintln!(
+                    "delta binding failed at {}/{}: {error:?}",
+                    diag.stage, diag.subcode
+                );
+            }
+            journal::Failure::Invalid
+        })? {
+            DeltaRebind::Applied(verified) => {
+                let (_, cursor) = verified
+                    .into_cursor(&self.writer, &self.upstream.policy, &self.disk.cancel)
+                    .inspect_err(|error| {
+                        if self.log_level != LogLevel::Off {
+                            eprintln!("delta binding cursor rejected: {error}");
+                        }
+                    })?;
+                let manifest = self.writer.active()?.ok_or(journal::Failure::Invalid)?;
+                self.disk
+                    .view
+                    .write()
+                    .unwrap()
+                    .as_mut()
+                    .ok_or(journal::Failure::Invalid)?
+                    .stamp = manifest.stamp;
+                self.disk
+                    .control()
+                    .refresh(|route| self.disk.probe(route))?;
+                self.cursor = Some(cursor);
+                self.disk.activity.write().unwrap().publish = "delta_rebind";
+                super::trim_heap();
+            }
+            DeltaRebind::Handled => (),
+            DeltaRebind::Rejected => {
+                let _ = queue.rejected(&raw, true);
+                if self.log_level != LogLevel::Off {
+                    eprintln!("delta binding candidate rejected");
+                }
+            }
+        }
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
     fn apply_rebind(&mut self, time: Duration) -> journal::Result<bool> {
         let Some(rebind) = &mut self.rebind else {
             return Ok(false);
@@ -420,12 +487,48 @@ impl Worker {
         self.apply_rebind(time)?;
         Ok(true)
     }
-    fn run(mut self, mut stop: watch::Receiver<sync::Cancellation>) {
+    fn wait_for_poll(
+        &mut self,
+        stop: &mut watch::Receiver<sync::Cancellation>,
+        interval: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + interval;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            let wait = if self.hot.is_some() {
+                remaining.min(Duration::from_millis(200))
+            } else {
+                remaining
+            };
+            if tokio::runtime::Handle::current()
+                .block_on(async { tokio::time::timeout(wait, stop.changed()).await.is_ok() })
+            {
+                return false;
+            }
+            if self.apply_hot().is_err() {
+                self.disk.invalidate();
+                let mut state = self.disk.activity.write().unwrap();
+                state.errors += 1;
+                state.publish = "unavailable";
+                return true;
+            }
+        }
+    }
+
+    fn run(mut self, mut stop: watch::Receiver<sync::Cancellation>, defer_first_poll: bool) {
         let interval = self
             .upstream
             .config
             .interval
             .unwrap_or(Duration::from_secs(sync::POLL_SECONDS as u64));
+        // An API reprojection is complete locally. Schedule the next online
+        // maintenance poll independently of the reprojection startup.
+        if defer_first_poll && !self.wait_for_poll(&mut stop, interval) {
+            return;
+        }
         while self.disk.cancel.check().is_ok() {
             {
                 let mut a = self.disk.activity.write().unwrap();
@@ -483,10 +586,8 @@ impl Worker {
                     }
                 }
             }
-            if tokio::runtime::Handle::current()
-                .block_on(async { tokio::time::timeout(interval, stop.changed()).await.is_ok() })
-            {
-                break;
+            if !self.wait_for_poll(&mut stop, interval) {
+                return;
             }
         }
     }
@@ -574,35 +675,55 @@ pub(super) fn start(
                 .map_err(|_| io::ErrorKind::InvalidData)
         })
         .transpose()?;
-    let (writer, recovered) = search_runtime::recovery::RecoveryCoordinator::restore(
-        &root,
-        source,
-        &hash(b"navidrome-v3"),
-        root.read_dir()?.next().is_none(),
-        move |scope: &Scope| {
-            (expected.is_empty() || scope.libraries == expected)
-                && scope.observed_libraries == scope.libraries
-                && match mode {
-                    "db" => db.as_ref().is_some_and(|path| {
-                        scope.db_file.as_deref() == path.to_str()
-                            && std::fs::metadata(path).is_ok_and(|metadata| {
-                                use std::os::unix::fs::MetadataExt;
-                                scope.db_identity == Some((metadata.dev(), metadata.ino()))
-                            })
-                    }),
-                    "api" => scope.canonical_url.as_ref() == Some(&upstream_url),
-                    _ => true,
+    let bootstrap = root.read_dir()?.next().is_none();
+    let schema = hash(b"navidrome-v3");
+    let probe = move |scope: &Scope| {
+        (expected.is_empty() || scope.libraries == expected)
+            && scope.observed_libraries == scope.libraries
+            && match mode {
+                "db" => {
+                    scope.source_kind == sync::SourceKind::Db
+                        && db.as_ref().is_some_and(|path| {
+                            scope.db_file.as_deref() == path.to_str()
+                                && std::fs::metadata(path).is_ok_and(|metadata| {
+                                    use std::os::unix::fs::MetadataExt;
+                                    scope.db_identity == Some((metadata.dev(), metadata.ino()))
+                                })
+                        })
                 }
-        },
-        |stage, active| *progress.write().unwrap() = (stage, active),
-    )
-    .map_err(|_| io::ErrorKind::InvalidData)?;
+                "api" => {
+                    scope.source_kind == sync::SourceKind::Api
+                        && scope.canonical_url.as_ref() == Some(&upstream_url)
+                }
+                _ => true,
+            }
+    };
+    let phase = |stage, active| *progress.write().unwrap() = (stage, active);
+    use search_runtime::recovery::RecoveryCoordinator;
+    let (writer, recovered) = if let Some(configured) = &bindings {
+        RecoveryCoordinator::restore_with_bindings(
+            &root, source, &schema, bootstrap, probe, phase, configured,
+        )
+    } else {
+        RecoveryCoordinator::restore(&root, source, &schema, bootstrap, probe, phase)
+    }
+    .map_err(|error| {
+        let stage = progress.read().unwrap().0;
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("recovery {stage}: {error}"),
+        )
+    })?;
     check()?;
     let disk = Arc::new(Disk {
         cancel: cancel.clone(),
         reader: writer.online_reader(),
         mode,
         view: Default::default(),
+        ready_gate: config
+            .rebind
+            .as_ref()
+            .map(|_| Arc::new(tokio::sync::RwLock::new(()))),
         activity: RwLock::new(Activity {
             stage: "idle",
             mode: "none",
@@ -620,6 +741,7 @@ pub(super) fn start(
         pool,
         url,
         stop.clone(),
+        &root,
     );
     if let Some(g) = gate {
         upstream.policy = g.policy.clone();
@@ -629,6 +751,7 @@ pub(super) fn start(
     let mut rebind = config
         .rebind
         .as_ref()
+        .filter(|_| bindings.is_none())
         .zip(config.aliases.work_root.as_ref())
         .map(|(root, snapshot)| {
             rebind::Rebind::new(
@@ -648,37 +771,41 @@ pub(super) fn start(
         log_level: config.log_level,
         bindings,
         rebind,
+        hot: config.rebind.as_deref().map(hot::Queue::new),
         writer,
         disk: disk.clone(),
         upstream,
     };
+    let mut defer_first_poll = false;
     if let Some(verified) = recovered {
+        let local = verified.needs_reprojection();
         let cp = verified.checkpoint();
         let invalid = io::ErrorKind::InvalidData;
         if cp.disabled
             || cp.frozen
             || !cp.matches_policy(&worker.upstream.policy)
-            || !worker
-                .bindings
-                .as_ref()
-                .map(|kb| worker.writer.configured(kb))
-                .transpose()
-                .map_err(|_| invalid)?
-                .unwrap_or(
-                    cp.binding.kb_version == "none"
-                        || (mode == "off"
-                            && config
-                                .aliases
-                                .kb_version
-                                .as_ref()
-                                .is_none_or(|pin| pin == &cp.binding.kb_version))
-                        || validated.is_some_and(|(stamp, base)| {
-                            base.is_some()
-                                && stamp.kb_version == cp.binding.kb_version
-                                && stamp.bindings_digest == cp.binding.bindings_digest
-                                && stamp.alias_version == cp.binding.alias_version
-                        }),
-                )
+            || (!local
+                && !worker
+                    .bindings
+                    .as_ref()
+                    .map(|kb| worker.writer.configured(kb))
+                    .transpose()
+                    .map_err(|_| invalid)?
+                    .unwrap_or(
+                        cp.binding.kb_version == "none"
+                            || (mode == "off"
+                                && config
+                                    .aliases
+                                    .kb_version
+                                    .as_ref()
+                                    .is_none_or(|pin| pin == &cp.binding.kb_version))
+                            || validated.is_some_and(|(stamp, base)| {
+                                base.is_some()
+                                    && stamp.kb_version == cp.binding.kb_version
+                                    && stamp.bindings_digest == cp.binding.bindings_digest
+                                    && stamp.alias_version == cp.binding.alias_version
+                            }),
+                    ))
         {
             return Err(invalid.into());
         }
@@ -687,14 +814,50 @@ pub(super) fn start(
         }
         check()?;
         *progress.write().unwrap() = ("authorize", true);
-        worker.install(verified, true).map_err(|_| invalid)?;
-        disk.activity.write().unwrap().publish = "recovered";
+        if local {
+            if mode == "off" {
+                return Err(invalid.into());
+            }
+            worker.upstream.authorize_local(&cp.proof.scope)?;
+            *progress.write().unwrap() = ("local_reprojection", true);
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| invalid)?;
+            worker
+                .writer
+                .reproject_local(
+                    verified,
+                    format!("g{}-local", time.as_nanos()),
+                    worker.bindings.as_ref().ok_or(invalid)?,
+                )
+                .map_err(|error| {
+                    let diag = worker.writer.diagnostic();
+                    io::Error::new(
+                        invalid,
+                        format!(
+                            "local reprojection {}/{}: {error}",
+                            diag.stage, diag.subcode
+                        ),
+                    )
+                })?;
+            worker
+                .install(
+                    worker.writer.current_checkpoint().map_err(|_| invalid)?,
+                    false,
+                )
+                .map_err(|_| invalid)?;
+            disk.activity.write().unwrap().publish = "local_reprojection";
+            defer_first_poll = mode == "api";
+        } else {
+            worker.install(verified, true).map_err(|_| invalid)?;
+            disk.activity.write().unwrap().publish = "recovered";
+        }
     }
     *progress.write().unwrap() = ("aliases", worker.cursor.is_some());
     disk.activity.write().unwrap().elapsed = started.elapsed().as_millis() as u64;
     let task = tokio::task::spawn_blocking(move || {
         if mode != "off" {
-            worker.run(stop)
+            worker.run(stop, defer_first_poll)
         }
     });
     Ok((disk, task))

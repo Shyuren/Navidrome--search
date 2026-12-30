@@ -141,6 +141,14 @@ impl PublishAuthority {
         }
         Ok(Some(live))
     }
+    pub(crate) fn reprojection_checkpoint(&self, shadow: Checkpoint) -> Result<Checkpoint> {
+        let manifest = self.active()?.ok_or(Invalid)?;
+        let outbox = self.outbox(&shadow, false)?;
+        ensure(checked(outbox.pending())?.is_none())?;
+        let live = self.live(&manifest, shadow, &outbox)?;
+        self.validate(&live)?;
+        Ok(live)
+    }
     pub(super) fn activate_baseline(&self, cp: &Checkpoint, out: &Outbox) -> Result<()> {
         let m = self.active()?.ok_or(Invalid)?;
         let p = self.intent(&m)?;
@@ -155,7 +163,7 @@ impl PublishAuthority {
     pub(super) fn dispatch(&self, out: &Outbox) -> Result<Checkpoint> {
         checked(self.dispatch_checked(out))
     }
-    fn dispatch_checked(&self, out: &Outbox) -> sync::Result<Checkpoint> {
+    pub(super) fn dispatch_checked(&self, out: &Outbox) -> sync::Result<Checkpoint> {
         let cp = out.dispatch(&mut Adapter(self, None, out))?;
         hit(Cut::Acked);
         Ok(cp)
@@ -188,20 +196,48 @@ impl PublishAuthority {
             stamp(&s.expected)? == m.stamp && s.expected.proof.scope == s.checkpoint.proof.scope,
         )?;
         let mut src = private(&self.root, &m)?;
-        let kb = src
-            .bundle
-            .as_ref()
-            .map(|b| b.mount(&self.root))
-            .transpose()?;
-        let verifier = verifier(&src.bundle)?;
+        let mut projector = None;
         let mut events = s.events.clone();
         for event in &mut events {
             event.seq = next(event.seq)?;
             for d in event.doc.iter_mut().flatten() {
                 let instance = d.instance.clone();
-                project(&verifier, &kb, d, |code| {
-                    self.trace.phase("publish.project", code)
-                })?;
+                if d.key.kind == Kind::Song
+                    && src
+                        .bundle
+                        .as_ref()
+                        .is_some_and(|bundle| bundle.sealed.is_some())
+                {
+                    d.instance.clone_from(&d.key.id);
+                }
+                let current = s
+                    .rebind
+                    .as_ref()
+                    .map(|batch| batch.hot.projection(d))
+                    .transpose()
+                    .map_err(|_| Invalid)?
+                    .flatten();
+                let projected = match current {
+                    Some(projection) => Some(projection),
+                    None => checked(self.catalog.hot_binding(&m.stamp.generation, d))?,
+                };
+                if let Some(projected) = projected {
+                    projected.apply(d);
+                } else {
+                    if projector.is_none() {
+                        projector = Some((
+                            verifier(&src.bundle)?,
+                            src.bundle
+                                .as_ref()
+                                .map(|b| b.mount(&self.root))
+                                .transpose()?,
+                        ));
+                    }
+                    let (verifier, kb) = projector.as_ref().ok_or(Invalid)?;
+                    project(verifier, kb, d, |code| {
+                        self.trace.phase("publish.project", code)
+                    })?;
+                }
                 d.instance = instance;
             }
         }
@@ -210,6 +246,7 @@ impl PublishAuthority {
         }
         src.scope = s.checkpoint.proof.clone();
         src.batch = Some(digest(s)?);
+        src.rebind_delta.clone_from(&s.rebind);
         let body = Body::Delta {
             gen: m.stamp.generation,
             rev: m.stamp.physical_revision.0,
@@ -321,8 +358,30 @@ pub struct VerifiedCheckpoint {
     owner: std::sync::Weak<CoordinatorControl>,
     files: Files,
     db: Mark,
+    pub(super) base_only: bool,
 }
 impl VerifiedCheckpoint {
+    pub fn needs_reprojection(&self) -> bool {
+        self.base_only
+    }
+    pub(super) fn into_reprojection(
+        self,
+        writer: &PublishAuthority,
+        manifest: &Manifest,
+    ) -> Result<Checkpoint> {
+        let path = writer.root.join(format!(
+            "outbox-{}",
+            hash(manifest.stamp.generation.as_bytes())
+        ));
+        ensure(
+            self.base_only
+                && self.owner.ptr_eq(&Arc::downgrade(&writer.control))
+                && stamp(&self.cp)? == manifest.stamp
+                && self.files == PublishAuthority::files_mode(&writer.root, manifest, true)?
+                && self.db == mark(&path)?,
+        )?;
+        Ok(self.cp)
+    }
     pub fn checkpoint(&self) -> &Checkpoint {
         &self.cp
     }
@@ -332,7 +391,7 @@ impl VerifiedCheckpoint {
         policy: &Policy,
         cancel: &sync::Cancellation,
     ) -> Result<(Checkpoint, PollCursor)> {
-        ensure(self.owner.ptr_eq(&Arc::downgrade(&writer.control)))?;
+        ensure(!self.base_only && self.owner.ptr_eq(&Arc::downgrade(&writer.control)))?;
         let cursor = writer.poll_cursor(&self.cp, policy, cancel)?;
         ensure(cursor.db == self.db && cursor.files == self.files)?;
         Ok((self.cp, cursor))
@@ -348,6 +407,9 @@ pub struct PollCursor {
 }
 impl PublishAuthority {
     pub(crate) fn files(root: &Path, m: &Manifest) -> Result<Files> {
+        Self::files_mode(root, m, false)
+    }
+    pub(crate) fn files_mode(root: &Path, m: &Manifest, base_only: bool) -> Result<Files> {
         let mut files = Files::new();
         for path in [
             "index".to_string(),
@@ -358,7 +420,7 @@ impl PublishAuthority {
         ] {
             collect(&root.join(path), &mut files)?;
         }
-        if let Some(b) = private(root, m)?.bundle {
+        if let Some(b) = private(root, m)?.bundle.filter(|_| !base_only) {
             b.recheck()?;
             for path in [
                 b.bindings(),
@@ -413,14 +475,22 @@ impl PublishAuthority {
         self.verified(self.checkpoint()?)
     }
     pub(crate) fn verified(&self, cp: Checkpoint) -> Result<VerifiedCheckpoint> {
+        self.verified_mode(cp, false)
+    }
+    pub(crate) fn verified_mode(
+        &self,
+        cp: Checkpoint,
+        base_only: bool,
+    ) -> Result<VerifiedCheckpoint> {
         let m = self.active()?.ok_or(Invalid)?;
-        let files = Self::files(&self.root, &m)?;
+        let files = Self::files_mode(&self.root, &m, base_only)?;
         let path = self.root.join(format!(
             "outbox-{}",
             hash(cp.position.generation.as_bytes())
         ));
         Ok(VerifiedCheckpoint {
             cp,
+            base_only,
             files,
             db: mark(&path)?,
             owner: Arc::downgrade(&self.control),

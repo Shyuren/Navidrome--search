@@ -260,9 +260,7 @@ impl RuntimeConfig {
         if config.index.is_some() != config.state.is_some()
             || config.index.is_some() && config.index == config.state
             || config.rebind.is_some()
-                && (config.sync.mode == "off"
-                    || config.aliases.work_root.is_none()
-                    || config.bindings.is_some())
+                && (config.sync.mode == "off" || config.aliases.work_root.is_none())
         {
             return Err(InvalidConfig);
         }

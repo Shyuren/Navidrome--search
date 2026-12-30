@@ -195,6 +195,22 @@ impl Outbox {
             .map(|r| parse(&r[0]))
             .collect()
     }
+    pub(crate) fn copy_fences(&self, target: &Self) -> Result<()> {
+        if self.db.one("PRAGMA quick_check")? != "ok" {
+            return Err(Error::Storage);
+        }
+        let rows = self.db.query("SELECT identity,reason FROM fences", &[])?;
+        target.db.transaction(|| {
+            for row in rows {
+                let id: Identity = parse(&row[0])?;
+                if json(&id)? != row[0] || row[1].is_empty() {
+                    return Err(Error::Storage);
+                }
+                target.fence(&id, &row[1])?;
+            }
+            Ok(())
+        })
+    }
     pub fn fenced(&self, identity: &Identity) -> Result<bool> {
         Ok(!self
             .db
@@ -452,8 +468,19 @@ impl Outbox {
             }
         };
         cancel.check()?;
+        self.record_stage(&stage)?;
+        Ok(stage)
+    }
+    pub(crate) fn processed_rebind(&self, id: &str) -> Result<Option<String>> {
+        let prefix = format!(r#"{{"id":"{id}","#);
+        self.db.query("SELECT albums FROM outbox WHERE state='done' AND substr(albums,1,length(?1))=?1 LIMIT 1", &[&prefix])?
+            .first()
+            .map(|row| parse::<RebindBatch>(&row[0]).map(|batch| batch.seal))
+            .transpose()
+    }
+    pub(crate) fn record_stage(&self, stage: &StagedDelta) -> Result<()> {
         self.db.transaction(|| {
-            self.guard(old)?;
+            self.guard(&stage.expected)?;
             for id in &stage.removed {
                 self.fence(id, "removed")?
             }
@@ -461,17 +488,23 @@ impl Outbox {
                 "INSERT OR REPLACE INTO outbox VALUES(?,?,?,?,?,'pending',NULL,?,?)",
                 &[
                     &stage.digest,
-                    &digest(old)?,
-                    &json(&stage.checkpoint)?,
+                    &digest(&stage.expected)?,
+                    &if stage.rebind.is_some() {
+                        String::new()
+                    } else {
+                        json(&stage.checkpoint)?
+                    },
                     &json(&stage.events)?,
-                    &json(&stage.affected_albums)?,
+                    &match &stage.rebind {
+                        Some(rebind) => json(rebind)?,
+                        None => json(&stage.affected_albums)?,
+                    },
                     &stage.frame,
                     &json(&stage.removed)?,
                 ],
             )?;
             Ok(())
-        })?;
-        Ok(stage)
+        })
     }
     pub fn pending(&self) -> Result<Option<StagedDelta>> {
         let rows = self.db.query(
@@ -485,6 +518,18 @@ impl Outbox {
         let old = self.current()?;
         if (r[1] != digest(&old)? && r[1] != json(&old)?) || old.disabled || old.frozen {
             return Err(Error::Conflict);
+        }
+        if r[4].starts_with('{') {
+            let stage = StagedDelta::rebind(&old, parse(&r[4])?)?;
+            if r[0] != stage.digest
+                || !r[2].is_empty()
+                || r[3] != json(&stage.events)?
+                || r[5] != stage.frame
+                || r[6] != json(&stage.removed)?
+            {
+                return Err(Error::Conflict);
+            }
+            return Ok(Some(stage));
         }
         let mut cp: Checkpoint = parse(&r[2])?;
         cp.validate_missing()?;
@@ -565,6 +610,16 @@ impl Outbox {
         self.db.query(
             "UPDATE outbox SET state='done',receipt=? WHERE digest=? AND state='pending'",
             &[&json(&expected)?, &s.digest],
+        )?;
+        if s.rebind.is_some() {
+            self.db.query(
+                "UPDATE outbox SET candidate=? WHERE digest=?",
+                &[&json(&s.checkpoint)?, &s.digest],
+            )?;
+        }
+        self.db.query(
+            "UPDATE outbox SET candidate='' WHERE state='done' AND digest<>? AND substr(albums,1,1)='{' AND candidate<>''",
+            &[&s.digest],
         )?;
         self.replace(&s.checkpoint)?;
         Ok(s.checkpoint.clone())

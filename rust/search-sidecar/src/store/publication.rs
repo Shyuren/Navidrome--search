@@ -40,6 +40,13 @@ pub struct Readback {
     files: Arc<index::VerifiedFiles>,
     path: PathBuf,
 }
+pub struct BaseDocuments(index::Spool);
+
+impl BaseDocuments {
+    pub fn visit(&self, visit: impl FnMut(Doc) -> R<()>) -> R<()> {
+        self.0.visit(visit)
+    }
+}
 impl Readback {
     pub fn visit_documents(
         &self,
@@ -63,6 +70,38 @@ impl Readback {
 }
 
 impl Catalog {
+    pub fn base_documents(
+        &self,
+        generation: &str,
+        revision: u64,
+        sequence: u64,
+    ) -> R<BaseDocuments> {
+        let s = self.lock()?;
+        require(
+            s.m.active.as_deref() == Some(generation) && s.m.rev == revision && s.m.seq == sequence,
+        )?;
+        let active = s.m.gens.get(generation).ok_or(Error::Corrupt)?;
+        Ok(BaseDocuments(self.spool(active, &s.m.log, &s.deleted)?))
+    }
+
+    pub fn open_for_reprojection(root: &Path, owner: &str, schema: &str) -> R<(Self, Readback)> {
+        let catalog = Self::open_inner(root, owner, schema, None, true)?;
+        let proof = catalog.readback_mode(|_| {}, true)?.ok_or(Error::Corrupt)?;
+        {
+            let state = catalog.lock()?;
+            let generation = state.m.gens.get(&proof.generation).ok_or(Error::Corrupt)?;
+            if let Some(kb) = &proof.kb {
+                let path = catalog.dir(generation)?.join("work_kb");
+                require(generation.kb_disk.as_ref() == Some(&KbDisk::capture(&path)?))?;
+                WorkKbHandle::open_readonly(
+                    &path,
+                    &kb.tuple(&proof.generation, proof.revision, proof.sequence),
+                )?;
+            }
+            catalog.recheck_publication(&state, generation, &proof)?;
+        }
+        Ok((catalog, proof))
+    }
     /// Admit the recovered reader only after the independent Shadow pass.
     pub fn admit_reader(&self, proof: &Readback) -> R<()> {
         let mut s = self.lock()?;
@@ -191,7 +230,14 @@ impl Catalog {
     pub fn readback(&self) -> R<Option<Readback>> {
         self.readback_with(|_| {})
     }
-    pub fn readback_with(&self, mut phase: impl FnMut(&'static str)) -> R<Option<Readback>> {
+    pub fn readback_with(&self, phase: impl FnMut(&'static str)) -> R<Option<Readback>> {
+        self.readback_mode(phase, false)
+    }
+    fn readback_mode(
+        &self,
+        mut phase: impl FnMut(&'static str),
+        base_only: bool,
+    ) -> R<Option<Readback>> {
         phase("active");
         let s = self.lock()?;
         let Some(g) = &s.m.active else {
@@ -213,7 +259,7 @@ impl Catalog {
         phase("kb_reader");
         if s.index.is_some() {
             require(t.kb.is_some() == s.kb.is_some())?;
-        } else if let Some(identity) = &t.kb {
+        } else if let Some(identity) = t.kb.as_ref().filter(|_| !base_only) {
             require(
                 self.snapshots
                     .lock()
