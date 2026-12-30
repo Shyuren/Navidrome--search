@@ -240,6 +240,50 @@ fn generic_guard_preserves_exact_artist_groups_and_specific_titles() {
     }
 }
 #[test]
+fn packaging_and_editions_cannot_turn_generic_titles_into_box_sets() {
+    let merged: Vec<_> = [
+        "CD Box Set Greatest Hits",
+        "Greatest Hits Complete Box Set",
+        "Greatest Hits - Deluxe Edition CD-BOX",
+        "Complete Box Set",
+        "CD-BOX [Limited Edition] Vol. IV",
+        "Volume 2 - The Best - Special Edition Box Set",
+        "Greatest Hits 25th Anniversary Edition CD-BOX",
+    ]
+    .into_iter()
+    .filter(|title| {
+        !fixture(
+            3,
+            |i| format!("{title} [Disc {}]", i + 1),
+            |i| format!("Artist {i}"),
+            8,
+        )
+        .is_empty()
+    })
+    .collect();
+    assert!(merged.is_empty(), "merged across artists: {merged:?}");
+}
+#[test]
+fn every_box_marker_is_removed_from_the_generic_core() {
+    for marker in BOX_MARKERS {
+        let package = marker.join("-");
+        for title in [
+            package.clone(),
+            format!("{package} remastered greatest hits"),
+            format!("love songs (deluxe edition) {package}"),
+            format!("pt. iii original soundtrack {package} standard edition"),
+        ] {
+            assert!(has_box_set_anchor(&title), "{title}");
+            assert!(is_generic_title(&title), "{title}");
+        }
+        assert!(!is_generic_title(&format!("city lights {package}")));
+    }
+    for word in ["box", "set", "disc", "cd", "edition", "complete"] {
+        assert!(is_generic_title(word));
+        assert!(!has_box_set_anchor(word));
+    }
+}
+#[test]
 fn generic_editions_stay_separate_even_with_compilation_evidence() {
     for title in [
         "Greatest Hits (Remastered)",
@@ -288,7 +332,14 @@ fn unrelated_credits_need_a_compilation_or_a_three_disc_box() {
     }
     let fragment = fixture_with_counts(
         3,
-        |i| ["Box [CD1]", "Box (Disc 1)", "Box [CD2]"][i].into(),
+        |i| {
+            [
+                "City Lights [CD1]",
+                "City Lights (Disc 1)",
+                "City Lights [CD2]",
+            ][i]
+                .into()
+        },
         |i| ["A", "B", "C"][i].into(),
         |i| [4, 3, 8][i],
     );
@@ -375,7 +426,14 @@ fn fourze_box_unites_six_distinct_credits_without_various_artists() {
 fn a_second_disc_cannot_bridge_conflicting_full_albums_on_disc_one() {
     let index = fixture(
         3,
-        |i| ["Box [CD1]", "Box [CD1]", "Box [CD2]"][i].into(),
+        |i| {
+            [
+                "City Lights [CD1]",
+                "City Lights [CD1]",
+                "City Lights [CD2]",
+            ][i]
+                .into()
+        },
         |i| ["A", "B", "C"][i].into(),
         8,
     );
@@ -386,7 +444,14 @@ fn explicit_box_accepts_a_fragment_but_not_another_full_album() {
     let build = |count| {
         fixture_with_counts(
             3,
-            |i| ["Box [CD1]", "Box (Disc 1)", "Box [CD2]"][i].into(),
+            |i| {
+                [
+                    "City Lights [CD1]",
+                    "City Lights (Disc 1)",
+                    "City Lights [CD2]",
+                ][i]
+                    .into()
+            },
             |i| ["A", "B", "Various Artists"][i].into(),
             |i| [4, count, 8][i],
         )
@@ -444,7 +509,7 @@ fn generic_and_complete_titles_never_bridge() {
 }
 #[test]
 fn mbids_and_libraries_are_hard_boundaries() {
-    let mut rows = ["a", "b", "c"].map(|id| member(Kind::Album, id, "Box"));
+    let mut rows = ["a", "b", "c"].map(|id| member(Kind::Album, id, "City Lights"));
     for (row, mbid) in rows.iter_mut().zip(["first", "second", ""]) {
         row.public.as_mut().unwrap().mbid = Some(mbid.into())
     }
@@ -464,9 +529,14 @@ fn discs() -> AlbumIndex {
         "main",
         "1",
         1,
-        &json!({"coverArt":"art-main","songCount":2,"duration":120}),
+        &json!({"albumArtist":"Band","coverArt":"art-main","songCount":2,"duration":120}),
     );
-    hints.observe("part", "1", 1, &json!({"songCount":3,"duration":180}));
+    hints.observe(
+        "part",
+        "1",
+        1,
+        &json!({"albumArtist":"Band","songCount":3,"duration":180}),
+    );
     Builder::new(&rows, &hints).finish()
 }
 #[test]
@@ -890,8 +960,8 @@ async fn loopback_only_with_exact_configured_token() {
 }
 pub(crate) fn page_index() -> Arc<AlbumIndex> {
     let rows = [
-        member(Kind::Album, "a", "Box"),
-        member(Kind::Album, "z", "Box"),
+        member(Kind::Album, "a", "City Lights"),
+        member(Kind::Album, "z", "City Lights"),
     ];
     Arc::new(Builder::new(&rows, &Hints::default()).finish())
 }
@@ -941,8 +1011,8 @@ async fn runtime_tcp_supplies_peer_and_strips_internal_header() {
 #[test]
 fn series_can_share_a_composer_but_not_distinct_release_ids() {
     let mut rows = [
-        member(Kind::Album, "a", "Box CD 1"),
-        member(Kind::Album, "b", "Box CD 2"),
+        member(Kind::Album, "a", "City Lights CD 1"),
+        member(Kind::Album, "b", "City Lights CD 2"),
     ];
     let mut hints = Hints::default();
     for row in &mut rows {

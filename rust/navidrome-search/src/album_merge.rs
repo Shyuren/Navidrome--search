@@ -109,6 +109,18 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
 }
+// Every word that can supply box evidence must also disappear from the core.
+const BOX_MARKERS: [[&str; 2]; 3] = [["cd", "box"], ["box", "set"], ["complete", "box"]];
+fn has_box_set_anchor(title: &str) -> bool {
+    let mut previous = "";
+    for word in words(title) {
+        if BOX_MARKERS.contains(&[previous, word]) {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
 fn edition_word(word: &str) -> bool {
     matches!(
         word,
@@ -122,11 +134,32 @@ fn edition_word(word: &str) -> bool {
             | "bonus"
             | "version"
             | "reissue"
+            | "limited"
+            | "standard"
             | "mono"
             | "stereo"
             | "explicit"
             | "clean"
     ) || word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit())
+}
+fn title_modifier(word: &str) -> bool {
+    BOX_MARKERS.iter().any(|pair| pair.contains(&word))
+        || edition_word(word)
+        || matches!(
+            word,
+            "disc"
+                | "ultimate"
+                | "original"
+                | "the"
+                | "a"
+                | "an"
+                | "of"
+                | "and"
+                | "my"
+                | "golden"
+                | "super"
+                | "very"
+        )
 }
 fn title_words(mut title: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
@@ -152,8 +185,9 @@ fn volume_number(s: &str) -> bool {
     !s.is_empty()
         && (s.bytes().all(|b| b.is_ascii_digit()) || s.bytes().all(|b| b"ivxlcdm".contains(&b)))
 }
-fn box_marker(pair: &[&str]) -> bool {
-    matches!(pair, ["cd" | "complete", "box"] | ["box", "set"])
+fn anniversary_number(word: &str) -> bool {
+    let suffix = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    suffix.len() < word.len() && matches!(suffix, "" | "st" | "nd" | "rd" | "th")
 }
 fn is_generic_title(title: &str) -> bool {
     title
@@ -162,45 +196,21 @@ fn is_generic_title(title: &str) -> bool {
         || generic_core(title)
 }
 fn generic_core(title: &str) -> bool {
-    let tokens = title_words(title);
-    let mut tokens = tokens.as_slice();
-    // Packaging is evidence for a set, but cannot make a generic title specific.
     const VOLUME: [&str; 4] = ["vol", "volume", "part", "pt"];
-    loop {
-        match tokens {
-            [rest @ .., label, n] if VOLUME.contains(label) && volume_number(n) => tokens = rest,
-            [rest @ .., last]
-                if VOLUME
-                    .iter()
-                    .any(|v| last.strip_prefix(v).is_some_and(volume_number)) =>
-            {
-                tokens = rest
-            }
-            [rest @ .., "cd", "box", "set"] => tokens = rest,
-            [rest @ .., a, b] if box_marker(&[a, b]) => tokens = rest,
-            [a, b, rest @ ..] if box_marker(&[a, b]) => tokens = rest,
-            _ => break,
+    let mut words = title_words(title).into_iter().peekable();
+    let mut core = String::new();
+    while let Some(word) = words.next() {
+        if title_modifier(word)
+            || words.peek() == Some(&"anniversary") && anniversary_number(word)
+            || word == "all" && words.next_if_eq(&"time").is_some()
+            || VOLUME.contains(&word) && words.next_if(|n| volume_number(n)).is_some()
+            || VOLUME
+                .iter()
+                .any(|v| word.strip_prefix(v).is_some_and(volume_number))
+        {
+            continue;
         }
-    }
-    // Strip modifiers only at word boundaries: "Alive" is not "A Live".
-    let mut words = tokens
-        .iter()
-        .copied()
-        .filter(|w| !matches!(*w, "the" | "of" | "and"))
-        .peekable();
-    while let Some(&word) = words.peek() {
-        match word {
-            "a" | "an" | "my" | "complete" | "ultimate" | "golden" | "super" | "very" => {
-                words.next();
-            }
-            "all" => {
-                words.next();
-                if words.next() != Some("time") {
-                    return false;
-                }
-            }
-            _ => break,
-        }
+        core.push_str(word);
     }
     // Ignore separators within O.S.T. and 新歌+精选. Take the longest suffix
     // first so "Essential Singles" cannot be split as "Essentials" + "ingles".
@@ -246,15 +256,14 @@ fn generic_core(title: &str) -> bool {
         "ベストアルバム",
         "ベスト",
     ];
-    let title: String = words.collect();
-    let mut rest = title.as_str();
+    let mut rest = core.as_str();
     while !rest.is_empty() {
         let Some(prefix) = ROOTS.iter().find_map(|root| rest.strip_suffix(root)) else {
             return false;
         };
         rest = prefix;
     }
-    !title.is_empty()
+    true
 }
 #[derive(Default)]
 struct Album {
@@ -278,7 +287,7 @@ enum DiscEvidence {
     ExplicitSet,
 }
 impl DiscEvidence {
-    fn for_group(title: &str, group: &[Album]) -> Self {
+    fn for_group(box_set: bool, group: &[Album]) -> Self {
         let numbers: HashSet<_> = group.iter().filter_map(|a| a.disc_num).collect();
         if numbers.is_empty() {
             return Self::None;
@@ -287,9 +296,7 @@ impl DiscEvidence {
         if numbers.len() >= 2
             && group.iter().all(|a| a.disc_num.is_some())
             && group.iter().any(|a| a.songs >= 4)
-            && (group.iter().any(Album::various)
-                || numbers.len() >= 3
-                    && words(title).collect::<Vec<_>>().windows(2).any(box_marker))
+            && (group.iter().any(Album::various) || numbers.len() >= 3 && box_set)
         {
             Self::ExplicitSet
         } else {
@@ -422,8 +429,9 @@ impl AlbumIndex {
                 .push(album);
         }
         let generic_title = is_generic_title(title);
+        let box_set = !generic_title && has_box_set_anchor(title);
         for group in releases.into_values() {
-            let discs = DiscEvidence::for_group(title, &group);
+            let discs = DiscEvidence::for_group(box_set, &group);
             let short = group.iter().filter(|a| a.songs <= 3).count() * 2 >= group.len();
             let compatible = group.len() <= 64
                 && !generic_title
