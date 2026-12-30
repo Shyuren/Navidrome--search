@@ -176,16 +176,20 @@ impl Album {
         )
     }
     fn compatible(&self, b: &Self, series: bool, short: bool) -> bool {
-        if self.aa == b.aa || self.core.iter().any(|a| b.core.contains(a)) {
+        if self.aa == b.aa {
+            return true;
+        }
+        // A disc marker elsewhere in the group cannot exempt two unmarked albums.
+        if self.songs >= 4 && b.songs >= 4 && self.disc_num.is_none() && b.disc_num.is_none() {
+            return false;
+        }
+        if self.core.iter().any(|a| b.core.contains(a)) {
             return true;
         }
         if series {
             return self.various()
                 || b.various()
                 || self.composers.iter().any(|id| b.composers.contains(id));
-        }
-        if self.songs >= 4 && b.songs >= 4 {
-            return false;
         }
         short
             || [self, b].iter().any(|x| {

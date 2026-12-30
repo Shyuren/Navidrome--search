@@ -127,6 +127,26 @@ fn disc_suffix_and_volumes() {
     assert!(fixture(2, |i| format!("Box [CD{}]", i + 1), |i| i.to_string(), 1).is_empty());
 }
 #[test]
+fn complete_albums_with_shared_secondary_credit_stay_separate() {
+    let index = fixture(
+        2,
+        |_| "City Lights".into(),
+        |i| ["Alpha & Echo", "Beta & Echo"][i].into(),
+        8,
+    );
+    assert!(index.is_empty());
+}
+#[test]
+fn unrelated_disc_marker_cannot_bridge_complete_albums() {
+    let index = fixture(
+        3,
+        |i| ["City Lights", "City Lights", "City Lights [CD1]"][i].into(),
+        |i| ["Alpha & Echo", "Beta & Echo", "Various Artists"][i].into(),
+        4,
+    );
+    assert!(index.is_empty());
+}
+#[test]
 fn generic_and_complete_titles_never_bridge() {
     for title in ["Greatest Hits", "Love", "Best", "OST", "精选"] {
         assert!(fixture(25, |_| title.into(), |i| format!("artist {i}"), 1).is_empty());
