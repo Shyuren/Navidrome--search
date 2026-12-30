@@ -229,7 +229,11 @@ fn generic_guard_preserves_exact_artist_groups_and_specific_titles() {
         8,
     );
     assert!(unknown.is_empty());
-    for title in ["All Delicious Collection", "The Best of Tokyo", "Alive"] {
+    for title in [
+        "All Delicious Collection",
+        "City Lights 3CD Box Set",
+        "Alive",
+    ] {
         let index = fixture(
             2,
             |i| format!("{title} [CD{}]", i + 1),
@@ -265,22 +269,30 @@ fn packaging_and_editions_cannot_turn_generic_titles_into_box_sets() {
 }
 #[test]
 fn every_box_marker_is_removed_from_the_generic_core() {
-    for marker in BOX_MARKERS {
-        let package = marker.join("-");
+    for package in ["cd-box", "box-set", "complete-box"] {
         for title in [
-            package.clone(),
+            package.to_owned(),
             format!("{package} remastered greatest hits"),
             format!("love songs (deluxe edition) {package}"),
             format!("pt. iii original soundtrack {package} standard edition"),
         ] {
-            assert!(has_box_set_anchor(&title), "{title}");
             assert!(is_generic_title(&title), "{title}");
         }
         assert!(!is_generic_title(&format!("city lights {package}")));
     }
     for word in ["box", "set", "disc", "cd", "edition", "complete"] {
         assert!(is_generic_title(word));
-        assert!(!has_box_set_anchor(word));
+    }
+}
+#[test]
+fn disc_pack_numbers_require_leading_digits_and_a_known_suffix() {
+    for word in [
+        "3", "1st", "2nd", "3rd", "25th", "80s", "1990s", "2cd", "3cd", "2disc",
+    ] {
+        assert!(disc_pack_number(word), "{word}");
+    }
+    for word in ["", "s", "th", "cd", "disc", "cd3", "3cd2", "2pac", "u2"] {
+        assert!(!disc_pack_number(word), "{word}");
     }
 }
 #[test]
@@ -332,16 +344,30 @@ fn cross_artist_generic_compilation_roots_are_hard_blocked() {
         "Best Album CD-BOX",
         "Greatest Hits (2CD)",
         "Greatest Hits II",
+        "The Best 3 CD Box Set",
+        "Best Of 3CD Box Set",
+        "Anthology 3CD Box Set",
+        "原声带 3CD Box Set",
+        "3CD Box Set",
+        "Japan Edition (Greatest Hits) CD-BOX",
+        "Japan Edition [精选集] CD-BOX",
+        "Japan Edition (ベスト) CD-BOX",
+        "Japan Edition Greatest (Remastered) Hits CD-BOX",
+        "The Best Japan Edition CD-BOX",
+        "The Best of Tokyo",
+        "Best Of Tokyo CD-BOX",
     ];
     for title in titles {
         assert!(is_generic_title(&norm(title)), "{title}");
-        let index = fixture(
-            3,
-            |i| format!("{title} [Disc {}]", i + 1),
-            |i| format!("Artist {i}"),
-            8,
-        );
-        assert!(index.is_empty(), "{title}");
+        for third in ["Artist C", "Various Artists"] {
+            let index = fixture(
+                3,
+                |i| format!("{title} [Disc {}]", i + 1),
+                |i| ["Artist A", "Artist B", third][i].into(),
+                8,
+            );
+            assert!(index.is_empty(), "{title} / {third}");
+        }
     }
     // Exact same album_artist still merges generic titles unchanged.
     let index = fixture(
@@ -404,7 +430,7 @@ fn various_artists_fragment_cannot_anchor_complete_albums() {
 }
 
 #[test]
-fn unrelated_credits_need_a_compilation_or_a_three_disc_box() {
+fn unrelated_credits_need_a_substantial_compilation_disc_even_in_a_box() {
     for title in [
         "All Delicious Collection",
         "The Best of Tokyo",
@@ -456,11 +482,16 @@ fn unrelated_credits_need_a_compilation_or_a_three_disc_box() {
             )
         };
         assert!(build([1, 1, 2]).is_empty(), "{marker}");
-        assert_eq!(
-            build([1, 2, 3]).get("a00").unwrap().member_ids.len(),
-            3,
-            "{marker}"
-        );
+        assert!(build([1, 2, 3]).is_empty(), "{marker}");
+        for third in ["Artist C", "Various", "VA", "V.A"] {
+            let index = fixture(
+                3,
+                |i| format!("City Lights {marker} [Disc {}]", i + 1),
+                |i| ["Artist A", "Artist B", third][i].into(),
+                8,
+            );
+            assert!(index.is_empty(), "{marker} / {third}");
+        }
     }
     for title in ["City Lights", "Music Box Settings", "Greatest Hits CD-BOX"] {
         assert!(
@@ -497,14 +528,30 @@ fn compilation_anchor_requires_numbered_members_and_stays_with_its_release() {
     assert!(Builder::new(&rows, &hints).finish().is_empty());
 }
 #[test]
-fn fourze_box_unites_six_distinct_credits_without_various_artists() {
+fn fourze_box_unites_six_distinct_credits_only_with_a_compilation_disc() {
     let title = "KAMEN RIDER FOURZE CD-BOX";
-    let index = fixture(
-        6,
-        |i| format!("{title} [Disc {}]", i + 1),
-        |i| format!("Artist {i}"),
-        8,
-    );
+    let build = |first: &str, count| {
+        fixture_with_counts(
+            6,
+            |i| format!("{title} [Disc {}]", i + 1),
+            |i| {
+                if i == 0 {
+                    first.into()
+                } else {
+                    format!("Artist {i}")
+                }
+            },
+            |i| if i == 0 { count } else { 8 },
+        )
+    };
+    assert!(build("Artist 0", 8).is_empty());
+    for count in 0..=3 {
+        assert!(
+            build("Various Artists", count).is_empty(),
+            "{count} VA songs"
+        );
+    }
+    let index = build("Various Artists", 8);
     let group = index.get("a00").unwrap();
     assert_eq!(group.display_name, title);
     assert_eq!(group.member_ids.len(), 6);
@@ -551,6 +598,16 @@ fn explicit_box_accepts_a_fragment_but_not_another_full_album() {
     };
     assert_eq!(build(3).get("a01").unwrap().member_ids.len(), 3);
     assert!(build(4).is_empty());
+}
+#[test]
+fn compatible_credits_on_distinct_discs_need_no_compilation_anchor() {
+    let index = fixture(
+        3,
+        |i| format!("City Lights CD-BOX [CD{}]", i + 1),
+        |i| format!("Artist {i} & Echo"),
+        8,
+    );
+    assert_eq!(index.get("a00").unwrap().member_ids.len(), 3);
 }
 #[test]
 fn complete_albums_with_shared_secondary_credit_stay_separate() {

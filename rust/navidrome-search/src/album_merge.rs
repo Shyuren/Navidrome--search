@@ -109,18 +109,6 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
 }
-// Every word that can supply box evidence must also disappear from the core.
-const BOX_MARKERS: [[&str; 2]; 3] = [["cd", "box"], ["box", "set"], ["complete", "box"]];
-fn has_box_set_anchor(title: &str) -> bool {
-    let mut previous = "";
-    for word in words(title) {
-        if BOX_MARKERS.contains(&[previous, word]) {
-            return true;
-        }
-        previous = word;
-    }
-    false
-}
 fn edition_word(word: &str) -> bool {
     matches!(
         word,
@@ -140,14 +128,17 @@ fn edition_word(word: &str) -> bool {
             | "stereo"
             | "explicit"
             | "clean"
-    ) || word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit())
+    )
 }
 fn title_modifier(word: &str) -> bool {
-    BOX_MARKERS.iter().any(|pair| pair.contains(&word))
-        || edition_word(word)
+    edition_word(word)
         || matches!(
             word,
             "disc"
+                | "cd"
+                | "box"
+                | "set"
+                | "complete"
                 | "ultimate"
                 | "original"
                 | "the"
@@ -215,18 +206,8 @@ fn volume_number(s: &str) -> bool {
         && (s.bytes().all(|b| b.is_ascii_digit()) || s.bytes().all(|b| b"ivxlcdm".contains(&b)))
 }
 fn disc_pack_number(word: &str) -> bool {
-    let digits_end = word.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-    let (digits, unit) = if digits_end == word.len() {
-        (word, "")
-    } else {
-        (&word[..digits_end], &word[digits_end..])
-    };
-    let numeric = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
-    numeric && matches!(unit, "" | "s" | "st" | "nd" | "rd" | "th" | "cd" | "disc")
-}
-fn anniversary_number(word: &str) -> bool {
-    let suffix = word.trim_start_matches(|c: char| c.is_ascii_digit());
-    suffix.len() < word.len() && matches!(suffix, "" | "st" | "nd" | "rd" | "th")
+    let unit = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    unit.len() < word.len() && matches!(unit, "" | "s" | "st" | "nd" | "rd" | "th" | "cd" | "disc")
 }
 // Rule A: multi-word and CJK compilation phrases are hard generic markers.
 // Any packaging, volume, edition, remaster, year, region or disc annotation
@@ -260,30 +241,16 @@ fn hard_generic_root(title: &str) -> bool {
         "新歌精選",
         "新曲精選",
     ];
-    let tokens = title_words(title);
-    let compact = tokens.concat();
-    if CJK.iter().any(|root| compact.contains(root)) {
-        return true;
-    }
-    for phrase in PHRASES {
-        let Some(at) = tokens.windows(phrase.len()).position(|w| w == *phrase) else {
-            continue;
-        };
-        if matches!(*phrase, ["the", "best"] | ["best", "of"]) {
-            let rest_generic = tokens.iter().enumerate().all(|(i, word)| {
-                (at..at + phrase.len()).contains(&i)
-                    || title_modifier(word)
-                    || disc_pack_number(word)
-                    || roman_number(word)
-                    || generic_root_word(word)
-            });
-            if !rest_generic {
-                continue;
-            }
-        }
-        return true;
-    }
-    false
+    let matches_root = |tokens: &[&str]| {
+        let compact = tokens.concat();
+        CJK.iter().any(|root| compact.contains(root))
+            || PHRASES
+                .iter()
+                .any(|phrase| tokens.windows(phrase.len()).any(|w| w == *phrase))
+    };
+    // Check inside brackets first, then catch phrases split by edition notes.
+    matches_root(&words(title).collect::<Vec<_>>())
+        || title.contains(['(', '[']) && matches_root(&title_words(title))
 }
 // Take the longest suffix first so "Essential Singles" cannot be split as
 // "Essentials" + "ingles".
@@ -329,9 +296,6 @@ const GENERIC_ROOTS: &[&str] = &[
     "ベストアルバム",
     "ベスト",
 ];
-fn generic_root_word(word: &str) -> bool {
-    GENERIC_ROOTS.contains(&word)
-}
 fn is_generic_title(title: &str) -> bool {
     hard_generic_root(title)
         || title
@@ -347,7 +311,6 @@ fn generic_core(title: &str) -> bool {
         if title_modifier(word)
             || disc_pack_number(word)
             || roman_number(word)
-            || words.peek() == Some(&"anniversary") && anniversary_number(word)
             || word == "all" && words.next_if_eq(&"time").is_some()
             || VOLUME.contains(&word) && words.next_if(|n| volume_number(n)).is_some()
             || VOLUME
@@ -393,7 +356,7 @@ enum DiscEvidence {
     ExplicitSet,
 }
 impl DiscEvidence {
-    fn for_group(box_set: bool, group: &[Album]) -> Self {
+    fn for_group(group: &[Album]) -> Self {
         let numbers: HashSet<_> = group.iter().filter_map(|a| a.disc_num).collect();
         if numbers.is_empty() {
             return Self::None;
@@ -401,11 +364,9 @@ impl DiscEvidence {
         // Rule B: a Various Artists entry is a compilation anchor only when
         // it is itself a substantial disc. One-to-three-song VA fragments
         // must never bridge complete albums by different artists.
-        let compilation_anchor = group.iter().any(|a| a.various() && a.songs >= 4);
         if numbers.len() >= 2
             && group.iter().all(|a| a.disc_num.is_some())
-            && group.iter().any(|a| a.songs >= 4)
-            && (compilation_anchor || numbers.len() >= 3 && box_set)
+            && group.iter().any(|a| a.songs >= 4 && a.compilation_credit())
         {
             Self::ExplicitSet
         } else {
@@ -431,11 +392,14 @@ impl Album {
                 .collect();
         }
     }
-    fn various(&self) -> bool {
+    fn compilation_credit(&self) -> bool {
         matches!(
             self.aa.as_str(),
-            "various artists" | "various" | "v.a." | "v.a" | "va" | "群星" | "オムニバス"
+            "various artists" | "v.a." | "群星" | "オムニバス"
         )
+    }
+    fn various(&self) -> bool {
+        self.compilation_credit() || matches!(self.aa.as_str(), "various" | "v.a" | "va")
     }
     fn compatible(&self, b: &Self, discs: DiscEvidence, short: bool) -> bool {
         if self.aa == b.aa {
@@ -538,9 +502,8 @@ impl AlbumIndex {
                 .push(album);
         }
         let generic_title = is_generic_title(title);
-        let box_set = !generic_title && has_box_set_anchor(title);
         for group in releases.into_values() {
-            let discs = DiscEvidence::for_group(box_set, &group);
+            let discs = DiscEvidence::for_group(&group);
             let short = group.iter().filter(|a| a.songs <= 3).count() * 2 >= group.len();
             let compatible = group.len() <= 64
                 && !generic_title
