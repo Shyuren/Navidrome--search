@@ -9,7 +9,7 @@ pub(super) struct Verified {
     pub accepted: Option<(usize, Accepted)>,
     pub weak: bool,
     pub unproven_extension: bool,
-    row: Obj,
+    pub(super) row: Obj,
 }
 pub(super) fn valid(s: &str) -> bool {
     !s.is_empty() && s.chars().count() <= 255 && !s.chars().any(char::is_control)

@@ -221,6 +221,19 @@ impl Upstream {
                 "isrc",
             ]
             .into_iter()
+            .chain(
+                [
+                    "album_mbid",
+                    "mbz_album_id",
+                    "album_artist",
+                    "artist",
+                    "cover_art",
+                    "cover_art_id",
+                    "song_count",
+                ]
+                .into_iter()
+                .filter(|_| kind == Kind::Album),
+            )
             .filter(|field| columns.iter().any(|name| name == field))
             .map(|field| format!("'{field}',{field}"))
             .collect::<Vec<_>>()
@@ -311,6 +324,10 @@ impl Upstream {
                             &data,
                             sync::SourceKind::Db,
                         )?;
+                        if kind == Kind::Album && !probe {
+                            self.album_hints
+                                .observe(&cursor, &library.to_string(), updated, &data);
+                        }
                         if let Some(m) = matched.as_deref_mut() {
                             m.accept(row)?
                         } else {

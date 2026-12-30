@@ -840,3 +840,39 @@ async fn validation_batch_cut_reports_truncation_and_keeps_work_kb() {
     let page: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
     assert_eq!(page[0]["id"], "128");
 }
+#[tokio::test]
+async fn album_merge_precedes_verified_pagination() {
+    let harness = Harness::new(
+        Fake {
+            count: 3,
+            ..Default::default()
+        },
+        vec![1],
+    )
+    .await;
+    for _ in 0..2 {
+        harness.push(reply(200, rows("name", 3)))
+    }
+    let raw = "name=test&_start=1&_end=2";
+    let search = Search {
+        endpoint: Endpoint::Album,
+        mode: Mode::Ids,
+        term: "test".into(),
+        params: params(raw),
+        form: vec![],
+        libraries: vec![],
+        deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+    };
+    let request = Request::get(format!("/api/album?{raw}"))
+        .extension(crate::album_merge::tests::page_index())
+        .body(Body::empty())
+        .unwrap();
+    let response = harness
+        .hook
+        .handle(search, request, harness.pool.clone())
+        .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-total-count"], "2");
+    let page: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
+    assert_eq!(page[0]["id"], "2");
+}

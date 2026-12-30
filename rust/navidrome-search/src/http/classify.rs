@@ -121,7 +121,7 @@ fn pairs(raw: &str, limit: Option<usize>) -> Result<Pairs, u16> {
     }
     Ok(result)
 }
-async fn read(request: &mut Request, strict: bool) -> Result<Option<Bytes>, u16> {
+pub(super) async fn read(request: &mut Request, strict: bool) -> Result<Option<Bytes>, u16> {
     let mut data = Vec::new();
     while let Some(frame) = request.body_mut().frame().await {
         let Ok(chunk) = frame.map_err(|_| 400u16)?.into_data() else {

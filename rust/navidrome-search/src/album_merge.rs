@@ -1,0 +1,486 @@
+//! The checkpoint is ordered by kind (album, artist, song). Only duplicates
+//! survive the first pass. Song totals piggyback on view installation.
+use search_runtime::{
+    isolation::Member,
+    search_sidecar::{
+        analysis::normalized,
+        wire::{Doc, EdgeRole},
+    },
+    Kind,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+pub(crate) fn norm(raw: &str) -> String {
+    // Precomposed kana, unified Han and plain ASCII need no compatibility
+    // decomposition, case expansion or composition across codepoints.
+    if !raw.contains("  ")
+        && raw
+            .chars()
+            .all(|c| matches!(c,' '..='~'|'·'|'ぁ'..='ゖ'|'ァ'..='ヺ'|'ー'|'・'|'一'..='鿿'))
+    {
+        raw.trim().to_ascii_lowercase()
+    } else {
+        normalized(raw)
+    }
+}
+fn disc(raw: &str) -> Option<(&str, u32)> {
+    let s = raw.trim_end();
+    let (body, open) = if let Some(t) = s.strip_suffix(']') {
+        (t, Some('['))
+    } else if let Some(t) = s.strip_suffix(')') {
+        (t, Some('('))
+    } else {
+        (s, None)
+    };
+    let body = body.trim_end();
+    let letters = body.trim_end_matches(|c: char| c.is_ascii_digit());
+    let n = body[letters.len()..]
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)?;
+    let letters = letters.trim_end();
+    let prefix = ["disc", "cd"].into_iter().find_map(|tag| {
+        let (before, tail) = letters.split_at_checked(letters.len().checked_sub(tag.len())?)?;
+        tail.eq_ignore_ascii_case(tag).then_some(before)
+    })?;
+    let before = match open {
+        Some(bracket) => prefix.trim_end().strip_suffix(bracket)?,
+        None if prefix.ends_with([' ', '-', ':', '–', '—']) => prefix,
+        _ => return None,
+    };
+    let base = before.trim_end_matches([' ', '-', ':', '–', '—']);
+    (!base.is_empty()).then_some((base, n))
+}
+
+#[derive(Default)]
+pub(crate) struct Hints(HashMap<String, Hint>);
+struct Hint {
+    updated: i64,
+    library: String,
+    artist: String,
+    mbid: String,
+    cover: String,
+    count: u64,
+    seconds: u64,
+}
+impl Hints {
+    pub fn clear(&mut self) {
+        self.0.clear()
+    }
+    pub fn observe(&mut self, id: &str, library: &str, updated: i64, row: &serde_json::Value) {
+        let field = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| row[k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let artist = field(&["albumArtist", "album_artist", "artist"]);
+        let cover = field(&["coverArt", "cover_art", "coverArtId", "cover_art_id"]);
+        let mbid = field(&[
+            "mbid",
+            "musicBrainzId",
+            "mbz_album_id",
+            "albumMbid",
+            "album_mbid",
+        ]);
+        let count = row["songCount"]
+            .as_u64()
+            .or_else(|| row["song_count"].as_u64())
+            .unwrap_or_default();
+        let seconds = row["duration"].as_f64().unwrap_or_default().round() as u64;
+        self.0.insert(
+            id.to_owned(),
+            Hint {
+                updated,
+                library: library.to_owned(),
+                artist,
+                cover,
+                mbid,
+                count,
+                seconds,
+            },
+        );
+    }
+}
+fn generic(s: &str) -> bool {
+    matches!(
+        s,
+        "greatest hits"
+            | "best"
+            | "best of"
+            | "the best"
+            | "the best of"
+            | "love"
+            | "love songs"
+            | "ost"
+            | "original soundtrack"
+            | "soundtrack"
+            | "collection"
+            | "anthology"
+            | "singles"
+            | "live"
+            | "unplugged"
+            | "demo"
+            | "ep"
+            | "untitled"
+            | "精选"
+            | "精选集"
+            | "新歌+精选"
+            | "原声带"
+            | "精選"
+            | "精選集"
+            | "新歌+精選"
+            | "原聲帶"
+    )
+}
+#[derive(Default)]
+struct Album {
+    id: String,
+    title: String,
+    artist: String,
+    aa: String,
+    core: Vec<String>,
+    composers: Vec<String>,
+    mbid: String,
+    cover: String,
+    disc_num: Option<u32>,
+    songs: u64,
+    ms: u64,
+    fallback: (u64, u64),
+}
+impl Album {
+    fn artist(&mut self, artist: &str) {
+        self.artist = artist.to_owned();
+        self.aa = norm(artist);
+        if !self.various() {
+            let end = [" feat.", " featuring ", " ft.", "(cv:"]
+                .iter()
+                .filter_map(|s| self.aa.find(s))
+                .min()
+                .unwrap_or(self.aa.len());
+            self.core = self.aa[..end]
+                .split(['&', '×', ',', '、', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    fn various(&self) -> bool {
+        matches!(
+            self.aa.as_str(),
+            "various artists" | "various" | "v.a." | "va" | "群星"
+        )
+    }
+    fn compatible(&self, b: &Self, series: bool, short: bool) -> bool {
+        if self.aa == b.aa || self.core.iter().any(|a| b.core.contains(a)) {
+            return true;
+        }
+        if series {
+            return self.various()
+                || b.various()
+                || self.composers.iter().any(|id| b.composers.contains(id));
+        }
+        if self.songs >= 4 && b.songs >= 4 {
+            return false;
+        }
+        short
+            || [self, b].iter().any(|x| {
+                x.various()
+                    || x.aa.is_empty()
+                    || x.aa.contains("cv:")
+                    || x.aa.contains("feat.")
+                    || x.core.len() > 1
+            })
+    }
+}
+#[derive(Default)]
+pub struct AlbumIndex {
+    by_id: HashMap<String, Arc<Group>>,
+}
+pub(crate) struct Group {
+    pub representative_id: String,
+    pub display_name: String,
+    pub display_artist: String,
+    pub cover: String,
+    pub member_ids: Vec<String>,
+    pub discs: HashMap<String, u32>,
+    pub total_songs: u64,
+    pub total_duration: u64,
+}
+impl AlbumIndex {
+    pub(crate) fn get(&self, id: &str) -> Option<&Arc<Group>> {
+        self.by_id.get(id)
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+    fn insert(&mut self, mut members: Vec<Album>) {
+        if !(2..=64).contains(&members.len()) {
+            return;
+        }
+        members.sort_unstable_by(|a, b| {
+            a.cover
+                .is_empty()
+                .cmp(&b.cover.is_empty())
+                .then(b.songs.cmp(&a.songs))
+                .then(a.id.cmp(&b.id))
+        });
+        let rep = &members[0];
+        let group = Arc::new(Group {
+            representative_id: rep.id.clone(),
+            display_name: rep.title.clone(),
+            display_artist: rep.artist.clone(),
+            cover: rep.cover.clone(),
+            member_ids: members.iter().map(|a| a.id.clone()).collect(),
+            discs: members
+                .iter()
+                .filter_map(|a| Some((a.id.clone(), a.disc_num?)))
+                .collect(),
+            total_songs: members.iter().map(|a| a.songs).fold(0, u64::saturating_add),
+            total_duration: members.iter().map(|a| a.ms).fold(500, u64::saturating_add) / 1000,
+        });
+        for id in &group.member_ids {
+            self.by_id.insert(id.clone(), group.clone());
+        }
+    }
+    fn cluster(&mut self, title: &str, albums: Vec<Album>) {
+        // Unknown MBIDs must never bridge two distinct known releases.
+        let multiple = albums
+            .iter()
+            .filter(|a| !a.mbid.is_empty())
+            .map(|a| &a.mbid)
+            .collect::<HashSet<_>>()
+            .len()
+            > 1;
+        let mut releases = HashMap::new();
+        for album in albums {
+            releases
+                .entry(if multiple {
+                    album.mbid.clone()
+                } else {
+                    String::new()
+                })
+                .or_insert_with(Vec::new)
+                .push(album);
+        }
+        for group in releases.into_values() {
+            let series = group.iter().any(|a| a.disc_num.is_some());
+            let short = group.iter().filter(|a| a.songs <= 3).count() * 2 >= group.len();
+            let compatible = group.len() <= 64
+                && !generic(title)
+                && group
+                    .iter()
+                    .enumerate()
+                    .all(|(i, a)| group[..i].iter().all(|b| a.compatible(b, series, short)));
+            if compatible {
+                self.insert(group)
+            } else {
+                let mut artists = HashMap::new();
+                for album in group {
+                    artists
+                        .entry(album.aa.clone())
+                        .or_insert_with(Vec::new)
+                        .push(album);
+                }
+                for members in artists.into_values() {
+                    self.insert(members)
+                }
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct Builder {
+    buckets: Vec<(String, Vec<Album>)>,
+    lookup: HashMap<String, (usize, usize)>,
+}
+impl Builder {
+    pub fn new(rows: &[Member], hints: &Hints) -> Self {
+        let end = rows.partition_point(|r| r.identity.kind == "album");
+        let mut titles = HashMap::with_capacity(end);
+        let mut duplicates: Vec<Vec<_>> = vec![];
+        for (i, row) in rows[..end].iter().enumerate() {
+            let Some(d) = &row.public else { continue };
+            if i > 0 && rows[i - 1].identity.id == d.key.id
+                || rows
+                    .get(i + 1)
+                    .is_some_and(|r| r.identity.kind == "album" && r.identity.id == d.key.id)
+            {
+                continue;
+            }
+            let mut title = norm(&d.name);
+            let number = disc(&title).map(|(base, n)| (base.len(), n));
+            if let Some((len, _)) = number {
+                title.truncate(len)
+            }
+            if title.is_empty() {
+                continue;
+            }
+            let candidate = (d, row.updated_at, number.map(|(_, n)| n));
+            // Most titles are unique. Avoid a heap allocation for each of them.
+            use std::collections::hash_map::Entry;
+            match titles.entry((&d.library, title)) {
+                Entry::Vacant(slot) => {
+                    slot.insert((candidate, None));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (first, slot) = entry.get_mut();
+                    let position = *slot.get_or_insert_with(|| {
+                        duplicates.push(vec![*first]);
+                        duplicates.len() - 1
+                    });
+                    duplicates[position].push(candidate);
+                }
+            }
+        }
+        let mut result = Self::default();
+        let mut need = HashMap::new();
+        for ((library, title), (_, slot)) in titles {
+            let Some(slot) = slot else { continue };
+            let docs = std::mem::take(&mut duplicates[slot]);
+            let bucket = result.buckets.len();
+            let mut albums = Vec::with_capacity(docs.len());
+            for (d, updated, disc_num) in docs {
+                let id = &d.key.id;
+                let hint = hints
+                    .0
+                    .get(id)
+                    .filter(|h| h.updated == updated && h.library == *library);
+                let name = disc(&d.name)
+                    .map(|(base, _)| base)
+                    .unwrap_or(if disc_num.is_some() { &title } else { &d.name });
+                let mut album = Album {
+                    id: id.clone(),
+                    title: name.into(),
+                    disc_num,
+                    composers: d
+                        .edges
+                        .iter()
+                        .filter(|e| e.role == EdgeRole::Artist)
+                        .map(|e| e.to.id.clone())
+                        .collect(),
+                    mbid: d
+                        .mbid
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase(),
+                    ..Default::default()
+                };
+                if let Some(h) = hint {
+                    if !h.mbid.is_empty() {
+                        album.mbid = h.mbid.to_ascii_lowercase()
+                    }
+                    if crate::native::metadata(&h.cover) {
+                        album.cover = h.cover.clone()
+                    }
+                    album.fallback = (h.count, h.seconds.saturating_mul(1000));
+                    if crate::native::metadata(&h.artist) {
+                        album.artist(&h.artist)
+                    }
+                }
+                let slot = (bucket, albums.len());
+                if album.artist.is_empty() {
+                    if let Some(edge) = d.edges.iter().find(|e| e.role == EdgeRole::AlbumArtist) {
+                        album.aa = format!("id:{}", edge.to.id);
+                        need.entry((library, &edge.to.id))
+                            .or_insert_with(Vec::new)
+                            .push(slot);
+                    }
+                }
+                result.lookup.insert(id.clone(), slot);
+                albums.push(album);
+            }
+            result.buckets.push((title, albums));
+        }
+        for member in rows[end..]
+            .iter()
+            .take_while(|r| r.identity.kind == "artist")
+        {
+            if need.is_empty() {
+                break;
+            }
+            if let Some(d) = &member.public {
+                if let Some(slots) = need.remove(&(&d.library, &d.key.id)) {
+                    for (bucket, i) in slots {
+                        result.buckets[bucket].1[i].artist(&d.name)
+                    }
+                }
+            }
+        }
+        result
+    }
+    pub fn count(&mut self, d: &Doc) {
+        if d.key.kind != Kind::Song || self.lookup.is_empty() {
+            return;
+        }
+        if let Some(edge) = d.edges.iter().find(|e| e.role == EdgeRole::Album) {
+            if let Some(&(bucket, i)) = self.lookup.get(&edge.to.id) {
+                let a = &mut self.buckets[bucket].1[i];
+                a.songs += 1;
+                a.ms = a.ms.saturating_add(d.duration_ms.unwrap_or_default());
+            }
+        }
+    }
+    pub fn finish(self) -> AlbumIndex {
+        let mut index = AlbumIndex::default();
+        for (title, mut albums) in self.buckets {
+            for a in &mut albums {
+                if a.songs == 0 {
+                    a.songs = a.fallback.0;
+                }
+                if a.ms == 0 {
+                    a.ms = a.fallback.1;
+                }
+            }
+            index.cluster(&title, albums)
+        }
+        index
+    }
+}
+use crate::subsonic::codec::{Obj, V};
+impl Group {
+    pub(crate) fn project(&self, row: &mut Obj, json: bool) {
+        let name = if row.contains_key("title") && !row.contains_key("name") {
+            "title"
+        } else {
+            "name"
+        };
+        row.insert("id".into(), V::Str(self.representative_id.clone()));
+        row.insert(name.into(), V::Str(self.display_name.clone()));
+        if !self.display_artist.is_empty() {
+            row.insert("artist".into(), V::Str(self.display_artist.clone()));
+        }
+        if !self.cover.is_empty() {
+            row.insert("coverArt".into(), V::Str(self.cover.clone()));
+        }
+        row.insert("songCount".into(), V::Atom(self.total_songs.to_string()));
+        row.insert("duration".into(), V::Atom(self.total_duration.to_string()));
+        if json {
+            row.insert(
+                "sonaraMergedCount".into(),
+                V::Atom(self.member_ids.len().to_string()),
+            );
+        }
+    }
+    pub(crate) fn add_refs(&self, refs: &mut Vec<search_runtime::EntityRef>) {
+        refs.extend(self.member_ids.iter().map(|id| search_runtime::EntityRef {
+            kind: Kind::Album,
+            id: id.clone(),
+        }));
+    }
+}
+impl AlbumIndex {
+    pub(crate) fn project<'a>(&'a self, row: &mut Obj, json: bool) -> Option<&'a Group> {
+        let group = self.get(row.get("id")?.string()?)?;
+        group.project(row, json);
+        Some(group)
+    }
+}
+#[cfg(test)]
+#[path = "album_merge_tests.rs"]
+pub(crate) mod tests;

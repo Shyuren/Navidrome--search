@@ -284,6 +284,7 @@ pub struct Config {
     pub enhancement_timeout: Duration,
     pub strip_auth_headers: Vec<HeaderName>,
     pub allowlist_path: Option<PathBuf>,
+    pub internal_web_token: Option<String>,
     pub beta_register_url: String,
 }
 #[derive(Debug)]
@@ -302,6 +303,7 @@ impl Default for Config {
                 .map(HeaderName::from_static)
                 .into(),
             allowlist_path: None,
+            internal_web_token: None,
             beta_register_url: "https://virtue.qzz.io/beta".into(),
         }
     }
@@ -375,6 +377,9 @@ impl Config {
             native: mode(get("NATIVE_SEARCH_MODE")?)?,
             subsonic: mode(get("SUBSONIC_SEARCH_MODE")?)?,
             listen: settings.listen(compatibility)?,
+            internal_web_token: settings
+                .get("INTERNAL_WEB_TOKEN", &[])?
+                .filter(|v| !v.trim().is_empty()),
             allowlist_path: settings.get("ALLOWLIST_PATH", &[])?.map(PathBuf::from),
             ..Self::default()
         };
@@ -449,6 +454,25 @@ mod tests {
         )
     }
 
+    #[test]
+    fn internal_token_only_reads_nonblank_sonara_setting() {
+        for (raw, expected) in [
+            ("", None),
+            ("   ", None),
+            ("test-value", Some("test-value")),
+        ] {
+            let config = read(
+                &[
+                    ("SONARA_URL", "http://navidrome:4533"),
+                    ("SONARA_SYNC_MODE", "off"),
+                    ("SONARA_INTERNAL_WEB_TOKEN", raw),
+                ],
+                false,
+            )
+            .unwrap();
+            assert_eq!(config.http.internal_web_token.as_deref(), expected);
+        }
+    }
     #[test]
     fn beta_settings_are_opt_in_and_use_the_default_registration_url() {
         let vars = [

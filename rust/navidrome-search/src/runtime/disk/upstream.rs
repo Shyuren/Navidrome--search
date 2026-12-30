@@ -178,6 +178,7 @@ impl Diagnostic {
     }
 }
 pub(super) struct Upstream {
+    pub album_hints: crate::album_merge::Hints,
     pub expected: Option<Scope>,
     pub progress: Option<std::sync::Weak<super::Disk>>,
     pub config: SyncConfig,
@@ -211,6 +212,7 @@ impl Upstream {
     ) -> Self {
         let cancel = stop.borrow().clone();
         Self {
+            album_hints: Default::default(),
             expected: None,
             progress: None,
             cancel,
@@ -416,6 +418,7 @@ impl Upstream {
         self.cancel.check()?;
         if lower.is_none() {
             self.diag.pass += 1;
+            self.album_hints.clear();
         }
         if let Some(disk) = self.progress.as_ref().and_then(|p| p.upgrade()) {
             let mut a = disk.activity.write().unwrap();
@@ -753,6 +756,9 @@ impl Upstream {
                     }
                 }
                 let projected = record(kind, id, raw, &library, updated, row, SourceKind::Api)?;
+                if !absent && kind == Kind::Album {
+                    self.album_hints.observe(id, &library, updated, row);
+                }
                 if absent {
                     self.policy
                         .validate_missing(&self.binding.source_key, projected.clone())?;

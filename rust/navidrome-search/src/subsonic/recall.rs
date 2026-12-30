@@ -113,12 +113,23 @@ fn weak(hit: &Hit) -> bool {
         .all(|e| format!("{:?}", e.lane) == "Typo")
 }
 impl<R: Runtime> Hook<R> {
+    #[cfg(test)]
     pub(super) fn recall(
         &self,
         s: &Spec,
         scope: &Scope,
         wide: bool,
         end: Instant,
+    ) -> Flow<Catalog<R::Session>> {
+        self.recall_window(s, scope, wide, end, false)
+    }
+    pub(super) fn recall_window(
+        &self,
+        s: &Spec,
+        scope: &Scope,
+        wide: bool,
+        end: Instant,
+        merge_albums: bool,
     ) -> Flow<Catalog<R::Session>> {
         let (stamp, route) = self.runtime.current();
         if stamp.generation.trim().is_empty()
@@ -139,7 +150,7 @@ impl<R: Runtime> Hook<R> {
         let wan_songs = wide && self.config.wan && kinds == [Song];
         let limit = if wan_songs {
             WIDE_WINDOW + 1
-        } else if wide || kinds == [Song] {
+        } else if wide || kinds == [Song] || merge_albums && kinds.contains(&Album) {
             WorkKbDiversityPolicy::MAX_LIMIT
         } else {
             pages
@@ -432,7 +443,16 @@ impl<S: SearchSession> Catalog<S> {
     pub fn work_songs(&self) -> bool {
         !self.recordings.is_empty() || self.items.iter().any(|c| work_song(&c.hit))
     }
+    #[cfg(test)]
     pub fn plan(&self, s: &Spec, cap: usize) -> Flow<Plan<'_>> {
+        self.plan_albums(s, cap, None)
+    }
+    pub fn plan_albums(
+        &self,
+        s: &Spec,
+        cap: usize,
+        albums: Option<&crate::album_merge::AlbumIndex>,
+    ) -> Flow<Plan<'_>> {
         let mut items = vec![];
         let mut required = vec![];
         let mut groups = vec![];
@@ -455,7 +475,21 @@ impl<S: SearchSession> Catalog<S> {
             if (self.strict || self.truncated.contains(&p.kind)) && rows.len() < end {
                 return Err(Unavailable);
             }
-            groups.push((p.kind, end, rows, 0usize))
+            let spare_end = if let Some(index) = albums.filter(|_| p.kind == Album) {
+                // Spend only spare slots within the existing shared cap.
+                let mut unique = HashSet::new();
+                rows.iter()
+                    .take(cap)
+                    .position(|r| {
+                        let id = &r.hit.key.id;
+                        unique.insert(index.get(id).map_or(id, |g| &g.representative_id));
+                        unique.len() >= end + 2
+                    })
+                    .map_or(cap, |i| i + 1)
+            } else {
+                end + 2
+            };
+            groups.push((p.kind, end, rows, 0usize, spare_end))
         }
         if groups.is_empty() {
             return Err(Unavailable);
@@ -463,12 +497,15 @@ impl<S: SearchSession> Catalog<S> {
         for extra in [0, 2] {
             loop {
                 let before = items.len();
-                for (kind, end, rows, n) in &mut groups {
+                for (kind, end, rows, n, spare_end) in &mut groups {
                     let window = if extra > 0 && *kind == Song && work {
                         cap
+                    } else if extra > 0 {
+                        *spare_end
                     } else {
-                        *end + extra
+                        *end
                     };
+
                     if *n < rows.len().min(window) {
                         if items.len() == cap {
                             if extra == 0 && s.legacy() {
@@ -485,7 +522,7 @@ impl<S: SearchSession> Catalog<S> {
                 }
             }
         }
-        for (kind, end, rows, n) in groups {
+        for (kind, end, rows, n, _) in groups {
             if self.strict || self.truncated.contains(&kind) || n < rows.len() {
                 // Mixed requests share one bounded window. Verify every slot
                 // granted to this kind before and after ranking.

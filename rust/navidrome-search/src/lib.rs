@@ -1,3 +1,4 @@
+pub mod album_merge;
 mod allowlist;
 pub mod config;
 pub mod http;

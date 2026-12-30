@@ -203,6 +203,7 @@ impl Pool {
         parts.version = Version::HTTP_11;
         parts.extensions.clear();
         let headers = &mut parts.headers;
+        headers.remove(super::INTERNAL);
         strip_hops(headers);
         headers.remove(HOST);
         for name in &self.config.strip_auth_headers {

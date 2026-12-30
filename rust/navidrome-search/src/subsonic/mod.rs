@@ -2,7 +2,7 @@
 //! control as Runtime. Apply legacy_query as an outer middleware for old clients.
 use crate::http::diagnostics::Event as Metric;
 use crate::http::diagnostics::{CommitReason, CommitTrace};
-mod codec;
+pub(crate) mod codec;
 mod recall;
 #[cfg(test)]
 mod tests;
@@ -320,6 +320,9 @@ impl<R: Runtime> SearchHook for Hook<R> {
                 &spec,
                 &caller,
                 r.extensions()
+                    .get::<Arc<crate::album_merge::AlbumIndex>>()
+                    .map(Arc::as_ref),
+                r.extensions()
                     .get::<CommitProof>()
                     .cloned()
                     .unwrap_or_default(),
@@ -408,6 +411,7 @@ impl<R: Runtime> Hook<R> {
         stage: &mut Metric,
         s: &Spec,
         c: &Arc<Caller>,
+        albums: Option<&crate::album_merge::AlbumIndex>,
         proof: CommitProof,
     ) -> Flow<Response> {
         let _slot = self.searches.acquire().await.map_err(|_| Cancelled)?;
@@ -502,7 +506,8 @@ impl<R: Runtime> Hook<R> {
                 .saturating_duration_since(tokio::time::Instant::now())
                 > Duration::from_millis(800);
         *stage = Metric::subsonic_503_recall;
-        let catalog = self.recall(s, &scope, wide, c.deadline.into_std())?;
+        let catalog =
+            self.recall_window(s, &scope, wide, c.deadline.into_std(), albums.is_some())?;
         let cap = if s.legacy() {
             if batch.is_some() || catalog.work_songs() {
                 64
@@ -539,7 +544,7 @@ impl<R: Runtime> Hook<R> {
             STOCK_WINDOW
         };
         let plan = catalog
-            .plan(s, cap)
+            .plan_albums(s, cap, albums)
             .inspect_err(|_| Metric::subsonic_fallback_window.record())?;
         *stage = Metric::subsonic_503_hydrate;
         if !wide {
@@ -586,11 +591,24 @@ impl<R: Runtime> Hook<R> {
         refs.retain(|key| seen.insert((key.kind, key.id.clone())));
         plan.complete(&verified)?;
         *stage = Metric::subsonic_503_rank;
-        let ranked = catalog.rank(verified).map_err(|e| match e {
+        let mut ranked = catalog.rank(verified).map_err(|e| match e {
             Unsafe => Verify(Metric::subsonic_502_verify_rank),
             other => other,
         })?;
         plan.complete(&ranked)?;
+        if let Some(index) = albums {
+            let mut folded = HashSet::new();
+            for row in ranked.iter_mut().filter(|row| row.kind == Album) {
+                if let Some(group) = index.project(&mut row.row, s.json) {
+                    row.check_caller(c)?;
+                    if folded.insert(&group.representative_id) {
+                        group.add_refs(&mut refs);
+                    }
+                }
+            }
+            let mut unique = HashSet::new();
+            refs.retain(|r| unique.insert((r.kind, r.id.clone())));
+        }
         *stage = Metric::subsonic_503_hydrate;
         // Local-only empty searches retain the primary deadline. WAN scope
         // checks run under the request deadline, outside the commit stage.

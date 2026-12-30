@@ -1,3 +1,4 @@
+mod albums;
 pub(crate) mod classify;
 pub(crate) mod diagnostics;
 mod pool;
@@ -61,6 +62,9 @@ impl SearchHook for Forward {
 
 pub trait Control: Send + Sync + 'static {
     type Lease: Send + 'static;
+    fn albums(&self) -> Option<Arc<crate::album_merge::AlbumIndex>> {
+        None
+    }
     fn acquire(&self) -> Option<Self::Lease>;
     fn bind(&self, _lease: &Self::Lease, _request: &mut Request) {}
     fn commit(&self, lease: Self::Lease) -> impl Future<Output = bool> + Send;
@@ -134,21 +138,57 @@ fn build(
     let allowlist = Allowlist::new(&pool.config, true);
     pooled(pool, hook, control, allowlist)
 }
+const INTERNAL: &str = "x-sonara-internal-token";
+fn internal_web(request: &mut Request, config: &Config) -> bool {
+    let mut entries = request.headers().get_all(INTERNAL).iter();
+    let single = entries.next().is_some() && entries.next().is_none();
+    let Some(value) = request.headers_mut().remove(INTERNAL) else {
+        return false;
+    };
+    let Some(expected) = config
+        .internal_web_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return false;
+    };
+    if !single
+        || !request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| peer.ip().is_loopback())
+    {
+        return false;
+    }
+    // Fixed work for the configured length. Do not allow LLVM to turn
+    // the comparison into an early-exit memcmp.
+    let bytes = value.as_bytes();
+    let mut diff = bytes.len() ^ expected.len();
+    for (i, byte) in expected.bytes().enumerate() {
+        diff |= usize::from(std::hint::black_box(
+            byte ^ bytes.get(i).copied().unwrap_or(0),
+        ));
+    }
+    std::hint::black_box(diff) == 0
+}
 pub(crate) fn pooled(
     pool: Pool,
     hook: impl SearchHook,
     control: Option<impl Control>,
     allowlist: Option<Allowlist>,
 ) -> Result<Router, InvalidConfig> {
+    let cache = Arc::new(albums::Cache::default());
     let hook = Arc::new(hook);
     let control = control.map(Arc::new);
     Ok(Router::new().fallback(move |mut request: Request| {
+        let cache = cache.clone();
         let pool = pool.clone();
         let hook = hook.clone();
         let control = control.clone();
         let allowlist = allowlist.clone();
         async move {
-            if let Some(allowlist) = allowlist {
+            let internal = internal_web(&mut request, &pool.config);
+            if let Some(allowlist) = allowlist.filter(|_| !internal) {
                 if let Some(denial) = allowlist.check(&mut request, &pool.config).await {
                     return denial;
                 }
@@ -178,6 +218,12 @@ pub(crate) fn pooled(
                 );
             }
             if let Some(control) = control {
+                if albums::relevant(trimmed) {
+                    if let Some(index) = control.albums() {
+                        request.extensions_mut().insert(index);
+                        request.extensions_mut().insert(cache);
+                    }
+                }
                 let list = matches!(path.as_str(), "/api/song" | "/api/album" | "/api/artist")
                     && request.method() == Method::GET
                     && request
@@ -191,7 +237,14 @@ pub(crate) fn pooled(
                                 Some("" | "_start" | "_end" | "_sort" | "_order")
                             )
                         });
-                if trimmed.starts_with("/rest/search") || native(trimmed).is_some() && !list {
+                let album_route = albums::route(&mut request, trimmed, &pool.config).await;
+                if matches!(album_route, Some(albums::Route::Pass)) {
+                    return pool.forward(request).await;
+                }
+                if trimmed.starts_with("/rest/search")
+                    || native(trimmed).is_some() && !list
+                    || album_route.is_some()
+                {
                     let Some(lease) = control.acquire() else {
                         diagnostics::Event::outer_503_acquire.record();
                         return failure(503);
@@ -201,7 +254,23 @@ pub(crate) fn pooled(
                         .extensions()
                         .get::<crate::subsonic::CommitProof>()
                         .cloned();
-                    let response = dispatch(request, &path, pool, &*hook).await;
+                    let index = request
+                        .extensions()
+                        .get::<Arc<crate::album_merge::AlbumIndex>>()
+                        .cloned();
+                    let response = match album_route {
+                        Some(albums::Route::Details(detail)) => {
+                            albums::details(request, pool, detail).await
+                        }
+                        _ => dispatch(request, &path, pool, &*hook).await,
+                    };
+                    if index.as_ref().is_some_and(|old| {
+                        !control
+                            .albums()
+                            .is_some_and(|current| Arc::ptr_eq(old, &current))
+                    }) {
+                        return failure(503);
+                    }
                     let deadline = proof
                         .as_ref()
                         .and_then(|p| p.0.get()?.deadline)
@@ -266,6 +335,11 @@ async fn dispatch(
     // Unsupported parameters and passthrough mode skip the search hook.
     let native_secrets =
         native(path.trim_end_matches('/')).map(|_| crate::native::secrets(request.headers()));
+    let fold = albums::list_index(&request, search.as_ref());
+    let proof = request
+        .extensions()
+        .get::<crate::subsonic::CommitProof>()
+        .cloned();
     let mut response = match search {
         Some(search) => timeout_at(search.deadline, hook.handle(search, request, pool))
             .await
@@ -275,8 +349,12 @@ async fn dispatch(
                 }
                 failure(502)
             }),
+        None if fold.is_some() => pool.search(request, now + config.request_timeout).await,
         None => pool.forward(request).await,
     };
+    if let Some(index) = fold.filter(|_| proof.as_ref().is_none_or(|p| p.0.get().is_none())) {
+        response = albums::fold_response(response, &index, path).await;
+    }
     if let Some(secrets) = native_secrets {
         crate::native::filter_headers(response.headers_mut(), &secrets);
     }

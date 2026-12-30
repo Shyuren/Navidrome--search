@@ -191,6 +191,7 @@ impl<Source: Backend> NativeHook<Source> {
         spec: &NativeSpec,
         caller: Caller<'_>,
         scope: crate::http::NativeScope,
+        albums: Option<&crate::album_merge::AlbumIndex>,
         committing: &mut bool,
         stage: &mut Event,
     ) -> Result<Response, Stop> {
@@ -222,7 +223,7 @@ impl<Source: Backend> NativeHook<Source> {
             .source
             .approvals(&stamp)
             .map_err(|_| Stop::Unavailable)?;
-        let (headers, rows, refs) = if hits.is_empty() {
+        let (headers, mut rows, mut refs) = if hits.is_empty() {
             if truncated || spec.library.is_some() || self.base + "/api/keepalive/".len() > 4096 {
                 return Err(Stop::Fallback);
             }
@@ -397,6 +398,45 @@ impl<Source: Backend> NativeHook<Source> {
             }
             (headers, rows, refs)
         };
+        if let Some(index) = albums.filter(|_| spec.kind == Kind::Album) {
+            let secrets = transport::secrets(caller.headers);
+            let mut seen = std::collections::HashSet::new();
+            rows.retain_mut(|row| {
+                let Some(group) = row
+                    .get("id")
+                    .and_then(json::Value::text)
+                    .and_then(|id| index.get(id))
+                else {
+                    return true;
+                };
+                if !seen.insert(&group.representative_id) {
+                    return false;
+                }
+                group.add_refs(&mut refs);
+                let mut fields = crate::subsonic::codec::Obj::new();
+                group.project(&mut fields, true);
+                for (k, v) in fields {
+                    use crate::subsonic::codec::V;
+                    row.insert(
+                        k,
+                        match v {
+                            V::Str(s) => json::Value::Text(s),
+                            V::Atom(s) => json::Value::Number(s),
+                            _ => unreachable!(),
+                        },
+                    );
+                }
+                true
+            });
+            if rows
+                .iter()
+                .any(|r| r.values().any(|v| verify::echoes(v, &secrets)))
+            {
+                return Err(Stop::Unavailable);
+            }
+            let mut unique = std::collections::HashSet::new();
+            refs.retain(|r| unique.insert((r.kind, r.id.clone())));
+        }
         *committing = true;
         *stage = Event::native_503_commit;
         let trace = CommitTrace::native();
@@ -514,6 +554,10 @@ impl<Source: Backend> SearchHook for NativeHook<Source> {
                     .get::<crate::http::NativeScope>()
                     .cloned()
                     .unwrap_or(crate::http::NativeScope::Verified(search.libraries)),
+                request
+                    .extensions()
+                    .get::<Arc<crate::album_merge::AlbumIndex>>()
+                    .map(Arc::as_ref),
                 &mut committing,
                 &mut stage,
             ),

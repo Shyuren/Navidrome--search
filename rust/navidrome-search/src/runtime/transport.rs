@@ -71,6 +71,7 @@ pub(super) async fn serve(
         let mut draining = drain.subscribe();
         connections.spawn(async move {
             let handler = service_fn(move |mut request| {
+                request.extensions_mut().insert(ConnectInfo(peer.address));
                 request.extensions_mut().insert(ConnectInfo(peer.clone()));
                 service.call(request)
             });

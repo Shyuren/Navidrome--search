@@ -34,6 +34,9 @@ use tokio::net::TcpListener;
 use transport::Peer;
 
 pub trait SessionFactory: Send + Sync + 'static {
+    fn albums(&self) -> Option<Arc<crate::album_merge::AlbumIndex>> {
+        None
+    }
     fn diagnostic(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
@@ -291,6 +294,9 @@ impl Submission {
 }
 impl http::Control for Source {
     type Lease = Ticket;
+    fn albums(&self) -> Option<Arc<crate::album_merge::AlbumIndex>> {
+        self.factory.albums()
+    }
     fn acquire(&self) -> Option<Ticket> {
         let lease = self.lease().ok()?;
         let route = self.route();

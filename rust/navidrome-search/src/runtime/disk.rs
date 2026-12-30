@@ -47,6 +47,7 @@ impl LibrariesById {
     }
 }
 struct View {
+    albums: Arc<crate::album_merge::AlbumIndex>,
     stamp: ReadStamp,
     libraries: Vec<i32>,
     kb_source: Option<String>,
@@ -80,6 +81,7 @@ impl Disk {
         &self,
         writer: &PublishAuthority,
         checkpoint: sync::Checkpoint,
+        hints: &crate::album_merge::Hints,
         cursor: &PollCursor,
     ) -> journal::Result<()> {
         writer.installing(Install::View);
@@ -88,8 +90,10 @@ impl Disk {
         };
         let mut rows: HashMap<Kind, LibrariesById> = HashMap::new();
         let mut explicit: HashMap<Kind, HashMap<Box<str>, Box<str>>> = HashMap::new();
+        let mut albums = crate::album_merge::Builder::new(&checkpoint.rows, hints);
         for doc in checkpoint.rows.into_iter().filter_map(|row| row.public) {
             self.check_running()?;
+            albums.count(&doc);
             // API and WAL projections use the same deterministic instance.
             // Offline publishers can supply an opaque instance. Retain it verbatim.
             let library: u64 = doc.library.parse().map_err(|_| journal::Failure::Invalid)?;
@@ -120,7 +124,9 @@ impl Disk {
         writer
             .check_cursor(cursor)
             .map_err(|_| journal::Failure::Invalid)?;
+        let albums = Arc::new(albums.finish());
         *self.view.write().unwrap() = Some(View {
+            albums,
             kb_source: writer.binding_source(&manifest)?,
             stamp: manifest.stamp,
             rows,
@@ -136,6 +142,13 @@ impl Disk {
     }
 }
 impl SessionFactory for Disk {
+    fn albums(&self) -> Option<Arc<crate::album_merge::AlbumIndex>> {
+        let route = self.control().snapshot();
+        let locked = self.view.read().ok()?;
+        let view = locked.as_ref()?;
+        (route.stamp.as_ref() == Some(&view.stamp) && !view.albums.is_empty())
+            .then(|| view.albums.clone())
+    }
     fn control(&self) -> &CoordinatorControl {
         self.reader.control()
     }
@@ -357,7 +370,8 @@ impl Worker {
         self.writer
             .check_cursor(&cursor)
             .map_err(|_| journal::Failure::Invalid)?;
-        self.disk.install_checkpoint(&self.writer, cp, &cursor)?;
+        self.disk
+            .install_checkpoint(&self.writer, cp, &self.upstream.album_hints, &cursor)?;
         self.cursor = Some(cursor);
         super::trim_heap();
         Ok(())

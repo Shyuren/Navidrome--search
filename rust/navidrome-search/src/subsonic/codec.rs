@@ -264,6 +264,7 @@ fn repeated(parent: &str, k: &str) -> bool {
         ),
         "lyrics" | "structuredLyrics" => k == "line",
         "searchResult" => k == "match",
+        "albumList" | "albumList2" => k == "album",
         "searchResult2" | "searchResult3" => matches!(k, "artist" | "album" | "song"),
         _ => false,
     }
@@ -384,6 +385,15 @@ fn xml(raw: &str) -> Option<Obj> {
         }
     }
 }
+pub(crate) fn json_tree(raw: &[u8]) -> Option<V> {
+    let mut parser = Json {
+        s: std::str::from_utf8(raw).ok()?,
+        left: 131072,
+    };
+    let value = parser.value(0)?;
+    parser.ws();
+    parser.s.is_empty().then_some(value)
+}
 pub fn decode(raw: &[u8]) -> Option<Obj> {
     let s = std::str::from_utf8(raw).ok()?;
     if s.trim_start().starts_with('<') {
@@ -451,6 +461,9 @@ pub fn encode(mut root: Obj, json: bool) -> String {
 fn node(name: &str, m: &Obj, out: &mut String) {
     write!(out, "<{name}").unwrap();
     for (k, v) in m {
+        if k == "#text" {
+            continue;
+        }
         if let Some(x) = v.text() {
             write!(
                 out,
@@ -465,7 +478,19 @@ fn node(name: &str, m: &Obj, out: &mut String) {
         }
     }
     out.push('>');
+    if let Some(V::Str(t)) = m.get("#text") {
+        out.push_str(&quick_xml::escape::escape(t));
+    }
     for (k, v) in m {
+        if !matches!(k.as_str(), "artist" | "album" | "song" | "match") {
+            if let V::Array(values) = v {
+                for value in values {
+                    if let V::Obj(child) = value {
+                        node(k, child, out)
+                    }
+                }
+            }
+        }
         if let V::Obj(o) = v {
             node(k, o, out)
         }
