@@ -107,7 +107,20 @@ impl Hints {
 }
 fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
+        .flat_map(|mut word| {
+            std::iter::from_fn(move || {
+                let first = word.chars().next()?;
+                let end = word
+                    .find(|c: char| {
+                        c.is_ascii() != first.is_ascii()
+                            || c.is_ascii_digit() != first.is_ascii_digit()
+                    })
+                    .unwrap_or(word.len());
+                let (token, rest) = word.split_at(end);
+                word = rest;
+                Some(token)
+            })
+        })
 }
 fn edition_word(word: &str) -> bool {
     matches!(
@@ -207,9 +220,12 @@ fn volume_number(s: &str) -> bool {
 }
 fn disc_pack_number(word: &str) -> bool {
     let unit = word.trim_start_matches(|c: char| c.is_ascii_digit());
-    unit.len() < word.len() && matches!(unit, "" | "s" | "st" | "nd" | "rd" | "th" | "cd" | "disc")
+    unit.len() < word.len() && (unit.is_empty() || disc_pack_unit(unit))
 }
-// Rule A: multi-word and CJK compilation phrases are hard generic markers.
+fn disc_pack_unit(unit: &str) -> bool {
+    matches!(unit, "s" | "st" | "nd" | "rd" | "th" | "cd" | "disc")
+}
+// Rule A: compilation roots are hard generic markers.
 // Any packaging, volume, edition, remaster, year, region or disc annotation
 // around them is irrelevant; cross-artist merging must never see these titles.
 fn hard_generic_root(title: &str) -> bool {
@@ -226,6 +242,10 @@ fn hard_generic_root(title: &str) -> bool {
         &["platinum", "collection"],
         &["ultimate", "collection"],
         &["complete", "collection"],
+        // Both soundtrack phrases also cover the "Original" variants.
+        &["motion", "picture", "soundtrack"],
+        &["game", "soundtrack"],
+        &["anthology"],
     ];
     const CJK: &[&str] = &[
         "精选",
@@ -308,8 +328,12 @@ fn generic_core(title: &str) -> bool {
     let mut words = title_words(title).into_iter().peekable();
     let mut core = String::new();
     while let Some(word) = words.next() {
+        // Number and suffix now arrive separately, including 25th and 80s.
+        if disc_pack_number(word) {
+            words.next_if(|unit| disc_pack_unit(unit));
+            continue;
+        }
         if title_modifier(word)
-            || disc_pack_number(word)
             || roman_number(word)
             || word == "all" && words.next_if_eq(&"time").is_some()
             || VOLUME.contains(&word) && words.next_if(|n| volume_number(n)).is_some()

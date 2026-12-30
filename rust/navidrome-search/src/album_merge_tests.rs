@@ -296,6 +296,49 @@ fn disc_pack_numbers_require_leading_digits_and_a_known_suffix() {
     }
 }
 #[test]
+fn generic_words_split_digits_and_scripts_without_losing_pack_suffixes() {
+    assert_eq!(
+        words("日本盤greatest hits3cd日版").collect::<Vec<_>>(),
+        ["日本盤", "greatest", "hits", "3", "cd", "日版"]
+    );
+    for title in [
+        "ost 25th anniversary",
+        "collection 80s",
+        "原声带3cd box set",
+    ] {
+        assert!(is_generic_title(title), "{title}");
+    }
+    for title in ["myanthology", "anthologyworks", "city lights 3cd"] {
+        assert!(!is_generic_title(title), "{title}");
+    }
+}
+#[test]
+fn attached_generic_roots_and_soundtracks_block_a_four_song_compilation_disc() {
+    for title in [
+        "Greatest Hits3CD",
+        "Greatest Hits2",
+        "Best Of2",
+        "The Best2",
+        "Greatest Hits日本盤",
+        "日本盤Greatest Hits",
+        "Greatest Hits日版",
+        "Original Motion Picture Soundtrack",
+        "Original Game Soundtrack",
+        "Motion Picture Soundtrack",
+        "Game Soundtrack",
+        "Anthology Japan Edition",
+    ] {
+        assert!(hard_generic_root(&norm(title)), "{title}");
+        let index = fixture_with_counts(
+            3,
+            |i| format!("{title} [Disc {}]", i + 1),
+            |i| ["Artist A", "Artist B", "Various Artists"][i].into(),
+            |i| [8, 8, 4][i],
+        );
+        assert!(index.is_empty(), "{title}");
+    }
+}
+#[test]
 fn generic_editions_stay_separate_even_with_compilation_evidence() {
     for title in [
         "Greatest Hits (Remastered)",
