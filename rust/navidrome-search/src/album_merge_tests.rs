@@ -311,6 +311,99 @@ fn generic_editions_stay_separate_even_with_compilation_evidence() {
     }
 }
 #[test]
+fn cross_artist_generic_compilation_roots_are_hard_blocked() {
+    let titles = [
+        // P0-1
+        "Greatest Hits 3 CD Box Set",
+        "Greatest Hits 3CD Box Set",
+        "精选集 3CD Box Set",
+        // P0-2
+        "Greatest Hits II CD-BOX",
+        "Greatest Hits Vol. 1 & 2 CD-BOX",
+        "Greatest Hits (Disc 1 of 3) CD-BOX",
+        // P0-3
+        "Greatest Hits Digitally Remastered CD-BOX",
+        "Greatest Hits 25 Years CD-BOX",
+        "Greatest Hits 80s CD-BOX",
+        "Greatest Hits (Japan) CD-BOX",
+        "Greatest Hits Bonus Tracks CD-BOX",
+        "Greatest Hits The Platinum Collection CD-BOX",
+        // P0-4
+        "Best Album CD-BOX",
+        "Greatest Hits (2CD)",
+        "Greatest Hits II",
+    ];
+    for title in titles {
+        assert!(is_generic_title(&norm(title)), "{title}");
+        let index = fixture(
+            3,
+            |i| format!("{title} [Disc {}]", i + 1),
+            |i| format!("Artist {i}"),
+            8,
+        );
+        assert!(index.is_empty(), "{title}");
+    }
+    // Exact same album_artist still merges generic titles unchanged.
+    let index = fixture(
+        18,
+        |_| "All Delicious Collection".into(),
+        |_| "容祖儿".into(),
+        5,
+    );
+    assert_eq!(index.get("a00").unwrap().member_ids.len(), 18);
+    let index = fixture(
+        18,
+        |i| format!("Greatest Hits II CD-BOX [Disc {}]", i + 1),
+        |_| "容祖儿".into(),
+        8,
+    );
+    assert_eq!(index.get("a00").unwrap().member_ids.len(), 18);
+}
+
+#[test]
+fn various_artists_fragment_cannot_anchor_complete_albums() {
+    for anchor in ["Various Artists", "V.A.", "群星", "オムニバス"] {
+        let build = |va| {
+            fixture_with_counts(
+                3,
+                |i| format!("City Lights [CD{}]", i + 1),
+                |i| match i {
+                    0 => "Artist A".into(),
+                    1 => "Artist B".into(),
+                    _ => anchor.into(),
+                },
+                move |i| [8, 8, va][i],
+            )
+        };
+        for va in 1..=3 {
+            let index = build(va);
+            assert!(index.is_empty(), "{anchor} / {va} songs");
+        }
+        let complete = build(4);
+        assert_eq!(
+            complete.get("a00").unwrap().member_ids.len(),
+            3,
+            "{anchor} / 4 songs"
+        );
+    }
+    // The named Greatest Hits (2CD) / Greatest Hits II anchors must not let a
+    // one-song Various Artists fragment bridge two complete albums either.
+    for title in ["Greatest Hits (2CD)", "Greatest Hits II"] {
+        let index = fixture_with_counts(
+            3,
+            |i| format!("{title} [Disc {}]", i + 1),
+            |i| match i {
+                0 => "Artist A".into(),
+                1 => "Artist B".into(),
+                _ => "Various Artists".into(),
+            },
+            |i| [8, 8, 1][i],
+        );
+        assert!(index.is_empty(), "{title}");
+    }
+}
+
+#[test]
 fn unrelated_credits_need_a_compilation_or_a_three_disc_box() {
     for title in [
         "All Delicious Collection",

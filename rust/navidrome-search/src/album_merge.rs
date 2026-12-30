@@ -159,8 +159,16 @@ fn title_modifier(word: &str) -> bool {
                 | "golden"
                 | "super"
                 | "very"
+                | "digitally"
+                | "years"
+                | "year"
+                | "tracks"
+                | "track"
         )
 }
+// Packaging, disc numbering and regional/edition brackets are metadata, not
+// part of the title core. Dropping them symmetrically keeps single-word
+// generic roots working for every parenthetical spelling.
 fn title_words(mut title: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     while let Some(start) = title.find(['(', '[']) {
@@ -169,30 +177,166 @@ fn title_words(mut title: &str) -> Vec<&str> {
         } else {
             ']'
         };
-        let Some((inside, tail)) = title[start + 1..].split_once(close) else {
+        let Some((_, tail)) = title[start + 1..].split_once(close) else {
             break;
         };
         tokens.extend(words(&title[..start]));
-        if !words(inside).any(edition_word) {
-            tokens.extend(words(inside));
-        }
         title = tail;
     }
     tokens.extend(words(title));
     tokens
 }
+fn roman_number(word: &str) -> bool {
+    matches!(
+        word,
+        "i" | "ii"
+            | "iii"
+            | "iv"
+            | "v"
+            | "vi"
+            | "vii"
+            | "viii"
+            | "ix"
+            | "x"
+            | "xi"
+            | "xii"
+            | "xiii"
+            | "xiv"
+            | "xv"
+            | "xvi"
+            | "xvii"
+            | "xviii"
+            | "xix"
+            | "xx"
+    )
+}
 fn volume_number(s: &str) -> bool {
     !s.is_empty()
         && (s.bytes().all(|b| b.is_ascii_digit()) || s.bytes().all(|b| b"ivxlcdm".contains(&b)))
+}
+fn disc_pack_number(word: &str) -> bool {
+    let digits_end = word.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (digits, unit) = if digits_end == word.len() {
+        (word, "")
+    } else {
+        (&word[..digits_end], &word[digits_end..])
+    };
+    let numeric = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    numeric && matches!(unit, "" | "s" | "st" | "nd" | "rd" | "th" | "cd" | "disc")
 }
 fn anniversary_number(word: &str) -> bool {
     let suffix = word.trim_start_matches(|c: char| c.is_ascii_digit());
     suffix.len() < word.len() && matches!(suffix, "" | "st" | "nd" | "rd" | "th")
 }
+// Rule A: multi-word and CJK compilation phrases are hard generic markers.
+// Any packaging, volume, edition, remaster, year, region or disc annotation
+// around them is irrelevant; cross-artist merging must never see these titles.
+fn hard_generic_root(title: &str) -> bool {
+    const PHRASES: &[&[&str]] = &[
+        &["greatest", "hits"],
+        &["best", "hits"],
+        &["best", "of"],
+        &["best", "album"],
+        &["the", "best"],
+        &["love", "songs"],
+        &["top", "hits"],
+        &["super", "hits"],
+        &["singles", "collection"],
+        &["platinum", "collection"],
+        &["ultimate", "collection"],
+        &["complete", "collection"],
+    ];
+    const CJK: &[&str] = &[
+        "精选",
+        "精选集",
+        "新歌精选",
+        "新曲精选",
+        "ベストアルバム",
+        "ゴールデンベスト",
+        "スーパーベスト",
+        "ベスト",
+        "精選",
+        "精選集",
+        "新歌精選",
+        "新曲精選",
+    ];
+    let tokens = title_words(title);
+    let compact = tokens.concat();
+    if CJK.iter().any(|root| compact.contains(root)) {
+        return true;
+    }
+    for phrase in PHRASES {
+        let Some(at) = tokens.windows(phrase.len()).position(|w| w == *phrase) else {
+            continue;
+        };
+        if matches!(*phrase, ["the", "best"] | ["best", "of"]) {
+            let rest_generic = tokens.iter().enumerate().all(|(i, word)| {
+                (at..at + phrase.len()).contains(&i)
+                    || title_modifier(word)
+                    || disc_pack_number(word)
+                    || roman_number(word)
+                    || generic_root_word(word)
+            });
+            if !rest_generic {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+// Take the longest suffix first so "Essential Singles" cannot be split as
+// "Essentials" + "ingles".
+const GENERIC_ROOTS: &[&str] = &[
+    "greatest",
+    "bestof",
+    "best",
+    "tophits",
+    "hits",
+    "collection",
+    "anthology",
+    "essentials",
+    "essential",
+    "singles",
+    "lovesongs",
+    "love",
+    "ballads",
+    "ost",
+    "originalsoundtrack",
+    "soundtrack",
+    "live",
+    "unplugged",
+    "demos",
+    "demo",
+    "ep",
+    "untitled",
+    "新歌精选集",
+    "新曲精选集",
+    "新歌精选",
+    "新曲精选",
+    "精选集",
+    "精选",
+    "原声带",
+    "原声大碟",
+    "新歌精選集",
+    "新曲精選集",
+    "新歌精選",
+    "新曲精選",
+    "精選集",
+    "精選",
+    "原聲帶",
+    "原聲大碟",
+    "ベストアルバム",
+    "ベスト",
+];
+fn generic_root_word(word: &str) -> bool {
+    GENERIC_ROOTS.contains(&word)
+}
 fn is_generic_title(title: &str) -> bool {
-    title
-        .split_once([':', '：'])
-        .is_some_and(|(core, _)| generic_core(core))
+    hard_generic_root(title)
+        || title
+            .split_once([':', '：'])
+            .is_some_and(|(core, _)| generic_core(core))
         || generic_core(title)
 }
 fn generic_core(title: &str) -> bool {
@@ -201,6 +345,8 @@ fn generic_core(title: &str) -> bool {
     let mut core = String::new();
     while let Some(word) = words.next() {
         if title_modifier(word)
+            || disc_pack_number(word)
+            || roman_number(word)
             || words.peek() == Some(&"anniversary") && anniversary_number(word)
             || word == "all" && words.next_if_eq(&"time").is_some()
             || VOLUME.contains(&word) && words.next_if(|n| volume_number(n)).is_some()
@@ -212,53 +358,13 @@ fn generic_core(title: &str) -> bool {
         }
         core.push_str(word);
     }
-    // Ignore separators within O.S.T. and 新歌+精选. Take the longest suffix
-    // first so "Essential Singles" cannot be split as "Essentials" + "ingles".
-    const ROOTS: &[&str] = &[
-        "greatest",
-        "bestof",
-        "best",
-        "tophits",
-        "hits",
-        "collection",
-        "anthology",
-        "essentials",
-        "essential",
-        "singles",
-        "lovesongs",
-        "love",
-        "ballads",
-        "ost",
-        "originalsoundtrack",
-        "soundtrack",
-        "live",
-        "unplugged",
-        "demos",
-        "demo",
-        "ep",
-        "untitled",
-        "新歌精选集",
-        "新曲精选集",
-        "新歌精选",
-        "新曲精选",
-        "精选集",
-        "精选",
-        "原声带",
-        "原声大碟",
-        "新歌精選集",
-        "新曲精選集",
-        "新歌精選",
-        "新曲精選",
-        "精選集",
-        "精選",
-        "原聲帶",
-        "原聲大碟",
-        "ベストアルバム",
-        "ベスト",
-    ];
+    // Ignore separators within O.S.T. and 新歌+精选.
     let mut rest = core.as_str();
     while !rest.is_empty() {
-        let Some(prefix) = ROOTS.iter().find_map(|root| rest.strip_suffix(root)) else {
+        let Some(prefix) = GENERIC_ROOTS
+            .iter()
+            .find_map(|root| rest.strip_suffix(root))
+        else {
             return false;
         };
         rest = prefix;
@@ -292,11 +398,14 @@ impl DiscEvidence {
         if numbers.is_empty() {
             return Self::None;
         }
-        // Only the current release may supply a compilation credit or disc count.
+        // Rule B: a Various Artists entry is a compilation anchor only when
+        // it is itself a substantial disc. One-to-three-song VA fragments
+        // must never bridge complete albums by different artists.
+        let compilation_anchor = group.iter().any(|a| a.various() && a.songs >= 4);
         if numbers.len() >= 2
             && group.iter().all(|a| a.disc_num.is_some())
             && group.iter().any(|a| a.songs >= 4)
-            && (group.iter().any(Album::various) || numbers.len() >= 3 && box_set)
+            && (compilation_anchor || numbers.len() >= 3 && box_set)
         {
             Self::ExplicitSet
         } else {
