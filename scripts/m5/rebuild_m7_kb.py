@@ -28,6 +28,9 @@ from app.m5_kb.m6_series import add_reviewed_series
 from app.m5_kb.match import _artist_names, versions
 from app.m5_kb.schema import immutable
 from app.m5_kb.sources import anisongdb, cache
+from app.m5_kb.local_library import iter_raw
+from app.m5_kb.delta import emit_delta_bundle
+from app.m5_kb.supplement import rebind_local
 
 
 def fetch(root, user_agent):
@@ -45,15 +48,17 @@ def _rows(paths):
 
 def public_titles(parts, equivalents=None):
     """Join song and performer shards locally. No catalog IDs or strings enter dump facts."""
-    paths = sorted(parts.glob("*.json"))
-    cache.check(paths)
     artists = {}
-    for row in _rows(paths):
+    for item in iter_raw(parts):
+        row = item.get("doc", item)
         key = row.get("key", {})
         if key.get("kind") == "artist":
             artists[row.get("library"), key["id"]] = row["name"]
     titles = defaultdict(list)
-    for row in _rows(paths):
+    for item in iter_raw(parts):
+        row = item.get("doc", item)
+        if "song" in item:
+            row = row | {"artist": item["song"].get("artist", "")}
         if row.get("key", {}).get("kind", row.get("kind", "song")) != "song":
             continue
         title = row.get("title") or row.get("name")
@@ -208,7 +213,15 @@ def main(argv=None):
         "--overrides", type=Path, default=Path(__file__).with_name("curated_overrides.yaml")
     )
     offline_build.add_argument("--foreign-aliases", type=Path)
+    offline_build.add_argument("--diff-from", type=Path)
+    offline_build.add_argument("--emit-delta-bundle", type=Path)
+    offline_build.add_argument("--bindings-output", type=Path)
+    offline_build.add_argument("--source-instance")
+    offline_build.add_argument("--library")
     args = parser.parse_args(argv)
+    if args.command == "build-kb" and (args.diff_from or args.emit_delta_bundle):
+        if not all((args.diff_from, args.emit_delta_bundle, args.source_instance, args.library)):
+            parser.error("delta export requires --diff-from --emit-delta-bundle --source-instance --library")
     if args.command == "fetch":
         result = fetch(args.cache, args.user_agent)
     else:
@@ -216,6 +229,15 @@ def main(argv=None):
             args.cache, args.base_cache, args.old_db, args.parts, args.output, args.overrides,
             args.foreign_aliases,
         )
+        if args.diff_from:
+            bindings = args.bindings_output or args.output / "bindings.db"
+            rebind_local(args.output / result["sha256"] / "work_kb.db", args.diff_from,
+                         args.parts, bindings, source_instance=args.source_instance, library=args.library)
+            with closing(open_kb(args.output)) as kb:
+                result["diff"] = emit_delta_bundle(
+                    args.diff_from, bindings, args.emit_delta_bundle,
+                    source_instance=args.source_instance, library=args.library,
+                    kb_version=result["kb_version"], kb=kb)
     print(cache.canonical(result).decode())
 
 

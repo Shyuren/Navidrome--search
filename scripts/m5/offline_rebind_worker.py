@@ -27,6 +27,8 @@ from app.m5_kb.m6_album import POLICY_VERSION, album_member_digest, resolve_albu
 from app.m5_kb.m6_contract import CONTRACT_VERSION, AlbumSeed, FactSet
 from app.m5_kb.m6_discovery.recall import recall, snapshot_facts
 from app.m5_kb.match import Song
+from app.m5_kb.delta import emit_delta_bundle
+from app.m5_kb.supplement import rebind_local
 
 DIGESTS = "owner_fingerprint kb_sha256 rules_version norm_version alias_version base_bindings_sha256".split()
 COUNTERS = "base_logical_revision base_physical_revision base_visible_seq authorization_epoch deletion_epoch".split()
@@ -386,13 +388,35 @@ def publish_locked(args, envelope, tasks, facts):
     return target
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("shard", "snapshot", "bindings", "output"):
         parser.add_argument(key, nargs="?", type=Path)
     parser.add_argument("--facts", type=Path)
+    parser.add_argument("--diff-from", type=Path)
+    parser.add_argument("--emit-delta-bundle", type=Path)
+    parser.add_argument("--local-library", action="store_true",
+                        help="SHARD is a local base JSON/JSONL/SQLite export; OUTPUT is a new bindings.db")
+    parser.add_argument("--source-instance")
+    parser.add_argument("--library")
     parser.add_argument("--job", action="store_true", help="use the Sonara job in REBIND_DIR SNAPSHOT")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if bool(args.diff_from) != bool(args.emit_delta_bundle):
+        parser.error("--diff-from and --emit-delta-bundle must be used together")
+    if args.local_library:
+        if not all((args.shard, args.snapshot, args.bindings, args.output,
+                    args.source_instance, args.library)) or args.job or args.facts:
+            parser.error("local mode requires BASE_DOCS SNAPSHOT OLD_BINDINGS NEW_BINDINGS --source-instance --library")
+        with closing(open_kb(args.snapshot)) as kb:
+            pointer = json.loads((args.snapshot / "CURRENT").read_bytes())
+            rebind_local(args.snapshot / pointer["sha256"] / "work_kb.db", args.bindings,
+                         args.shard, args.output, source_instance=args.source_instance, library=args.library)
+            if args.diff_from:
+                emit_delta_bundle(args.diff_from, args.output, args.emit_delta_bundle,
+                                  source_instance=args.source_instance, library=args.library,
+                                  kb_version=pointer["kb_version"], kb=kb)
+        print(args.output)
+        return
     if args.job:
         if not args.shard or not args.snapshot or args.bindings or args.output:
             parser.error("expected --job REBIND_DIR SNAPSHOT")
@@ -417,9 +441,18 @@ def main():
     if not all((args.snapshot, args.bindings, args.output)):
         parser.error("expected SHARD SNAPSHOT BASE_BINDINGS CANDIDATE_ROOT")
     envelope, tasks = load(args.shard)
+    libraries = {member["library"] for task in tasks for member in members(task)}
+    if args.diff_from:
+        require(len(libraries) == 1)
     facts = json.loads(args.facts.read_bytes(), object_pairs_hook=unique) if args.facts else None
     require(not args.facts or isinstance(facts, dict))
-    print(publish(args, envelope, tasks, facts))
+    target = publish(args, envelope, tasks, facts)
+    if args.diff_from:
+        with closing(open_kb(args.snapshot)) as kb:
+            emit_delta_bundle(args.diff_from, target / "bindings.db", args.emit_delta_bundle,
+                              source_instance=envelope["source_instance"], library=next(iter(libraries)),
+                              kb_version=envelope["kb_version"], kb=kb)
+    print(target)
 
 
 if __name__ == "__main__":
