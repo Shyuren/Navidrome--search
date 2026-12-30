@@ -6,6 +6,7 @@ use axum::{
     http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use search_runtime::serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -31,6 +32,18 @@ enum Mode {
     Open,
 }
 
+#[derive(Deserialize)]
+#[serde(crate = "search_runtime::serde")]
+#[serde(deny_unknown_fields)]
+struct AllowlistDocument {
+    schema_version: u64,
+    mode: String,
+    max_seats: u64,
+    users: Vec<String>,
+    updated_at: String,
+    revision: u64,
+}
+
 #[derive(Default)]
 struct AllowlistSnapshot {
     mode: Mode,
@@ -40,38 +53,34 @@ struct AllowlistSnapshot {
 
 impl AllowlistSnapshot {
     fn parse(raw: &[u8]) -> Option<Self> {
-        let doc: Value = serde_json::from_slice(raw).ok()?;
-        let mode = match doc.get("mode")?.as_str()? {
+        // Serde also accepts positional arrays for structs. The contract only accepts objects.
+        if raw.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+            return None;
+        }
+        let doc: AllowlistDocument = serde_json::from_slice(raw).ok()?;
+        if doc.schema_version != 1 || doc.max_seats > 100_000 || !utc_seconds(&doc.updated_at) {
+            return None;
+        }
+        let mode = match doc.mode.as_str() {
             "allowlist" => Mode::Allowlist,
             "open" => Mode::Open,
             _ => return None,
         };
-        if doc
-            .get("schema_version")
-            .is_some_and(|v| v.as_u64() != Some(1))
-            || doc.get("max_seats")?.as_u64()? > 100_000
-            || !utc_seconds(doc.get("updated_at")?.as_str()?)
-        {
-            return None;
-        }
-        let revision = match doc.get("revision") {
-            Some(value) => Some(value.as_u64()?),
-            None => None,
-        };
-        let mut exact = HashSet::new();
         let mut users = HashSet::new();
-        for user in doc.get("users")?.as_array()? {
-            let raw = user.as_str()?;
-            let user = normalize(raw);
-            if user.is_empty() || raw.chars().count() > 64 || !exact.insert(raw) {
+        for user in doc.users {
+            if !(1..=64).contains(&user.len())
+                || !user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._@-".contains(&b))
+                || !users.insert(user.to_ascii_lowercase())
+            {
                 return None;
             }
-            users.insert(user);
         }
         Some(Self {
             mode,
             users,
-            revision,
+            revision: Some(doc.revision),
         })
     }
 }
@@ -103,7 +112,7 @@ fn utc_seconds(s: &str) -> bool {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         _ => return false,
     };
-    (1..=days).contains(&day) && hour <= 23 && min <= 59 && sec <= 60
+    (1..=days).contains(&day) && hour <= 23 && min <= 59 && sec <= 59
 }
 
 fn normalize(user: &str) -> String {

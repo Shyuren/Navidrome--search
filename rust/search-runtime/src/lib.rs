@@ -9,6 +9,9 @@ pub use projection::*;
 pub use search_sidecar::wire::{
     Accepted, Cut, Filter, Hit, Key as EntityRef, Kind, Pair, SemanticMode,
 };
+/// Lets the edge derive serde traits without adding a direct Cargo dependency.
+#[doc(hidden)]
+pub use serde;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

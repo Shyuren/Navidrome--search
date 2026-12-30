@@ -48,19 +48,24 @@ impl Fixture {
     }
 
     fn publish(&self, revision: u64, mode: &str, users: &[&str]) {
-        self.replace(
-            &serde_json::to_vec(&json!({
-                "schema_version": 1, "revision": revision, "mode": mode, "max_seats": 0,
-                "users": users, "updated_at": "2026-12-30T09:45:12Z", "additional": "accepted"
-            }))
-            .unwrap(),
-        );
+        self.replace_json(&document(revision, mode, users));
+    }
+
+    fn replace_json(&self, doc: &Value) {
+        self.replace(&serde_json::to_vec(doc).unwrap());
     }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+fn document(revision: u64, mode: &str, users: &[&str]) -> Value {
+    json!({
+        "schema_version": 1, "mode": mode, "max_seats": 50, "users": users,
+        "updated_at": "2026-12-30T09:45:12Z", "revision": revision
+    })
 }
 
 struct Edge {
@@ -253,14 +258,96 @@ async fn cold_start_fails_closed_and_retries_missing_file() {
 async fn invalid_startup_files_never_enable_open() {
     for raw in [
         br#"{"mode":"open""#.as_slice(),
-        br#"{"mode":"paused","users":["alice"],"max_seats":1,"updated_at":"2026-12-30T09:45:12Z"}"#,
-        br#"{"mode":"open","users":[],"max_seats":-1,"updated_at":"2026-12-30T09:45:12Z"}"#,
+        br#"[1,"open",50,[],"2026-12-30T09:45:12Z",1]"#,
+        br#"{"mode":"open","users":[]}"#,
     ] {
         let fixture = Fixture::new();
         fixture.replace(raw);
         let edge = Edge::start(Some(&fixture.path())).await;
         edge.get("/rest/ping?u=alice&f=json").await.denied_rest();
         assert_eq!(edge.status().await.json()["allowlist_reload_errors"], 1);
+    }
+}
+
+#[tokio::test]
+async fn startup_rejects_open_documents_violating_the_contract() {
+    let open = document(1, "open", &[]);
+    let mut invalid = Vec::new();
+    for field in open.as_object().unwrap().keys() {
+        let mut doc = open.clone();
+        doc.as_object_mut().unwrap().remove(field);
+        invalid.push(doc);
+    }
+    for (field, value) in [
+        ("extra", json!(true)),
+        ("schema_version", json!(2)),
+        ("schema_version", json!("1")),
+        ("mode", json!("paused")),
+        ("mode", json!({"open": null})),
+        ("max_seats", json!(-1)),
+        ("max_seats", json!(100_001)),
+        ("revision", json!(-1)),
+        ("revision", json!(null)),
+        ("users", json!({})),
+        ("users", json!([1])),
+        ("users", json!([""])),
+        ("users", json!(["a".repeat(65)])),
+        ("users", json!([" alice "])),
+        ("users", json!(["alice/bob"])),
+        ("users", json!(["alicé"])),
+        ("users", json!(["alice", "alice"])),
+        ("users", json!(["alice", "Alice"])),
+        ("updated_at", json!("2026-12-30T09:45:12+00:00")),
+        ("updated_at", json!("2026-12-30T09:45:12.000Z")),
+        ("updated_at", json!("2026-13-30T09:45:12Z")),
+        ("updated_at", json!("2026-04-31T09:45:12Z")),
+        ("updated_at", json!("1900-02-29T09:45:12Z")),
+        ("updated_at", json!("2026-12-30T24:45:12Z")),
+        ("updated_at", json!("2026-12-30T09:60:12Z")),
+        ("updated_at", json!("2026-12-30T09:45:60Z")),
+    ] {
+        let mut doc = open.clone();
+        doc[field] = value;
+        invalid.push(doc);
+    }
+    let fixture = Fixture::new();
+    for doc in invalid {
+        fixture.replace_json(&doc);
+        let edge = Edge::start(Some(&fixture.path())).await;
+        let status = edge.status().await.json();
+        assert_eq!(status["allowlist_mode"], "allowlist", "{doc}");
+        assert_eq!(status["allowlist_user_count"], 0, "{doc}");
+        assert!(status["allowlist_revision"].is_null(), "{doc}");
+        assert_eq!(status["allowlist_reload_errors"], 1, "{doc}");
+        edge.get("/rest/ping?u=alice&f=json").await.denied_rest();
+    }
+}
+
+#[tokio::test]
+async fn reload_rejects_invalid_open_and_keeps_the_last_good_allowlist() {
+    let fixture = Fixture::new();
+    let mut initial = document(1, "allowlist", &["Alice.0_@-", &"a".repeat(64)]);
+    initial["max_seats"] = json!(100_000);
+    initial["updated_at"] = json!("2000-02-29T23:59:59Z");
+    fixture.replace_json(&initial);
+    let edge = Edge::start(Some(&fixture.path())).await;
+    assert_eq!(edge.status().await.json()["allowlist_reload_errors"], 0);
+
+    let mut missing = document(2, "open", &[]);
+    missing.as_object_mut().unwrap().remove("revision");
+    let mut unknown = document(3, "open", &[]);
+    unknown["extra"] = json!(true);
+    for (doc, errors) in [(missing, 1), (unknown, 2)] {
+        fixture.replace_json(&doc);
+        let status = edge
+            .wait_for("allowlist_reload_errors", json!(errors))
+            .await;
+        assert_eq!(status["allowlist_mode"], "allowlist");
+        assert_eq!(status["allowlist_revision"], 1);
+        assert_eq!(status["allowlist_user_count"], 2);
+        edge.get("/rest/ping?u=alice.0_%40-").await.admitted();
+        edge.get("/rest/ping?u=outsider&f=json").await.denied_rest();
+        edge.get("/api/keepalive").await.denied_native();
     }
 }
 
@@ -303,7 +390,7 @@ async fn atomic_replacements_update_members_and_keep_last_good_on_failure() {
 #[tokio::test]
 async fn subsonic_denies_with_correct_formats_and_keeps_form_bytes() {
     let fixture = Fixture::new();
-    fixture.publish(1, "allowlist", &[" Alice "]);
+    fixture.publish(1, "allowlist", &["Alice"]);
     let edge = Edge::start(Some(&fixture.path())).await;
     edge.get("/rest/search3.view?u=%20aLiCe%20&f=json")
         .await
