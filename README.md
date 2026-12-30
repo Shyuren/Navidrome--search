@@ -59,9 +59,12 @@ sudo systemctl enable --now sonara
 | `SONARA_LISTEN_ADDR` / `SONARA_PORT` | 二进制默认 `127.0.0.1:4534`，容器内默认 `0.0.0.0:4534`。完整地址优先于独立端口。Compose 用 `SONARA_PUBLISH_IP` 控制宿主绑定地址。 |
 | `SONARA_STATE_DIR` / `SONARA_INDEX_DIR` | 默认 `./sonara-state` 和其中的 `index`，容器保存在 `sonara_data` 卷。 |
 | `SONARA_POLL_SECONDS` | 同步轮询秒数，范围 1–86400。 |
+| `SONARA_ALLOWLIST_PATH` / `SONARA_BETA_REGISTER_URL` | 可选内测白名单及登记链接（默认 `https://virtue.qzz.io/beta`）。路径留空关闭门禁；启用后每秒检查只读 JSON，首次加载失败时拒绝，后续失败时保留上一次有效配置。 |
 | `SONARA_WORK_KB_DIR` / `SONARA_REBIND_DIR` | 只读快照根目录和可选的离线补绑工作目录。 |
 | `SONARA_CUSTOM_ALIASES_PATH` / `SONARA_ALIASES_DIR` | 自定义别名文件（[示例](deploy/custom-aliases.example.json)）和内置词典覆盖目录。 |
 | `SONARA_PROFILE` / `SONARA_LOG_LEVEL` | `lan`（默认）或 `wan`；日志 `info`（默认）、`error` 或 `off`。启动日志仅给出二进制、来源和安全约束。 |
+
+内测白名单按用户名匹配。启用且处于 `allowlist` 模式时，Subsonic 客户端须使用用户名认证（不接受单独决定账号的 `apiKey`），Native API 须携带 Bearer JWT。Navidrome 仍负责验证凭据。
 
 优先级：规范 `SONARA_*` 名称、加了 `SONARA_` 的兼容名、旧变量（包括已有的 `SEARCH_*`、`M4_*` 和 `M6_*`）。空值视为未配置；要求等值的历史别名有冲突且没设规范名时拒绝启动。来源不足或 URL 无效时退出码为 2。Compose 仅透传常用项；其余可在服务的 `environment` 中添加。
 

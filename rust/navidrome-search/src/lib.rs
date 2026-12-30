@@ -1,3 +1,4 @@
+mod allowlist;
 pub mod config;
 pub mod http;
 pub mod native;

@@ -285,6 +285,8 @@ pub struct Config {
     pub shutdown_timeout: Duration,
     pub enhancement_timeout: Duration,
     pub strip_auth_headers: Vec<HeaderName>,
+    pub allowlist_path: Option<PathBuf>,
+    pub beta_register_url: String,
 }
 #[derive(Debug)]
 pub struct InvalidConfig;
@@ -301,6 +303,8 @@ impl Default for Config {
             strip_auth_headers: ["remote-user", "x-forwarded-user", "x-auth-request-user"]
                 .map(HeaderName::from_static)
                 .into(),
+            allowlist_path: None,
+            beta_register_url: "https://virtue.qzz.io/beta".into(),
         }
     }
 }
@@ -373,8 +377,12 @@ impl Config {
             native: mode(get("NATIVE_SEARCH_MODE")?)?,
             subsonic: mode(get("SUBSONIC_SEARCH_MODE")?)?,
             listen: settings.listen(compatibility)?,
+            allowlist_path: settings.get("ALLOWLIST_PATH", &[])?.map(PathBuf::from),
             ..Self::default()
         };
+        if let Some(url) = settings.get("BETA_REGISTER_URL", &[])? {
+            config.beta_register_url = url;
+        }
         if let Some(raw) = url {
             if raw.contains('#') {
                 return Err(InvalidConfig);
@@ -441,6 +449,35 @@ mod tests {
             }),
             compatibility,
         )
+    }
+
+    #[test]
+    fn beta_settings_are_opt_in_and_use_the_default_registration_url() {
+        let vars = [
+            ("SONARA_URL", "http://navidrome:4533"),
+            ("SONARA_SYNC_MODE", "off"),
+        ];
+        let defaults = read(&vars, false).unwrap().http;
+        assert!(defaults.allowlist_path.is_none());
+        assert_eq!(defaults.beta_register_url, "https://virtue.qzz.io/beta");
+
+        let blank = [vars.as_slice(), &[("SONARA_ALLOWLIST_PATH", "")]].concat();
+        assert!(read(&blank, false).unwrap().http.allowlist_path.is_none());
+
+        let custom = [
+            vars.as_slice(),
+            &[
+                ("SONARA_ALLOWLIST_PATH", "/test/beta.json"),
+                ("SONARA_BETA_REGISTER_URL", "https://example.test/beta"),
+            ],
+        ]
+        .concat();
+        let custom = read(&custom, false).unwrap().http;
+        assert_eq!(
+            custom.allowlist_path.as_deref(),
+            Some(Path::new("/test/beta.json"))
+        );
+        assert_eq!(custom.beta_register_url, "https://example.test/beta");
     }
 
     #[test]

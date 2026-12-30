@@ -4,7 +4,8 @@ fn entity_instance(kind: search_runtime::Kind, library: &str, id: &str) -> Strin
 }
 mod transport;
 use crate::{
-    config::{InvalidConfig, Mode, RuntimeConfig},
+    allowlist::{self, Allowlist},
+    config::{InvalidConfig, LogLevel, Mode, RuntimeConfig},
     http::{self, Endpoint, Pool, Search, SearchHook},
     native, subsonic,
 };
@@ -395,9 +396,10 @@ fn application(
     pool: Pool,
     config: RuntimeConfig,
     factory: Option<Arc<dyn SessionFactory>>,
+    allowlist: Option<Allowlist>,
 ) -> Result<Router, InvalidConfig> {
     let Some(factory) = factory else {
-        return http::pooled(pool, Cold, None::<http::Standalone>);
+        return http::pooled(pool, Cold, None::<http::Standalone>, allowlist);
     };
     aliases.start_polling();
     let source = Source {
@@ -422,7 +424,7 @@ fn application(
             batch: None,
         },
     );
-    http::pooled(pool, Hooks { native, subsonic }, Some(source))
+    http::pooled(pool, Hooks { native, subsonic }, Some(source), allowlist)
 }
 fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -458,6 +460,7 @@ fn memory(body: &mut serde_json::Value) {
 fn status_response(
     status: Option<Arc<dyn SessionFactory>>,
     aliases: Arc<QueryExpander>,
+    allowlist: Option<&Allowlist>,
 ) -> Response {
     let route = status.as_ref().map(|factory| factory.control().snapshot());
     let stamp = route.as_ref().and_then(|route| route.stamp.as_ref());
@@ -498,6 +501,7 @@ fn status_response(
         "errors": errors
     });
     memory(&mut body);
+    allowlist::status_fields(&mut body, allowlist);
     for key in [
         "recovery_stage",
         "recovery_elapsed_ms",
@@ -561,6 +565,7 @@ type Startup = Arc<std::sync::RwLock<(&'static str, bool)>>;
 fn startup_router(
     progress: Startup,
     waiting: tokio::sync::watch::Receiver<Option<Router>>,
+    allowlist: Option<Allowlist>,
 ) -> Router {
     use hyper::service::Service;
     use hyper_util::service::TowerToHyperService;
@@ -568,6 +573,7 @@ fn startup_router(
     Router::new().fallback(move |request: Request| {
         let mut router = waiting.clone();
         let progress = progress.clone();
+        let allowlist = allowlist.clone();
         async move {
             let path = http::classify::path(request.uri().path());
             if router.borrow().is_none() && path.trim_end_matches('/') == "/statusz" {
@@ -585,6 +591,7 @@ fn startup_router(
                     "poll_stage": "idle", "scan_mode": "none", "rebuild_reason": "none"
                 });
                 memory(&mut body);
+                allowlist::status_fields(&mut body, allowlist.as_ref());
                 return (
                     [
                         ("content-type", "application/json"),
@@ -609,6 +616,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let mut config = config;
+    let allowlist = Allowlist::new(&config.http, config.log_level != LogLevel::Off);
     let (stop, signal) = tokio::sync::watch::channel(search_runtime::sync::Cancellation::default());
     let shutdown_timeout = config.http.shutdown_timeout;
     let shutdown = async move {
@@ -619,7 +627,7 @@ pub async fn serve(
     let (activate, waiting) = tokio::sync::watch::channel(None);
     let server = transport::serve(
         listener,
-        startup_router(progress.clone(), waiting),
+        startup_router(progress.clone(), waiting, allowlist.clone()),
         shutdown,
         shutdown_timeout,
     );
@@ -657,13 +665,14 @@ pub async fn serve(
         }
         result = loading => result.map_err(io::Error::other)?,
     };
-    let app = application(aliases.clone(), pool, config, factory)
+    let app = application(aliases.clone(), pool, config, factory, allowlist.clone())
         .map_err(|_| io::ErrorKind::InvalidInput)?
         .layer(middleware::from_fn(subsonic::legacy_query))
         .layer(middleware::from_fn(
             move |request: Request, next: middleware::Next| {
                 let status = status.clone();
                 let aliases = aliases.clone();
+                let allowlist = allowlist.clone();
                 async move {
                     let path = http::classify::path(request.uri().path());
                     let endpoint = path.trim_end_matches('/');
@@ -674,7 +683,7 @@ pub async fn serve(
                         return StatusCode::NOT_FOUND.into_response();
                     }
                     if endpoint == "/statusz" {
-                        return status_response(status, aliases);
+                        return status_response(status, aliases, allowlist.as_ref());
                     }
                     let epoch = status.map_or(0, |authority| {
                         authority.control().snapshot().routing_epoch.0

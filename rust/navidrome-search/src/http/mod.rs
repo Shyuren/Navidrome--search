@@ -1,7 +1,10 @@
 pub(crate) mod classify;
 pub(crate) mod diagnostics;
 mod pool;
-use crate::config::{Config, InvalidConfig, Mode};
+use crate::{
+    allowlist::Allowlist,
+    config::{Config, InvalidConfig, Mode},
+};
 use axum::{
     extract::Request,
     http::{Method, StatusCode},
@@ -127,12 +130,15 @@ fn build(
     hook: impl SearchHook,
     control: Option<impl Control>,
 ) -> Result<Router, InvalidConfig> {
-    pooled(Pool::new(config)?, hook, control)
+    let pool = Pool::new(config)?;
+    let allowlist = Allowlist::new(&pool.config, true);
+    pooled(pool, hook, control, allowlist)
 }
 pub(crate) fn pooled(
     pool: Pool,
     hook: impl SearchHook,
     control: Option<impl Control>,
+    allowlist: Option<Allowlist>,
 ) -> Result<Router, InvalidConfig> {
     let hook = Arc::new(hook);
     let control = control.map(Arc::new);
@@ -140,7 +146,13 @@ pub(crate) fn pooled(
         let pool = pool.clone();
         let hook = hook.clone();
         let control = control.clone();
+        let allowlist = allowlist.clone();
         async move {
+            if let Some(allowlist) = allowlist {
+                if let Some(denial) = allowlist.check(&mut request, &pool.config).await {
+                    return denial;
+                }
+            }
             let path = classify::path(request.uri().path());
             let trimmed = path.trim_end_matches('/');
             if matches!(path.as_str(), "/healthz" | "/healthz/")
