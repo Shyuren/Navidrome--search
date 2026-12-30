@@ -173,6 +173,7 @@ async fn bounds_and_windows() {
         assert_eq!(harness.seen.lock().unwrap()[0].0, format!("{SONG}?{raw}"));
     }
 }
+
 #[tokio::test]
 async fn empty_and_auth_terminal() {
     for (cut, raw, keep) in [
@@ -1024,5 +1025,46 @@ async fn later_shard_cannot_swap_ids_or_echo_on_reread() {
         assert_eq!(r.status(), 503);
         assert!(!body(r).await.contains("fixture"));
         assert_eq!(h.seen.lock().unwrap().len(), if echo { 4 } else { 2 });
+    }
+}
+
+#[tokio::test]
+async fn truncated_native_prefix_covers_every_page_end_without_gaps() {
+    for (candidate_count, visible) in [(110usize, 110usize), (129, 128)] {
+        for end in [63, 64, 65, 100, 127, 128, 129, 200] {
+            let harness = Harness::new(
+                Fake {
+                    count: candidate_count,
+                    cut: true,
+                    ..Default::default()
+                },
+                vec![1],
+            )
+            .await;
+            let batches = visible.div_ceil(64);
+            for _ in 0..2 {
+                for shard in 0..batches {
+                    harness.push(reply(
+                        200,
+                        rows_for("title", shard * 64..visible.min((shard + 1) * 64)),
+                    ));
+                }
+            }
+            let response = harness
+                .run(SONG, &format!("q=test&_start=0&_end={end}"))
+                .await;
+            assert_eq!(
+                response.status(),
+                200,
+                "candidates={candidate_count} end={end}"
+            );
+            assert_eq!(response.headers()["x-total-count"], visible.to_string());
+            assert_eq!(response.headers()["x-search-truncated"], "true");
+            let Value::Array(items) = Value::parse(&body(response).await).unwrap() else {
+                panic!()
+            };
+            assert_eq!(items.len(), visible.min(end));
+            assert_eq!(harness.seen.lock().unwrap().len(), batches * 2);
+        }
     }
 }

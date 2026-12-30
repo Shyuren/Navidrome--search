@@ -84,7 +84,6 @@ pub struct Recall<Session> {
     pub hits: Vec<Candidate>,
     pub recordings: Recordings,
     pub truncated: bool,
-    pub primary_only: bool,
     pub aliases: Arc<AliasSnapshot>,
 }
 impl<Source: Backend> NativeHook<Source> {
@@ -205,7 +204,6 @@ impl<Source: Backend> NativeHook<Source> {
             return Err(Stop::Unavailable);
         }
         crate::http::diagnostics::recall(&set);
-        let primary_only = !complete && parts.is_empty() && set.cut.is_empty();
         let mut truncated = truncated(&set, &mut parts) || !complete;
         let hits = set
             .hits
@@ -222,7 +220,6 @@ impl<Source: Backend> NativeHook<Source> {
             recordings,
             hits: merge(hits, parts, &mut truncated),
             truncated,
-            primary_only,
             aliases,
         })
     }

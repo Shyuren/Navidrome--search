@@ -2246,6 +2246,8 @@ async fn cold_recall_retries_only_deadline_and_filters_unproven_alias() {
 struct WindowRuntime {
     stamp: ReadStamp,
     work: bool,
+    count: usize,
+    cut: bool,
 }
 impl Runtime for WindowRuntime {
     type Session = Self;
@@ -2277,7 +2279,7 @@ impl SearchSession for WindowRuntime {
         }]))
         .unwrap();
         let hits = if p.kinds.contains(&Song) {
-            (0..p.limit)
+            (0..self.count.min(p.limit))
                 .map(|i| {
                     let mut hit = candidate(Song, i).hit;
                     hit.mask = if self.work { 32 } else { 1 };
@@ -2288,7 +2290,7 @@ impl SearchSession for WindowRuntime {
         } else {
             vec![]
         };
-        let cut = if hits.is_empty() {
+        let cut = if hits.is_empty() || !self.cut {
             vec![]
         } else {
             vec![Cut::Quota]
@@ -2351,6 +2353,8 @@ async fn stock_pages_clamp_before_quota_and_only_fallback_for_deep_offsets() {
         let source = WindowRuntime {
             stamp: base.runtime.current().0,
             work,
+            count: 129,
+            cut: true,
         };
         let h = Hook::new(source, base.expander, base.config);
         let mut s = search();
@@ -2376,6 +2380,40 @@ async fn stock_pages_clamp_before_quota_and_only_fallback_for_deep_offsets() {
             assert_eq!(song["id"], (offset + i).to_string());
         }
         assert_eq!(fallbacks.load(Ordering::SeqCst), usize::from(offset == 128));
+    }
+
+    for (candidate_count, cut, visible) in [(110, false, 110), (140, true, 128)] {
+        for requested in [63, 64, 65, 100, 127, 128, 129, 200] {
+            let base = hook(Fixture::default());
+            let source = WindowRuntime {
+                stamp: base.runtime.current().0,
+                work: true,
+                count: candidate_count,
+                cut,
+            };
+            let h = Hook::new(source, base.expander, base.config);
+            let mut s = search();
+            let query = format!("songOffset=0&songCount={requested}&artistCount=0&albumCount=0");
+            s.params
+                .extend(form_urlencoded::parse(query.as_bytes()).into_owned());
+            let request = Request::get(format!("/rest/search3?{query}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = h.handle(s, request, pool.clone()).await;
+            assert_eq!(
+                response.status(),
+                200,
+                "candidates={candidate_count} songCount={requested}"
+            );
+            let data: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
+            let songs = data["subsonic-response"]["searchResult3"]["song"]
+                .as_array()
+                .unwrap();
+            assert_eq!(songs.len(), visible.min(requested));
+            for (index, song) in songs.iter().enumerate() {
+                assert_eq!(song["id"], index.to_string());
+            }
+        }
     }
     server.abort();
 }

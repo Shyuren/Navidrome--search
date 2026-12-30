@@ -213,7 +213,6 @@ impl<Source: Backend> NativeHook<Source> {
             hits,
             recordings,
             mut truncated,
-            primary_only,
             aliases,
         } = self
             .recall(spec, libraries, budget, caller.end.into_std())
@@ -229,7 +228,7 @@ impl<Source: Backend> NativeHook<Source> {
             let (headers, _) = caller.get("/api/keepalive/").await?;
             (headers, vec![], vec![])
         } else {
-            let primary_count = hits.len();
+            let recalled = hits.len().min(WINDOW);
             truncated |= hits.len() > WINDOW;
             let batches = spec
                 .batches(
@@ -389,9 +388,9 @@ impl<Source: Backend> NativeHook<Source> {
                     Ok(rows)
                 })
                 .await?;
-            // A missed optional worker may still serve the fully verified primary
-            // prefix on page one. Never infer exhaustion or serve an empty page.
-            let verified_prefix = primary_only && spec.start == 0 && rows.len() == primary_count;
+            // Page one can return the entire verified recall window even when
+            // recall was cut. The truncation header signals possible further hits.
+            let verified_prefix = spec.start == 0 && rows.len() == recalled;
             if truncated && !verified_prefix && spec.end <= WINDOW && rows.len() < spec.end {
                 return Err(Stop::Fallback);
             }
