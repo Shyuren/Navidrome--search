@@ -1,7 +1,7 @@
 //! Private, disposable projection. One SQLite transaction per accepted scan.
 //! The checkpoint, outbox and delta-rebind wire format never contain paths.
 use super::*;
-use crate::native::physical::{field, image, parent, year};
+use crate::native::physical::{field, image, parent};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Result};
 use search_runtime::{
     isolation::Record,
@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS albums(id TEXT PRIMARY KEY, hint TEXT, year INTEGER, 
 CREATE INDEX IF NOT EXISTS by_artist ON albums(artist);
 CREATE TABLE IF NOT EXISTS artists(id TEXT, lib TEXT, name TEXT, PRIMARY KEY(id,lib)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS songs(id TEXT PRIMARY KEY, album TEXT, dir INTEGER, folder TEXT,
-    disc INTEGER, track INTEGER, image INTEGER, updated INTEGER) WITHOUT ROWID;
+    disc INTEGER, track INTEGER, image INTEGER, updated INTEGER, year INTEGER, mbid TEXT, artist TEXT) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS by_dir ON songs(dir,album);
 CREATE INDEX IF NOT EXISTS by_album ON songs(album,dir);
 CREATE TABLE IF NOT EXISTS proposals(dir INTEGER PRIMARY KEY, members TEXT);
@@ -56,6 +56,22 @@ fn open(root: &Path) -> Option<Connection> {
     .ok()?;
     db.busy_timeout(std::time::Duration::ZERO).ok()?;
     db.execute_batch(SCHEMA).ok()?;
+    // Old projections lack track-level release evidence. Never re-use their
+    // proposals or combine a partial incremental window with those rows.
+    if db
+        .prepare("SELECT year, mbid, artist FROM songs LIMIT 0")
+        .is_err()
+    {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE songs ADD COLUMN year INTEGER;
+             ALTER TABLE songs ADD COLUMN mbid TEXT;
+             ALTER TABLE songs ADD COLUMN artist TEXT;
+             DELETE FROM binding;
+             COMMIT;",
+        )
+        .ok()?;
+    }
     Some(db)
 }
 
@@ -287,16 +303,28 @@ fn upsert(
     if doc.key.kind == Kind::Album {
         let hint =
             serde_json::to_string(&hints.0[id]).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        // Zero can mean unknown or conflicting bounds. Never silently drop
+        // contradictory nonzero years when accepting missing track tags.
+        let mut known = None;
+        let conflict = [
+            field(row, "minYear", "min_year"),
+            field(row, "maxYear", "max_year"),
+            &row["year"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_u64)
+        .filter(|&y| y != 0)
+        .any(|y| *known.get_or_insert(y) != y);
         let changed =
             db.prepare_cached(
                 "INSERT INTO albums VALUES(?1,?2,?3,?4,?5,?6)
              ON CONFLICT(id) DO UPDATE SET hint=?2,year=?3,image=?4,artist=?5,title=?6
-             WHERE (hint,year,image,artist,title)<>(?2,?3,?4,?5,?6)",
+             WHERE (hint,year,image,artist,title) IS NOT (?2,?3,?4,?5,?6)",
             )?
             .execute(params![
                 id,
                 hint,
-                year(row),
+                (!conflict).then_some(known.unwrap_or_default()),
                 img,
                 artist_id(doc),
                 hash(doc.name.as_bytes())
@@ -329,6 +357,12 @@ fn upsert(
         Value::Null => 0,
         v => v.as_i64().unwrap_or(-1),
     };
+    // A song's plain mbid identifies the recording, not its release.
+    let album_mbid = ["mbzAlbumId", "mbz_album_id", "albumMbid", "album_mbid"]
+        .into_iter()
+        .find_map(|key| row[key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let old: Option<(String, i64)> = if full {
         None
     } else {
@@ -338,9 +372,10 @@ fn upsert(
     };
     let changed =
         db.prepare_cached(
-            "INSERT INTO songs VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-        ON CONFLICT(id) DO UPDATE SET album=?2,dir=?3,folder=?4,disc=?5,track=?6,image=?7,updated=?8
-        WHERE (album,dir,folder,disc,track,image,updated)<>(?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO songs VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+        ON CONFLICT(id) DO UPDATE SET album=?2,dir=?3,folder=?4,disc=?5,track=?6,image=?7,updated=?8,
+        year=?9,mbid=?10,artist=?11
+        WHERE (album,dir,folder,disc,track,image,updated,year,mbid,artist)<>(?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         )?
         .execute(params![
             id,
@@ -350,7 +385,10 @@ fn upsert(
             disc,
             track,
             img,
-            record.updated_at
+            record.updated_at,
+            doc.year.or_else(|| row["year"].as_u64()).unwrap_or_default(),
+            album_mbid,
+            artist_id(doc)
         ])? != 0;
     if changed && !full {
         if let Some((prev, old_dir)) = old {
@@ -444,12 +482,15 @@ fn candidate(
     lib: &str,
     path: &str,
 ) -> Result<Option<Vec<String>>> {
-    let leaf = norm(path.rsplit('/').next().unwrap_or_default());
+    let Some((_, leaf)) = path.rsplit_once('/') else {
+        return Ok(None);
+    };
+    let leaf = norm(leaf);
     if forbidden(&leaf) {
         return Ok(None);
     }
     let mut query = db.prepare_cached(
-        "SELECT s.album,count(*), min(s.folder), max(s.folder), min(s.image),max(s.image),
+        "SELECT s.album,count(*), min(s.folder), max(s.folder), min(nullif(s.image,0)),max(s.image),
         a.year, a.image, EXISTS(SELECT 1 FROM songs t WHERE t.album=s.album AND t.dir<>?1), a.hint
         FROM songs s LEFT JOIN albums a ON a.id=s.album WHERE s.dir=?1 GROUP BY s.album LIMIT 65",
     )?;
@@ -480,10 +521,13 @@ fn candidate(
         {
             return Ok(None);
         }
-        let (lo, hi, cover): (i64, i64, i64) = (row.get(4)?, row.get(5)?, row.get(7)?);
+        let Some(year) = row.get::<_, Option<u64>>(6)? else {
+            return Ok(None);
+        };
+        let (lo, hi, cover): (Option<i64>, i64, i64) = (row.get(4)?, row.get(5)?, row.get(7)?);
         let artist = artist_id(doc);
         let credit = visible(rows, "artist", artist, lib).map_or("", |(d, _)| d.name.as_str());
-        if (credit.is_empty() && hint.artist.is_empty()) || norm(credit) == leaf {
+        if credit.is_empty() && hint.artist.is_empty() {
             return Ok(None);
         }
         parts.push(ReleasePart {
@@ -495,7 +539,9 @@ fn candidate(
             } else {
                 &hint.artist
             }),
-            year: row.get(6)?,
+            artist_leaf: norm(credit) == leaf || norm(&hint.artist) == leaf,
+            complete_year: hint.complete_year,
+            year,
             mbid: hint.mbid.to_ascii_lowercase(),
             group: doc
                 .mbid
@@ -503,20 +549,18 @@ fn candidate(
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase(),
-            image: if lo != hi || cover != 0 && hi != 0 && cover != hi {
-                0
-            } else {
-                cover.max(hi)
-            },
+            image: (lo.unwrap_or_default() == hi && (cover == 0 || hi == 0 || cover == hi))
+                .then_some(cover.max(hi)),
             songs: n,
         });
     }
     if parts.len() < 2 {
         return Ok(None);
     }
-    let mut positions = HashMap::<u32, HashSet<u32>>::new();
-    let mut query =
-        db.prepare_cached("SELECT id,album,disc,track,updated FROM songs WHERE dir=?")?;
+    let mut evidence = TrackEvidence::default();
+    let mut query = db.prepare_cached(
+        "SELECT id,album,disc,track,updated,year,mbid,artist FROM songs WHERE dir=?",
+    )?;
     let mut songs = query.query([dir])?;
     while let Some(row) = songs.next()? {
         let id: String = row.get(0)?;
@@ -532,15 +576,39 @@ fn candidate(
                 .any(|e| e.role == EdgeRole::Album && e.to.id == album)
             || !(0..=65535).contains(&disc)
             || !(1..=65535).contains(&track)
-            || !positions
+            || !evidence
+                .positions
                 .entry(disc.max(1) as u32)
                 .or_default()
                 .insert(track as u32)
         {
             return Ok(None);
         }
+        let year: u64 = row.get(5)?;
+        if year != 0 {
+            if evidence.year != 0 && evidence.year != year {
+                return Ok(None);
+            }
+            evidence.year = year;
+        }
+        let mbid: String = row.get(6)?;
+        if !mbid.is_empty() {
+            if !evidence.mbid.is_empty() && evidence.mbid != mbid {
+                return Ok(None);
+            }
+            evidence.mbid = mbid;
+        }
+        let mut artist: String = row.get(7)?;
+        if artist.is_empty() {
+            if let Some(part) = parts.iter().find(|p| p.id == album) {
+                artist.clone_from(&part.artist);
+            }
+        }
+        if !artist.is_empty() {
+            *evidence.artists.entry(artist).or_default() += 1;
+        }
     }
-    Ok(release(&leaf, parts, positions))
+    Ok(release(&leaf, parts, evidence))
 }
 
 impl Store {

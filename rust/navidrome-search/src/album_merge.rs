@@ -68,6 +68,8 @@ struct Hint {
     cover: String,
     count: u64,
     seconds: u64,
+    #[serde(default)]
+    complete_year: bool,
 }
 impl Hints {
     pub fn clear(&mut self) {
@@ -105,6 +107,7 @@ impl Hints {
                 mbid,
                 count,
                 seconds,
+                complete_year: crate::native::physical::year(row) != 0,
             },
         );
     }
@@ -371,13 +374,19 @@ struct ReleasePart {
     mbid: String,
     group: String,
     year: u64,
-    image: i64,
+    image: Option<i64>,
     songs: usize,
+    artist_leaf: bool,
+    complete_year: bool,
 }
 
 fn forbidden(leaf: &str) -> bool {
+    let compact: String = leaf.chars().filter(|c| c.is_alphanumeric()).collect();
     leaf.is_empty()
-        || matches!(leaf, "misc" | "miscellaneous" | "various artists" | "群星")
+        || matches!(
+            compact.as_str(),
+            "misc" | "miscellaneous" | "variousartists" | "群星"
+        )
         || [
             "单曲",
             "單曲",
@@ -387,10 +396,26 @@ fn forbidden(leaf: &str) -> bool {
             "追更",
             "杂烩",
             "雜燴",
+            "thefirsttake",
         ]
         .iter()
-        .any(|s| leaf.contains(s))
-        || leaf != "†" && is_generic_title(leaf)
+        .any(|s| compact.contains(s))
+}
+
+// Only compare names within a proven leaf. Never fold physical path identity
+// or apply this looser comparison to the cross-directory title index.
+fn title_key(normalized: &str) -> String {
+    use search_runtime::search_sidecar::analysis::{analyze, han};
+    let mut key = if normalized.chars().any(han) {
+        analyze(normalized).simple
+    } else {
+        normalized.to_owned()
+    };
+    key.retain(char::is_alphanumeric);
+    if key.is_empty() {
+        return normalized.to_owned();
+    }
+    key
 }
 
 fn edition_root(title: &str) -> Option<(&str, bool)> {
@@ -406,32 +431,34 @@ fn edition_root(title: &str) -> Option<(&str, bool)> {
         .then_some((root, explicit.is_some()))
 }
 
-fn release(
-    leaf: &str,
-    mut parts: Vec<ReleasePart>,
+#[derive(Default)]
+struct TrackEvidence {
     positions: HashMap<u32, HashSet<u32>>,
-) -> Option<Vec<String>> {
-    if !(2..=64).contains(&parts.len()) || forbidden(leaf) || positions.is_empty() {
-        return None;
+    year: u64,
+    artists: HashMap<String, usize>,
+    mbid: String,
+}
+
+impl TrackEvidence {
+    fn covers(&self, total: usize, percent: usize, require_first: bool) -> bool {
+        self.positions.values().map(HashSet::len).sum::<usize>() == total
+            && self.positions.values().all(|tracks| {
+                let max = tracks.iter().max().copied().unwrap_or_default() as usize;
+                (!require_first || tracks.contains(&1)) && tracks.len() * 100 >= max * percent
+            })
     }
-    parts.sort_unstable_by(|a, b| b.songs.cmp(&a.songs).then(a.id.cmp(&b.id)));
-    let main = &parts[0];
-    if main.year == 0
-        || main.artist.is_empty()
-        || main.title != leaf
-        || main.songs == parts[1].songs
-        || parts.iter().any(|p| {
-            p.year != main.year
-                || p.artist.is_empty()
-                || p.credit == leaf
-                || p.title != "†" && is_generic_title(&p.title)
-                || disc(&p.title).is_some()
-        })
-    {
+}
+
+fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Option<Vec<String>> {
+    if !(2..=64).contains(&parts.len()) || parts.iter().any(|p| disc(&p.title).is_some()) {
         return None;
     }
     for values in [
-        parts.iter().map(|p| &p.mbid).collect::<HashSet<_>>(),
+        parts
+            .iter()
+            .map(|p| &p.mbid)
+            .chain([&tracks.mbid])
+            .collect::<HashSet<_>>(),
         parts.iter().map(|p| &p.group).collect(),
     ] {
         if values.iter().filter(|v| !v.is_empty()).count() > 1 {
@@ -448,30 +475,70 @@ fn release(
         explicit |= tag;
         same_root &= base == root;
     }
-    let va = main.songs >= 4 && compilation_credit(&main.credit) && !explicit;
-    if !va && parts.iter().any(|p| p.artist != main.artist) {
+    let total = parts.iter().map(|p| p.songs).sum::<usize>();
+    parts.sort_unstable_by(|a, b| b.songs.cmp(&a.songs).then(a.id.cmp(&b.id)));
+    let main = &parts[0];
+    if tracks.year != 0 && parts.iter().any(|p| p.year != 0 && p.year != tracks.year) {
         return None;
     }
-    let total = parts.iter().map(|p| p.songs).sum::<usize>();
-    if edition {
-        if !same_root || main.songs * 3 < total * 2 {
+    // Album summaries alone cannot establish a common track year. Keep the
+    // conservative rules for such inventories and for explicit editions.
+    if tracks.year == 0 || edition || root != leaf {
+        let va = main.songs >= 4 && compilation_credit(&main.credit) && !explicit;
+        if main.year == 0
+            || main.title != leaf
+            || main.songs == parts[1].songs
+            || parts.iter().any(|p| {
+                !p.complete_year
+                    || p.year != main.year
+                    || p.artist.is_empty()
+                    || !va && p.artist != main.artist
+                    || p.artist_leaf
+                    || p.title != "†" && is_generic_title(&p.title)
+            })
+            || !tracks.covers(total, if edition { 100 } else { 80 }, true)
+        {
             return None;
         }
-    } else if main.songs < 4
-        || main.image == 0
-        || parts[1..]
-            .iter()
-            .any(|p| p.songs > 3 || p.image != main.image)
-    {
-        return None;
-    }
-    if positions.values().map(HashSet::len).sum::<usize>() != total
-        || positions.values().any(|tracks| {
-            let max = tracks.iter().max().copied().unwrap_or_default() as usize;
-            !tracks.contains(&1) || tracks.len() * 5 < max * if edition { 5 } else { 4 }
-        })
-    {
-        return None;
+        if edition {
+            if !same_root || main.songs * 3 < total * 2 {
+                return None;
+            }
+        } else if main.songs < 4
+            || main.image? == 0
+            || parts[1..]
+                .iter()
+                .any(|p| p.songs > 3 || p.image != main.image)
+        {
+            return None;
+        }
+    } else {
+        let va = main.songs >= 4 && compilation_credit(&main.credit);
+        if total < 3
+            || !tracks.positions.values().flatten().any(|&n| n >= 2)
+            || !tracks.covers(total, 60, false)
+            || !va && !tracks.artists.values().any(|&n| n * 4 >= total * 3)
+        {
+            return None;
+        }
+        let mut cover = None;
+        let mut known = 0;
+        for p in &parts {
+            let image = p.image?;
+            if image != 0 {
+                if *cover.get_or_insert(image) != image {
+                    return None;
+                }
+                known += 1;
+            }
+        }
+        if known * 5 < parts.len() * 4 {
+            return None;
+        }
+        let key = title_key(leaf);
+        if let Some(i) = parts.iter().position(|p| title_key(&p.title) == key) {
+            parts[..=i].rotate_right(1);
+        }
     }
     Some(parts.into_iter().map(|p| p.id).collect())
 }
@@ -610,12 +677,16 @@ impl AlbumIndex {
         if !(2..=64).contains(&members.len()) {
             return;
         }
-        members.sort_unstable_by(|a, b| {
-            (!physical && a.cover.is_empty())
-                .cmp(&(!physical && b.cover.is_empty()))
-                .then(b.songs.cmp(&a.songs))
-                .then(a.id.cmp(&b.id))
-        });
+        // Physical proposals already carry their representative first.
+        if !physical {
+            members.sort_unstable_by(|a, b| {
+                a.cover
+                    .is_empty()
+                    .cmp(&b.cover.is_empty())
+                    .then(b.songs.cmp(&a.songs))
+                    .then(a.id.cmp(&b.id))
+            });
+        }
         let rep = &members[0];
         let group = Arc::new(Group {
             representative_id: rep.id.clone(),
