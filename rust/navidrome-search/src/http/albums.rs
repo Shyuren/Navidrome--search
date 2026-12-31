@@ -3,7 +3,11 @@ use super::{
 };
 use crate::{
     album_merge::{norm, AlbumIndex, Group},
-    subsonic::codec::{decode, encode, json_tree, Obj, V},
+    subsonic::{
+        album_library, caller_has_single_library,
+        codec::{decode, encode, json_tree, Obj, V},
+        AUTH,
+    },
 };
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -457,7 +461,7 @@ impl Fetch {
         }
         let mut tracks = Vec::new();
         for v in songs {
-            let V::Obj(mut row) = v else { return None };
+            let V::Obj(row) = v else { return None };
             if row.get("id")?.string()?.trim().is_empty()
                 || row
                     .get("albumId")
@@ -465,9 +469,6 @@ impl Fetch {
                     .is_some_and(|a| !a.is_empty() && a != id)
             {
                 return None;
-            }
-            if let Some(n) = self.detail.group.discs.get(id) {
-                row.insert("discNumber".into(), V::Atom(n.to_string()));
             }
             tracks.push(row);
         }
@@ -530,6 +531,23 @@ fn tracks(mut rows: Vec<Obj>) -> (Vec<V>, u64) {
     }
     (songs, total.round() as u64)
 }
+fn consistent_release_mbid(first: &mut Option<String>, album: &Obj) -> bool {
+    let Some(id) = ["mbzAlbumId", "musicBrainzId", "mbid", "albumMbid"]
+        .iter()
+        .find_map(|key| {
+            album
+                .get(*key)?
+                .string()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
+    else {
+        return true;
+    };
+    first
+        .get_or_insert_with(|| id.to_owned())
+        .eq_ignore_ascii_case(id)
+}
 async fn aggregate(fetch: Arc<Fetch>) -> Option<Response> {
     let detail = &fetch.detail;
     let group = &detail.group;
@@ -548,25 +566,23 @@ async fn aggregate(fetch: Arc<Fetch>) -> Option<Response> {
         };
         let (i, part) = result.ok()?;
         // All-or-original: never present an incomplete album as complete.
-        parts[i] = Some(part?);
+        let mut part = part?;
+        if let Some(disc) = group.discs.get(&group.member_ids[i]) {
+            for row in &mut part.tracks {
+                row.insert("discNumber".into(), V::Atom(disc.to_string()));
+            }
+        }
+        parts[i] = Some(part);
     }
     // A restored snapshot can predate release-level MBIDs. Do not bridge
     // distinct releases when the current upstream has stronger evidence.
-    let mut mbids = parts.iter().flatten().filter_map(|part| {
-        ["mbzAlbumId", "musicBrainzId", "mbid", "albumMbid"]
-            .iter()
-            .find_map(|k| {
-                part.album
-                    .get(*k)?
-                    .string()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-            })
-    });
-    if let Some(first) = mbids.next() {
-        if mbids.any(|id| !id.eq_ignore_ascii_case(first)) {
-            return None;
-        }
+    let mut mbid = None;
+    if parts
+        .iter()
+        .flatten()
+        .any(|part| !consistent_release_mbid(&mut mbid, &part.album))
+    {
+        return None;
     }
     let mut primary = parts[0].take()?;
     let mut rows = std::mem::take(&mut primary.tracks);
@@ -681,46 +697,113 @@ pub(super) async fn details(request: Request, pool: Pool, detail: Detail) -> Res
     }
 }
 
-fn matches_library(row: &Obj, library: &str) -> bool {
-    ["libraryId", "musicFolderId"].iter().all(|key| {
-        row.get(*key)
-            .is_none_or(|value| value.text() == Some(library))
-    })
+fn folders_request(request: &Request, query: &Pairs, form: &Pairs) -> Option<Request> {
+    let auth = |pairs: &Pairs| {
+        crate::native::query(
+            &pairs
+                .iter()
+                .filter(|(key, _)| AUTH.contains(&key.as_str()) || key == "apiKey")
+                .cloned()
+                .collect::<Pairs>(),
+        )
+    };
+    let mut folders = Request::builder()
+        .method(request.method().clone())
+        .uri(format!("/rest/getMusicFolders.view?{}", auth(query)))
+        .body(Body::from(auth(form)))
+        .ok()?;
+    *folders.headers_mut() = request.headers().clone();
+    for key in [
+        CONTENT_LENGTH,
+        IF_NONE_MATCH,
+        IF_MODIFIED_SINCE,
+        RANGE,
+        IF_RANGE,
+    ] {
+        folders.headers_mut().remove(key);
+    }
+    Some(folders)
+}
+
+struct ArtistScope<'a> {
+    single_library: Option<&'a str>,
+    request: Option<Request>,
+    pool: Pool,
+    deadline: Instant,
+    confirmed: bool,
+}
+impl ArtistScope<'_> {
+    async fn allows_inference(&mut self, library: &str) -> bool {
+        if self.single_library != Some(library) {
+            return false;
+        }
+        if let Some(request) = self.request.take() {
+            self.confirmed = self.confirm(request, library).await.is_some();
+        }
+        self.confirmed
+    }
+
+    async fn confirm(&mut self, request: Request, library: &str) -> Option<()> {
+        let response = self.pool.search(request, self.deadline).await;
+        if response.status() != 200
+            || response
+                .headers()
+                .get_all(CONTENT_ENCODING)
+                .iter()
+                .any(|v| v != "identity")
+        {
+            return None;
+        }
+        let body = to_bytes(response.into_body(), LIMIT).await.ok()?;
+        caller_has_single_library(&body, library)
+    }
 }
 
 async fn artist_album(
     group: &Group,
     visible: &HashMap<&str, &Obj>,
     json: bool,
+    scope: &mut ArtistScope<'_>,
     mut lookup: impl FnMut(&str) -> Option<Fetch>,
 ) -> Option<Obj> {
     let mut primary = visible
         .get(group.representative_id.as_str())
         .copied()
         .cloned();
+    let mut mbid = None;
+    let mut missing_library = false;
     for member in &group.member_ids {
         if let Some(album) = visible.get(member.as_str()) {
-            if !matches_library(album, &group.library) {
+            missing_library |= !album_library(album, &group.library)?;
+            if !consistent_release_mbid(&mut mbid, album) {
                 return None;
             }
             continue;
         }
         let part = lookup(member)?.member(member).await?;
         if part.json != json
-            || !matches_library(&part.album, &group.library)
+            || album_library(&part.root, &group.library).is_none()
+            || !consistent_release_mbid(&mut mbid, &part.album)
             || part
                 .tracks
                 .iter()
-                .any(|track| !matches_library(track, &group.library))
+                .any(|track| album_library(track, &group.library).is_none())
         {
             return None;
         }
+        missing_library |= !album_library(&part.album, &group.library)?;
         if member == &group.representative_id {
             primary = Some(part.album);
         }
     }
+    if missing_library && !scope.allows_inference(&group.library).await {
+        return None;
+    }
     let mut primary = primary?;
     group.project(&mut primary, json);
+    if !json {
+        strip_custom(&mut primary);
+    }
     Some(primary)
 }
 
@@ -730,6 +813,7 @@ async fn artist_body(
     query: Pairs,
     form: Pairs,
     make: impl Fn(Detail) -> Fetch,
+    mut scope: ArtistScope<'_>,
 ) -> Option<String> {
     let json = !data.trim_ascii_start().starts_with(b"<");
     let mut root = decode(data)?;
@@ -739,21 +823,34 @@ async fn artist_body(
     {
         return None;
     }
-    let V::Obj(artist) = root.get_mut("artist")? else {
+    let V::Obj(mut artist) = root.remove("artist")? else {
         return None;
     };
     if artist.get("id")?.string()? != one(&query, &form, "id")? {
         return None;
     }
-    let rows = crate::subsonic::codec::array(artist, "album")?;
+    let albums = artist.remove("album");
+    let rows = match &albums {
+        Some(V::Array(rows)) => rows.as_slice(),
+        None => &[],
+        _ => return None,
+    };
     let mut visible = HashMap::new();
+    let mut duplicates = HashSet::new();
     for row in rows {
         let album = row.object()?;
         let id = album.get("id")?.string()?;
         if id.trim().is_empty() {
             return None;
         }
-        visible.insert(id, album);
+        match visible.entry(id) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(album);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                duplicates.insert(id);
+            }
+        }
     }
     let folders: HashSet<_> = query
         .iter()
@@ -761,6 +858,17 @@ async fn artist_body(
         .filter(|(key, value)| key == "musicFolderId" && !value.is_empty())
         .map(|(_, value)| value.as_str())
         .collect();
+    if folders.len() > 1
+        || scope.single_library.is_some_and(|library| {
+            rows.iter().any(|row| {
+                row.object()
+                    .and_then(|album| album_library(album, library))
+                    .is_none()
+            })
+        })
+    {
+        scope.single_library = None;
+    }
     let mut attempted = HashSet::new();
     let mut folded = HashSet::new();
     let mut output = Vec::with_capacity(rows.len());
@@ -776,6 +884,12 @@ async fn artist_body(
         }
         if attempted.insert(&group.representative_id)
             && (folders.is_empty() || folders.contains(group.library.as_str()))
+            && !group
+                .member_ids
+                .iter()
+                .any(|id| duplicates.contains(id.as_str()))
+            && album_library(&root, &group.library).is_some()
+            && album_library(&artist, &group.library).is_some()
         {
             let lookup = |member: &str| {
                 remaining = remaining.checked_sub(1)?;
@@ -787,7 +901,7 @@ async fn artist_body(
                     form: form.clone(),
                 }))
             };
-            if let Some(primary) = artist_album(group, &visible, json, lookup).await {
+            if let Some(primary) = artist_album(group, &visible, json, &mut scope, lookup).await {
                 folded.insert(&group.representative_id);
                 output.push(V::Obj(primary));
                 continue;
@@ -796,16 +910,14 @@ async fn artist_body(
         output.push(row.clone());
     }
     let count = output.len().to_string();
-    if folded.is_empty() && text(artist, "albumCount") == count {
+    if folded.is_empty() && text(&artist, "albumCount") == count {
         return None;
     }
-    if artist.contains_key("album") {
+    if albums.is_some() {
         artist.insert("album".into(), V::Array(output));
     }
     artist.insert("albumCount".into(), V::Atom(count));
-    if !json {
-        strip_custom(&mut root);
-    }
+    root.insert("artist".into(), V::Obj(artist));
     Some(encode(root, json))
 }
 
@@ -818,6 +930,15 @@ pub(super) async fn artist(request: Request, pool: Pool, query: Pairs, form: Pai
     let deadline = Instant::now() + pool.config.request_timeout;
     let end = deadline.min(Instant::now() + pool.config.enhancement_timeout);
     let make = fetcher(&request, pool.clone(), "/rest/getAlbum".into(), end);
+    let scope = ArtistScope {
+        single_library: index.single_library(),
+        request: index
+            .single_library()
+            .and_then(|_| folders_request(&request, &query, &form)),
+        pool: pool.clone(),
+        deadline: end,
+        confirmed: false,
+    };
     let mut response = pool.search(request, deadline).await;
     if response.status() != 200
         || response
@@ -833,7 +954,9 @@ pub(super) async fn artist(request: Request, pool: Pool, query: Pairs, form: Pai
         Ok(None) => return response,
         Err(_) => return failure(502),
     };
-    if let Ok(Some(body)) = timeout_at(end, artist_body(&data, &index, query, form, make)).await {
+    if let Ok(Some(body)) =
+        timeout_at(end, artist_body(&data, &index, query, form, make, scope)).await
+    {
         replace(&mut response, body);
     }
     response

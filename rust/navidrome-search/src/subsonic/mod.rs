@@ -41,7 +41,7 @@ const LIMIT: usize = 4 << 20;
 const STOCK_WINDOW: usize = 64;
 const WIDE_WINDOW: usize = 128;
 const WAN_READS: usize = 12;
-const AUTH: [&str; 9] = ["u", "t", "s", "p", "c", "v", "f", "format", "player"];
+pub(crate) const AUTH: [&str; 9] = ["u", "t", "s", "p", "c", "v", "f", "format", "player"];
 const GROUPS: [Kind; 3] = [Artist, Album, Song];
 pub(crate) fn caller_libraries(body: &[u8]) -> Option<Vec<i32>> {
     let root = decode(body)?;
@@ -55,6 +55,19 @@ pub(crate) fn caller_libraries(body: &[u8]) -> Option<Vec<i32>> {
             .into_iter()
             .collect(),
     )
+}
+pub(crate) fn album_library(row: &Obj, library: &str) -> Option<bool> {
+    check_libraries(row, library).ok()?;
+    Some(has_library_evidence(row))
+}
+pub(crate) fn caller_has_single_library(body: &[u8], library: &str) -> Option<()> {
+    let root = decode(body)?;
+    if root.get("status")?.string()? != "ok" || root.contains_key("error") {
+        return None;
+    }
+    check_libraries(&root, library).ok()?;
+    let scope = directories(&root, &[], true).ok()?;
+    (scope.allowed.len() == 1 && scope.allowed.first()?.to_string() == library).then_some(())
 }
 fn name(k: Kind) -> &'static str {
     match k {

@@ -713,7 +713,10 @@ fn mbids_and_libraries_are_hard_boundaries() {
         .is_empty());
 }
 fn discs() -> AlbumIndex {
-    let rows = [
+    discs_with_other(false)
+}
+fn discs_with_other(other: bool) -> AlbumIndex {
+    let mut rows = vec![
         member(Kind::Album, "main", "Box [Disc 2]"),
         member(Kind::Album, "part", "Box (CD 1)"),
     ];
@@ -730,6 +733,20 @@ fn discs() -> AlbumIndex {
         1,
         &json!({"albumArtist":"Band","songCount":3,"duration":180}),
     );
+    if other {
+        rows.extend([
+            member(Kind::Album, "other-main", "Harbor [Disc 2]"),
+            member(Kind::Album, "other-part", "Harbor (CD 1)"),
+        ]);
+        for id in ["other-main", "other-part"] {
+            hints.observe(
+                id,
+                "1",
+                1,
+                &json!({"albumArtist":"Harbor Band","songCount":2,"duration":120,"coverArt":if id == "other-main" {"art-other"} else {""}}),
+            );
+        }
+    }
     Builder::new(&rows, &hints).finish()
 }
 #[test]
@@ -848,6 +865,108 @@ impl Drop for Mock {
         self.task.abort()
     }
 }
+fn artist_fixture(path: &str, id: &str, case: &str, json: bool) -> Option<String> {
+    let (key, body) = match path {
+        "/rest/getArtist" => {
+            let mut part = json!({"id":"part","name":"Original part","songCount":3,"duration":180,"libraryId":1});
+            let mut main = json!({"id":"main","name":"Original main","songCount":2,"duration":120,"musicFolderId":1});
+            let unrelated = json!({"id":"solo","name":"Unrelated"});
+            let mut duplicate = None;
+            match case {
+                "alias-match" | "alias-conflict" => {
+                    part.as_object_mut().unwrap().remove("libraryId");
+                    part["library_id"] = json!(if case == "alias-match" { 1 } else { 2 });
+                }
+                "nested-conflict" => part["relation"] = json!({"album":{"libraryId":2}}),
+                "visible-track-conflict" => part["song"] = json!([{"id":"track","library_id":2}]),
+                "ambiguous" => part["relation"] = json!({"library_ids":[{"id":1},{"id":2}]}),
+                "missing"
+                | "missing-live-multi"
+                | "missing-live-ambiguous"
+                | "missing-other-row" => {
+                    part.as_object_mut().unwrap().remove("libraryId");
+                    part["song"] = json!([{"id":"track","libraryId":1}]);
+                }
+                "duplicate" | "duplicate-cross-library" | "duplicate-other-group" => {
+                    let mut first = part.clone();
+                    first["name"] = json!("First occurrence");
+                    first["songCount"] = json!(9);
+                    first["duration"] = json!(900);
+                    if case == "duplicate-cross-library" {
+                        first["libraryId"] = json!(2);
+                    }
+                    duplicate = Some(first);
+                }
+                "mbid-visible" | "mbid-absent" | "mbid-match" => {
+                    part["mbzAlbumId"] = json!(" release-a ");
+                    main["albumMbid"] = json!(if case == "mbid-match" {
+                        "RELEASE-A"
+                    } else {
+                        "release-b"
+                    });
+                }
+                _ => (),
+            }
+            let mut rows = Vec::new();
+            rows.extend(duplicate);
+            if case == "duplicate-other-group" {
+                rows.push(json!({"id":"other-part","name":"Harbor (CD 1)","libraryId":1}));
+            }
+            rows.push(if case == "missing-other-row" {
+                json!({"id":"solo","libraryId":2})
+            } else {
+                unrelated
+            });
+            rows.push(part);
+            if !matches!(
+                case,
+                "mbid-absent" | "fetched-track-conflict" | "fetched-missing"
+            ) {
+                rows.push(main);
+            }
+            if case == "duplicate-other-group" {
+                rows.push(json!({"id":"other-main","name":"Harbor [Disc 2]","libraryId":1}));
+            }
+            (
+                "artist",
+                json!({"id":id,"albumCount":rows.len(),"album":rows}),
+            )
+        }
+        "/rest/getAlbum" => {
+            let mut album = json!({"id":id,"name":"Live detail","library_id":1,"song":[{"id":format!("song-{id}"),"title":"Live track"}]});
+            match case {
+                "mbid-absent" | "mbid-visible" => {
+                    album["musicBrainzId"] = json!(if id == "main" {
+                        "release-b"
+                    } else {
+                        "release-a"
+                    });
+                }
+                "fetched-track-conflict" => album["song"][0]["relation"] = json!({"library_id":2}),
+                "fetched-missing" => {
+                    album.as_object_mut().unwrap().remove("library_id");
+                }
+                _ => (),
+            }
+            ("album", album)
+        }
+        "/rest/getMusicFolders" => {
+            let mut folders = json!({"musicFolder":[{"id":1}]});
+            if case == "missing-live-multi" {
+                folders["musicFolder"] = json!([{"id":1},{"id":2}]);
+            }
+            if case == "missing-live-ambiguous" {
+                folders["libraryIds"] = json!([{"id":1},{"id":2}]);
+            }
+            ("musicFolders", folders)
+        }
+        _ => return None,
+    };
+    let tree = crate::subsonic::codec::json_tree(
+        json!({"status":"ok",(key):body}).to_string().as_bytes(),
+    )?;
+    Some(crate::subsonic::codec::encode(tree.object()?.clone(), json))
+}
 async fn origin(req: Request) -> Response {
     if req.headers().contains_key("x-sonara-internal-token") {
         return StatusCode::BAD_REQUEST.into_response();
@@ -897,18 +1016,26 @@ async fn origin(req: Request) -> Response {
     if q.get("u").map(String::as_str) != Some("web") {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if let Some(case) = q
+        .get("c")
+        .and_then(|value| value.strip_prefix("artist-test-"))
+    {
+        if let Some(body) = artist_fixture(&path, id, case, !xml) {
+            return body.into_response();
+        }
+    }
     if path == "/rest/getArtist" {
         if id == "failed" {
             return r#" {"subsonic-response":{"status":"failed","error":{"code":50}}} "#
                 .into_response();
         }
         let mut albums = vec![
-            json!({"id":"part","artistId":"guest","coverArt":"small","songCount":3,"duration":180}),
+            json!({"id":"part","artistId":"guest","coverArt":"small","songCount":3,"duration":180,"libraryId":1}),
         ];
         match id {
             "band" => albums.extend([
                 json!({"id":"solo","name":"unrelated"}),
-                json!({"id":"main","artistId":"band","coverArt":"primary"}),
+                json!({"id":"main","artistId":"band","coverArt":"primary","libraryId":1}),
             ]),
             "empty" => albums.clear(),
             "moved" => albums[0]["libraryId"] = json!(2),
@@ -951,7 +1078,7 @@ async fn origin(req: Request) -> Response {
     };
     if xml {
         let body = if key == "album" {
-            let mut s = format!(r#"<album id="{id}" name="Box">"#);
+            let mut s = format!(r#"<album id="{id}" name="Box" libraryId="1">"#);
             for row in tracks.as_array().unwrap() {
                 s.push_str(&format!(
                     r#"<song id={} title={} artist="{}" duration="{}" track="{}"/>"#,
@@ -972,7 +1099,7 @@ async fn origin(req: Request) -> Response {
         .into_response();
     }
     let data = if key == "album" {
-        json!({"id":id,"year":2001,"artistId":"band","song":tracks,"musicBrainzId":if q.contains_key("distinct"){id}else{""}})
+        json!({"id":id,"year":2001,"artistId":"band","libraryId":1,"song":tracks,"musicBrainzId":if q.contains_key("distinct"){id}else{""}})
     } else {
         json!({"album":rows})
     };
@@ -1083,7 +1210,8 @@ async fn artist_folds_at_first_rank_with_primary_fields_and_exact_count() {
             artist["album"][0],
             json!({
                 "id":"main", "name":"Box", "artist":"Band", "artistId":"band",
-                "songCount":5, "duration":300, "coverArt":"art-main", "sonaraMergedCount":2
+                "songCount":5, "duration":300, "coverArt":"art-main", "sonaraMergedCount":2,
+                "libraryId":1
             })
         );
         assert_eq!(artist["album"][1], json!({"id":"solo","name":"unrelated"}));
@@ -1144,6 +1272,152 @@ async fn artist_guest_requires_live_authorization_for_absent_members() {
         assert_eq!(album["duration"], 180);
         let xml = mock.get(&format!("{url}xml")).await;
         assert!(xml.contains(r#"songCount="3""#) && !xml.contains("main"));
+    }
+}
+
+async fn assert_artist_passthrough(mock: &Mock, case: &str, json: bool, calls: usize) {
+    let format = if json { "json" } else { "xml" };
+    let before = mock.calls.load(Ordering::SeqCst);
+    let body = mock
+        .get(&format!(
+            "/rest/getArtist.view?u=web&id=band&f={format}&c=artist-test-{case}&musicFolderId=1"
+        ))
+        .await;
+    assert_eq!(
+        body,
+        artist_fixture("/rest/getArtist", "band", case, json).unwrap(),
+        "{case} ({format})"
+    );
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst) - before,
+        calls,
+        "{case} ({format})"
+    );
+}
+
+#[tokio::test]
+async fn artist_rejects_recursive_library_conflict_and_unproven_scope() {
+    let mock = Mock::new(false, None).await;
+    let single = Mock::with_control(
+        false,
+        None,
+        Active(Arc::new(discs().with_single_library(Some("1".into())))),
+    )
+    .await;
+    for json in [true, false] {
+        for (case, calls) in [
+            ("alias-conflict", 1),
+            ("nested-conflict", 1),
+            ("visible-track-conflict", 1),
+            ("ambiguous", 1),
+            ("fetched-track-conflict", 2),
+            ("fetched-missing", 2),
+            ("missing", 1),
+        ] {
+            assert_artist_passthrough(&mock, case, json, calls).await;
+        }
+        for (case, calls) in [
+            ("missing-live-multi", 2),
+            ("missing-live-ambiguous", 2),
+            ("missing-other-row", 1),
+        ] {
+            assert_artist_passthrough(&single, case, json, calls).await;
+        }
+        let format = if json { "json" } else { "xml" };
+        let before = single.calls.load(Ordering::SeqCst);
+        let (code, body) = single
+            .call(
+                Request::post("/rest/getArtist.view?musicFolderId=1")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "u=web&id=band&f={format}&c=artist-test-missing"
+                    )))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        assert!(
+            !body.contains("Original part") && body.contains("art-main"),
+            "{body}"
+        );
+        assert_eq!(single.calls.load(Ordering::SeqCst) - before, 2);
+        let body = mock
+            .get(&format!(
+                "/rest/getArtist?u=web&id=band&f={format}&c=artist-test-alias-match"
+            ))
+            .await;
+        assert!(
+            !body.contains("Original part") && body.contains("art-main"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn artist_preserves_all_duplicate_members_in_original_order() {
+    use crate::subsonic::codec::{array, decode};
+
+    let mock = Mock::new(false, None).await;
+    let mixed = Mock::with_control(false, None, Active(Arc::new(discs_with_other(true)))).await;
+    let preserved = |body: &str| {
+        let root = decode(body.as_bytes()).unwrap();
+        array(root["artist"].object().unwrap(), "album")
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                !row.object().unwrap()["id"]
+                    .text()
+                    .is_some_and(|id| id.starts_with("other-"))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for json in [true, false] {
+        for case in ["duplicate", "duplicate-cross-library"] {
+            assert_artist_passthrough(&mock, case, json, 1).await;
+        }
+        let format = if json { "json" } else { "xml" };
+        let body = mixed
+            .get(&format!(
+                "/rest/getArtist?u=web&id=band&f={format}&c=artist-test-duplicate-other-group"
+            ))
+            .await;
+        let original =
+            artist_fixture("/rest/getArtist", "band", "duplicate-other-group", json).unwrap();
+        assert!(
+            body.contains("art-other") && !body.contains("other-part"),
+            "{body}"
+        );
+        assert!(preserved(&body) == preserved(&original), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn artist_and_album_detail_reject_live_release_conflicts() {
+    let mock = Mock::new(false, None).await;
+    for json in [true, false] {
+        for (case, calls) in [("mbid-visible", 1), ("mbid-absent", 2)] {
+            assert_artist_passthrough(&mock, case, json, calls).await;
+        }
+        let format = if json { "json" } else { "xml" };
+        let body = mock
+            .get(&format!(
+                "/rest/getAlbum?u=web&id=part&f={format}&c=artist-test-mbid-visible"
+            ))
+            .await;
+        assert_eq!(
+            body,
+            artist_fixture("/rest/getAlbum", "part", "mbid-visible", json).unwrap()
+        );
+        let body = mock
+            .get(&format!(
+                "/rest/getArtist?u=web&id=band&f={format}&c=artist-test-mbid-match"
+            ))
+            .await;
+        assert!(
+            !body.contains("Original part") && body.contains("art-main"),
+            "{body}"
+        );
     }
 }
 

@@ -697,6 +697,7 @@ impl Album {
 pub struct AlbumIndex {
     cursor_epoch: std::sync::atomic::AtomicU64,
     by_id: HashMap<String, Arc<Group>>,
+    single_library: Option<String>,
 }
 pub(crate) struct Group {
     pub representative_id: String,
@@ -710,6 +711,13 @@ pub(crate) struct Group {
     pub total_duration: u64,
 }
 impl AlbumIndex {
+    pub(crate) fn with_single_library(mut self, library: Option<String>) -> Self {
+        self.single_library = library;
+        self
+    }
+    pub(crate) fn single_library(&self) -> Option<&str> {
+        self.single_library.as_deref()
+    }
     pub(crate) fn invalidate_cursors(&self) {
         self.cursor_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

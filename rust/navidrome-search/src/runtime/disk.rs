@@ -131,7 +131,15 @@ impl Disk {
         writer
             .check_cursor(cursor)
             .map_err(|_| journal::Failure::Invalid)?;
-        let albums = Arc::new(albums.finish_with(&upstream.directories));
+        let scope = &checkpoint.proof.scope;
+        let single_library = (scope.libraries.len() == 1
+            && scope.libraries == scope.observed_libraries)
+            .then(|| scope.libraries.first().unwrap().clone());
+        let albums = Arc::new(
+            albums
+                .finish_with(&upstream.directories)
+                .with_single_library(single_library),
+        );
         *self.view.write().unwrap() = Some(View {
             albums,
             kb_source: writer.binding_source(&manifest)?,

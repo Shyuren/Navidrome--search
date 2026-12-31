@@ -106,8 +106,10 @@ impl Verified {
         self.row.values().try_for_each(|v| c.check_projected(v))
     }
 }
+const LIBRARY_KEYS: [&str; 3] = ["musicFolderId", "libraryId", "library_id"];
+
 // Recall already scoped the hit. An ID alone cannot bind a relation in another library.
-fn check_libraries(row: &Obj, library: &str) -> Flow<()> {
+pub(super) fn check_libraries(row: &Obj, library: &str) -> Flow<()> {
     fn nested(value: &V, library: &str) -> Flow<()> {
         match value {
             V::Obj(m) => check_libraries(m, library),
@@ -124,12 +126,15 @@ fn check_libraries(row: &Obj, library: &str) -> Flow<()> {
     ] {
         require(!row.contains_key(k))?
     }
-    for k in ["musicFolderId", "libraryId", "library_id"] {
+    for k in LIBRARY_KEYS {
         if let Some(v) = row.get(k) {
             require(v.text() == Some(library))?
         }
     }
     row.values().try_for_each(|v| nested(v, library))
+}
+pub(super) fn has_library_evidence(row: &Obj) -> bool {
+    LIBRARY_KEYS.iter().any(|key| row.contains_key(*key))
 }
 // Relation IDs may be JSON unsigned integers. Never grant a role from a
 // display name, a boolean, or a floating-point spelling of an ID.
