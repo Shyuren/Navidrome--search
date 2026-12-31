@@ -2499,3 +2499,128 @@ async fn batch_splits_on_count_and_encoded_length_and_restores_plan_order() {
         }
     }
 }
+
+// Synthetic segments only. Never embed the upstream image capability in a fixture.
+fn artist_image() -> String {
+    format!(
+        "https://images.example.org/share/img/eyJ{}.eyJ{}.{}?size=600",
+        "a".repeat(33),
+        "b".repeat(80),
+        "c".repeat(43)
+    )
+}
+
+fn checked_row(caller: &Caller, spec: &Spec, kind: Kind, row: Obj) -> Flow<Verified> {
+    caller.check_row(kind, &row)?;
+    let verified = verify(
+        &Fixture::default(),
+        &stamp(),
+        spec,
+        &candidate(kind, 0),
+        row,
+        true,
+        &mut vec![],
+    )?;
+    verified.check_caller(caller)?;
+    Ok(verified)
+}
+
+#[tokio::test]
+async fn justice_artist_image_is_discarded_before_search3_rendering() {
+    let url = artist_image();
+    assert!(!metadata_text(&url));
+    for json in [true, false] {
+        let mut s = search();
+        s.term = "Justice".into();
+        if !json {
+            s.params[0].1 = "xml".into();
+            s.form = std::mem::take(&mut s.params);
+        }
+        let caller = Caller::new(
+            &s,
+            &Default::default(),
+            Pool::new(Default::default()).unwrap(),
+        );
+        let spec = Spec::parse(&s).unwrap();
+        let payload = if json {
+            serde_json::json!({"subsonic-response":{"status":"ok","artist":{
+                "id":"0","name":"Justice","artistImageUrl":url,
+                "album":[{"name":"†"},{"name":" ＪＵＳＴＩＣＥ / Justice (Disc 1) "}]
+            }}})
+            .to_string()
+        } else {
+            format!(
+                r#"<subsonic-response status="ok"><artist id="0" name="Justice" artistImageUrl="{url}"><album name="†"/></artist></subsonic-response>"#
+            )
+        };
+        let root = decode(payload.as_bytes()).unwrap();
+        let artist = root["artist"].object().unwrap();
+        assert!(!caller.safe_fallback(&root["artist"]));
+        let mut without_image = artist.clone();
+        without_image.remove("artistImageUrl");
+        let baseline = checked_row(&caller, &spec, Artist, without_image)
+            .ok()
+            .unwrap();
+        let verified = checked_row(&caller, &spec, Artist, artist.clone())
+            .ok()
+            .unwrap();
+        assert!(verified.row == baseline.row);
+        let response = render(&spec, &meta_default(), vec![verified]).ok().unwrap();
+        assert_eq!(response.status(), 200);
+        let data = body(response).await;
+        assert!(data.contains("Justice"));
+        assert!(!data.contains("artistImageUrl") && !data.contains("/share/img/"));
+    }
+}
+
+#[test]
+fn artist_image_exception_preserves_raw_checks_and_scope() {
+    let caller = Caller::new(
+        &search(),
+        &Default::default(),
+        Pool::new(Default::default()).unwrap(),
+    );
+    let url = artist_image();
+    let check = |kind, key: &str, value: V| {
+        let mut obj = row(kind, 0);
+        obj.insert(key.into(), value);
+        checked_row(&caller, &spec(), kind, obj)
+    };
+    for (kind, key, value) in [
+        (Song, "artistImageUrl", url.clone()),
+        (Album, "artistImageUrl", url.clone()),
+        (Artist, "sortName", url.clone()),
+        (Artist, "artistImageUrl", url.replace("/img/", "/other/")),
+        (
+            Artist,
+            "artistImageUrl",
+            url.replace("images", "user@images"),
+        ),
+        (Artist, "artistImageUrl", url.replace("eyJ", "eyX")),
+        (Artist, "artistImageUrl", url.replace("?size", "x?size")),
+        (Artist, "artistImageUrl", format!("{url}&extra=1")),
+        (Artist, "artistImageUrl", format!("{url}\u{7f}")),
+        (Artist, "artistImageUrl", "password:fixture".into()),
+    ] {
+        assert!(matches!(
+            check(kind, key, V::Str(value)),
+            Err(Verify(Metric::subsonic_502_verify_text))
+        ));
+    }
+    assert!(matches!(
+        check(
+            Artist,
+            "artistImageUrl",
+            V::Array(vec![V::Str(url.clone())])
+        ),
+        Err(Verify(Metric::subsonic_502_verify_text))
+    ));
+    assert!(matches!(
+        check(
+            Artist,
+            "artistImageUrl",
+            V::Str(url.replace("images", "sentinel"))
+        ),
+        Err(Verify(Metric::subsonic_502_verify_echo))
+    ));
+}

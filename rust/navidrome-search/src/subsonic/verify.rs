@@ -285,6 +285,12 @@ pub(super) fn verify(
         require(clean(&k)).map_err(|_| Verify(Metric::subsonic_502_verify_key))?;
         if !v.metadata() {
             let text = || Verify(Metric::subsonic_502_verify_text);
+            // check_row already checked the raw URL for caller echoes. Discard
+            // this capability here, never in the shared or fallback validator.
+            if kind == Artist && k == "artistImageUrl" && v.string().is_some_and(artist_share_image)
+            {
+                continue;
+            }
             if matches!(k.as_str(), "album" | "albums" | "sortAlbumName") {
                 let a = runtime
                     .approval(stamp, &hit.library, album.as_ref().ok_or_else(text)?)
@@ -320,6 +326,36 @@ pub(super) fn verify(
         unproven_extension,
         accepted,
     })
+}
+// Recognize only Navidrome's signed artist thumbnail shape. No URL is fetched.
+fn artist_share_image(url: &str) -> bool {
+    let Some((host, image)) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|s| s.split_once("/share/img/"))
+    else {
+        return false;
+    };
+    let Some(token) = image.strip_suffix("?size=600") else {
+        return false;
+    };
+    let mut parts = token.split('.');
+    let mut segment = |len, prefix: &str| {
+        parts.next().is_some_and(|part| {
+            part.len() == len
+                && part.starts_with(prefix)
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+    };
+    safe(host)
+        && !host.contains('@')
+        && host.parse::<axum::http::uri::Authority>().is_ok()
+        && segment(36, "eyJ")
+        && segment(83, "eyJ")
+        && segment(43, "")
+        && parts.next().is_none()
 }
 pub(super) fn wire(json: bool, status: u16, bytes: impl Into<axum::body::Bytes>) -> Response {
     let bytes = bytes.into();
