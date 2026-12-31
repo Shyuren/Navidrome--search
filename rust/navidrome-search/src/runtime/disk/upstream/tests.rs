@@ -107,6 +107,22 @@ fn reject_deletion(root: &Temp, source: &mut impl Source) {
     assert_eq!(public[0].key.id, "live");
 }
 
+#[test]
+fn full_counts_stay_pinned_across_pages_and_comparison() {
+    let root = Temp::new();
+    let (mut source, _stop) = upstream(&root, SyncConfig::default(), "http://localhost".into());
+    (&mut source).begin_scan(true);
+    source.pin_total(Kind::Song, 458033).unwrap();
+    source.pin_total(Kind::Album, 20).unwrap();
+    (&mut source).begin_scan(true);
+    source.pin_total(Kind::Song, 458033).unwrap();
+    for total in [458115, 458032] {
+        assert_eq!(source.pin_total(Kind::Song, total), Err(Error::Drift));
+    }
+    (&mut source).begin_scan(false);
+    source.pin_total(Kind::Song, 458115).unwrap();
+}
+
 #[tokio::test]
 async fn api_inventory_rejects_missing_song_library_drift() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

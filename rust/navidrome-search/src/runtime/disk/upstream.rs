@@ -190,6 +190,7 @@ pub(super) struct Upstream {
     manual: BTreeSet<(String, String)>,
     pub diag: Diagnostic,
     full: bool,
+    full_totals: [Option<usize>; 3],
     created: Option<i64>,
     missing: sync::MissingRows,
     known: std::sync::Arc<sync::MissingKeys>,
@@ -238,6 +239,7 @@ impl Upstream {
             manual: Default::default(),
             diag: Default::default(),
             full: false,
+            full_totals: [None; 3],
             created: None,
             missing: Default::default(),
             known: Default::default(),
@@ -426,6 +428,9 @@ impl Upstream {
         if lower.is_none() {
             self.diag.pass += 1;
             self.album_hints.clear();
+            if matched.is_none() {
+                self.full_totals = [None; 3];
+            }
         }
         if let Some(disk) = self.progress.as_ref().and_then(|p| p.upgrade()) {
             let mut a = disk.activity.write().unwrap();
@@ -676,6 +681,15 @@ impl Upstream {
         let scope = self.scope(uuid, generation, None);
         Ok((scope, hash(root["musicFolders"].to_string().as_bytes())))
     }
+    // Pin physical counts before filtering missing rows. A changed count on
+    // the first comparison page already disproves the pair, even if the
+    // entire prefix still matches. Only a new inventory can reset the pins.
+    fn pin_total(&mut self, kind: Kind, total: usize) -> Result<()> {
+        if self.full && *self.full_totals[kind as usize].get_or_insert(total) != total {
+            return Err(Error::Drift);
+        }
+        Ok(())
+    }
     fn page_api(
         &mut self,
         kind: Kind,
@@ -714,6 +728,7 @@ impl Upstream {
             .and_then(|value| value.to_str().ok()?.parse().ok())
             .ok_or(Error::Inventory)?;
         self.diag.total = Some(total);
+        self.pin_total(kind, total)?;
         let rows = body
             .as_array()
             .ok_or(Error::Invalid)?

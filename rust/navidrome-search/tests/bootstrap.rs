@@ -1182,6 +1182,120 @@ async fn m6_sealed_restart_serves_before_increment_and_rejects_tampering() {
 }
 
 #[tokio::test]
+async fn recovered_view_serves_through_inventory_due_song_drift_and_retry() {
+    #[derive(Default)]
+    struct Library {
+        origin: Arc<Origin>,
+        passes: AtomicUsize,
+        second_page: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    let root = Temp::new("inventory-drift");
+    let library = Arc::new(Library::default());
+    let state = library.clone();
+    let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", sock.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move |req: Request| {
+        let state = state.clone();
+        async move {
+            let query = req.uri().query().unwrap_or_default();
+            if req.uri().path() != "/api/song" || !query.contains("_sort=") {
+                return state.origin.clone().respond(req).await;
+            }
+            let start = if query.contains("_start=500") { 500 } else { 0 };
+            let full = query.contains("_sort=created_at&_order=ASC");
+            if full && start == 0 {
+                state.passes.fetch_add(1, Ordering::SeqCst);
+            }
+            let pass = state.passes.load(Ordering::SeqCst);
+            // Cold restore sees a new missing key in the incremental window.
+            // That forces inventory_due without editing the committed files.
+            let changed = state.origin.added.load(Ordering::SeqCst);
+            let total = if !changed {
+                1
+            } else if full && pass == 4 && start == 500 {
+                state.second_page.notify_one();
+                state.release.notified().await;
+                502
+            } else if pass >= 5 {
+                502
+            } else {
+                501
+            };
+            let rows: Vec<_> = (start..total.min(start + 500))
+                .map(|i| {
+                    let (id, title) = if i == 0 {
+                        ("first".to_owned(), "Aurora".to_owned())
+                    } else {
+                        (format!("track{i}"), format!("Track {i}"))
+                    };
+                    let stamp = if i < 2 {
+                        "2026-12-27T10:00:00Z"
+                    } else {
+                        "2026-12-27T09:54:57Z"
+                    };
+                    json!({"id":id,"title":title,"libraryId":1,"updatedAt":stamp,"missing":i==1})
+                })
+                .collect();
+            (
+                [("x-total-count", total.to_string())],
+                Value::Array(rows).to_string(),
+            )
+                .into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(sock, router).await.unwrap() });
+    let edge = Edge::launch(&root, &url, false, false).await;
+    edge.wait("ready", json!(true)).await;
+    let initial = edge.status().await;
+    assert!(initial["generation"].is_string());
+    edge.shutdown().await;
+    library.origin.added.store(true, Ordering::SeqCst);
+    let edge = Edge::launch(&root, &url, false, false).await;
+    timeout(Duration::from_secs(20), library.second_page.notified())
+        .await
+        .unwrap();
+    for attempt in 0..3 {
+        if attempt == 1 {
+            library.release.notify_one();
+            edge.wait("last_poll", json!("failed")).await;
+        }
+        let ready = edge.get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+        let reply = edge.get("/api/song?q=Aurora").await;
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.contains("Aurora"));
+        let status = edge.status().await;
+        for key in ["ready", "active_present", "view_installed"] {
+            assert_eq!(status[key], true, "{status}");
+        }
+        for key in ["generation", "logical_revision", "seq"] {
+            assert_eq!(status[key], initial[key]);
+        }
+        assert_eq!(status["last_publish"], "recovered");
+        assert_eq!(status["scan_mode"], "full");
+        assert_eq!(status["rebuild_reason"], "inventory_due");
+        assert_eq!(status["search_counts"]["outer_503_acquire"], 0);
+        assert_eq!(status["search_counts"]["native_enhanced"], attempt + 1);
+        if attempt > 0 {
+            assert_eq!(status["errors"], 1);
+            assert_eq!(status["last_error_kind"], "drift");
+            assert_eq!(status["last_error_entity"], "song");
+            assert_eq!(status["last_error_pass"], 2);
+            assert_eq!(status["last_error_offset"], 500);
+            assert_eq!(status["last_error_total"], 502);
+        }
+    }
+    edge.wait("last_poll", json!("ok")).await;
+    let retried = edge.status().await;
+    assert_eq!(retried["ready"], true);
+    assert_ne!(retried["generation"], initial["generation"]);
+    assert_eq!(retried["publish_expected_docs"], 501);
+    assert_eq!(library.passes.load(Ordering::SeqCst), 6);
+    edge.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn physical_totals_with_missing_beyond_lookback_preserve_ready_and_detect_changes() {
     #[derive(Default)]
     struct Library {
