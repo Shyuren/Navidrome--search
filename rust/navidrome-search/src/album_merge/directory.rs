@@ -214,6 +214,27 @@ impl Store {
 
     pub(crate) fn install(&mut self, manifest: &Manifest, rows: &[Member]) -> Vec<Vec<String>> {
         let Some(db) = &self.db else { return vec![] };
+        // Version zero may contain artist-root proposals. Recheck only the
+        // cached leaves once, using the same transaction as a normal update.
+        if self.bound
+            && db.is_autocommit()
+            && db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .ok()
+                != Some(1)
+        {
+            if db
+                .execute_batch(
+                    "BEGIN IMMEDIATE; PRAGMA user_version=1;
+                 INSERT OR IGNORE INTO dirty SELECT dir FROM proposals;",
+                )
+                .is_err()
+            {
+                self.disable();
+                return vec![];
+            }
+            self.full = false;
+        }
         if !db.is_autocommit() {
             // A legacy checkpoint may have supplied only an incremental window.
             // Never infer that its directories are complete from partial evidence.
@@ -403,6 +424,7 @@ fn upsert(
 
 fn update(db: &Connection, rows: &[Member], full: bool, manifest: &Manifest) -> Result<()> {
     if full {
+        db.pragma_update(None, "user_version", 1)?;
         db.execute_batch(
             "INSERT INTO dirty SELECT dir FROM songs GROUP BY dir HAVING min(album)<>max(album)",
         )?;

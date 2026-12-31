@@ -1616,6 +1616,42 @@ mod physical {
     }
 
     #[test]
+    fn recovery_rechecks_legacy_artist_roots_and_keeps_valid_compilations() {
+        let mut lib = Library::dated("Justice", &[1, 1, 1]);
+        let title = "THE BEST 2007-2012";
+        lib.add("a", title, title, 1..=4);
+        lib.add("b", title, title, 5..=8);
+        for id in ["a", "b"] {
+            lib.credit(id, "Various Artists");
+        }
+        lib.date(2012);
+        assert!(lib.full().get("a").is_some());
+        lib.store = Store::default();
+        let db = rusqlite::Connection::open(lib.root.join("album-directories-v1.sqlite")).unwrap();
+        db.pragma_update(None, "user_version", 0).unwrap();
+        assert_eq!(
+            db.execute(
+                "INSERT INTO proposals SELECT id,? FROM folders WHERE path='Justice/Justice'",
+                [r#"["p0","p1","p2"]"#],
+            )
+            .unwrap(),
+            1
+        );
+        lib.hints.clear();
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("g1"));
+        let index = lib.index("g1");
+        assert!(index.get("p0").is_none());
+        assert_eq!(index.get("a").unwrap().member_ids, ["a", "b"]);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM proposals", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
     fn mixed_folders_and_shallow_paths_never_qualify() {
         for leaf in [
             "单曲",
