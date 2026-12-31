@@ -4,14 +4,14 @@ use serde_json::{json, Value};
 use std::{os::unix::fs::MetadataExt, path::Path};
 
 #[derive(Debug, PartialEq)]
-struct FileMark {
+pub(super) struct FileMark {
     device: u64,
     inode: u64,
     length: u64,
     seconds: i64,
     nanos: i64,
 }
-fn marker(path: &Path) -> Result<Vec<FileMark>> {
+pub(super) fn marker(path: &Path) -> Result<Vec<FileMark>> {
     ["", "-wal", "-shm"]
         .into_iter()
         .map(|suffix| {
@@ -77,7 +77,7 @@ impl Upstream {
     pub(super) fn read_database(
         &mut self,
         lower: Option<i64>,
-        mut matched: Option<&mut sync::Matches<'_>>,
+        matched: Option<&mut sync::Matches<'_>>,
         probe: bool,
     ) -> Result<Scan> {
         let path = self
@@ -88,8 +88,18 @@ impl Upstream {
             .canonicalize()
             .map_err(|_| Error::Storage)?;
         let mark = marker(&path)?;
-        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(storage)?;
+        self.read_marked_database(&path, &mark, lower, matched, probe)
+    }
+    pub(super) fn read_marked_database(
+        &mut self,
+        path: &Path,
+        mark: &[FileMark],
+        lower: Option<i64>,
+        mut matched: Option<&mut sync::Matches<'_>>,
+        probe: bool,
+    ) -> Result<Scan> {
+        let db =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(storage)?;
         db.busy_timeout(std::time::Duration::ZERO)
             .map_err(storage)?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF")
@@ -100,7 +110,7 @@ impl Upstream {
         };
         let version = scalar("PRAGMA data_version")?;
         let check = || {
-            if marker(&path)? != mark || scalar("PRAGMA data_version")? != version {
+            if marker(path)? != mark || scalar("PRAGMA data_version")? != version {
                 return Err(Error::Drift);
             }
             Ok(())
@@ -143,6 +153,10 @@ impl Upstream {
             Some(path.to_str().ok_or(Error::Invalid)?.into()),
         );
         scope.db_identity = Some((mark[0].device, mark[0].inode));
+        // A known scope change takes precedence over any later WAL drift.
+        if self.expected.as_ref().is_some_and(|s| s != &scope) {
+            return Err(Error::Scope);
+        }
         if probe {
             check()?;
             return Ok(Scan {

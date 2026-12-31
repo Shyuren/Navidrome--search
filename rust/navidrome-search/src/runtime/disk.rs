@@ -252,7 +252,7 @@ impl PollFailure {
         use sync::Error::*;
         match error {
             Drift | Deadline | Inventory | Invalid | Closure | MissingSongArtist
-            | MissingAlbumArtist | CrossLibrary | Limit(_) => Self::Candidate,
+            | MissingAlbumArtist | Limit(_) => Self::Candidate,
             // Revocation, changed scope, isolation failures and uncertain
             // durable state must still withdraw service.
             _ => Self::InvalidActive,

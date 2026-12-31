@@ -12,7 +12,16 @@ impl Api for Pages {
     fn sleep(&mut self, d: Duration) {
         self.now += d
     }
-    fn probe(&mut self, _: Instant) -> Result<(Scope, String)> {
+    fn probe(&mut self, deadline: Instant) -> Result<(Scope, String)> {
+        if self.calls == 2 {
+            match self.fault {
+                "reauth_timeout" => return Err(Error::Deadline),
+                "reauth_drift" => return Err(Error::Drift),
+                "reauth_forbidden" => return Err(Error::Forbidden),
+                "reauth_late" => self.now = deadline,
+                _ => (),
+            }
+        }
         Ok((
             scope(),
             if self.fault == "different" && self.calls > 0 {
@@ -23,8 +32,20 @@ impl Api for Pages {
             .into(),
         ))
     }
-    fn descending(&mut self, k: Kind, start: usize, end: usize, _: Instant) -> Result<Response> {
+    fn descending(
+        &mut self,
+        k: Kind,
+        start: usize,
+        end: usize,
+        deadline: Instant,
+    ) -> Result<Response> {
         self.calls += 1;
+        if self.calls == 2 && self.fault.starts_with("reauth_") {
+            if self.fault == "reauth_wait" {
+                self.now = deadline;
+            }
+            return Err(Error::Unauthorized);
+        }
         match self.fault {
             "expired" | "different" if self.calls == 2 => return Err(Error::Unauthorized),
             "401" => return Err(Error::Unauthorized),
@@ -59,6 +80,27 @@ pub(super) fn pages(fault: &'static str) -> ApiSource<Pages> {
         page_size: 250,
     }
 }
+#[test]
+fn full_scan_401_remains_unauthorized_until_reauthenticated() {
+    for fault in [
+        "reauth_timeout",
+        "reauth_wait",
+        "reauth_drift",
+        "reauth_late",
+    ] {
+        let mut source = pages(fault);
+        assert!(
+            matches!(source.scan(None), Err(Error::Unauthorized)),
+            "{fault}"
+        );
+        assert_eq!(source.api.calls, 2);
+    }
+    assert!(matches!(
+        pages("reauth_forbidden").scan(None),
+        Err(Error::Forbidden)
+    ));
+}
+
 #[test]
 fn api_pages_and_deadline() {
     let mut s = pages("429");

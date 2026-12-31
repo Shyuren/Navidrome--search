@@ -196,11 +196,20 @@ impl<A: Api> ApiSource<A> {
                     let p = match req.page(k, start, size) {
                         Err(Error::Unauthorized) if full && !restarted => {
                             restarted = true;
-                            req.wait()?;
+                            // Until the replacement session is verified, a transient
+                            // failure must not make the original 401 recoverable.
+                            req.wait().map_err(|_| Error::Unauthorized)?;
                             req.api.begin_scan(true);
-                            let (scope, identity) = req.api.probe(deadline)?;
+                            let (scope, identity) =
+                                req.api.probe(deadline).map_err(|e| match e {
+                                    Error::Forbidden | Error::Scope | Error::Isolation(..) => e,
+                                    _ => Error::Unauthorized,
+                                })?;
                             if scope != before || identity != scan {
                                 return Err(Error::Scope);
+                            }
+                            if req.api.now() >= deadline {
+                                return Err(Error::Unauthorized);
                             }
                             continue 'pass;
                         }

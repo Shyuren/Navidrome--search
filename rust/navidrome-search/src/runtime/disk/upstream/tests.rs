@@ -196,6 +196,92 @@ impl Source for ChangingWal {
     }
 }
 
+fn two_library_wal(root: &Temp) -> (Connection, SyncConfig) {
+    let path = root.0.join("media.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE library(id INTEGER PRIMARY KEY);
+         INSERT INTO library VALUES(1),(2);
+         CREATE TABLE property(key,value);
+         INSERT INTO property VALUES('InstanceUUID','fixture'),('IDGeneration','1');
+         CREATE TABLE artist(id TEXT PRIMARY KEY,name,library_id,updated_at);
+         INSERT INTO artist VALUES('local','Local',1,'2026-12-27T10:00:00Z'),
+                                  ('other','Other',2,'2026-12-27T10:00:00Z');
+         CREATE TABLE album(id TEXT PRIMARY KEY,name,library_id,updated_at);
+         CREATE TABLE media_file(id TEXT PRIMARY KEY,title,library_id,updated_at,artist_id);
+         INSERT INTO media_file VALUES('s','Track',1,'2026-12-27T10:00:00Z','local');",
+    )
+    .unwrap();
+    let config = SyncConfig {
+        mode: "db",
+        db: Some(path),
+        interval: Some(Duration::from_millis(100)),
+        ..Default::default()
+    };
+    (db, config)
+}
+
+#[tokio::test]
+async fn cross_library_reference_withdraws_the_installed_view() {
+    let root = Temp::new();
+    let (db, sync) = two_library_wal(&root);
+    let mut config = crate::config::RuntimeConfig {
+        sync,
+        state: Some(root.0.join("state")),
+        ..Default::default()
+    };
+    let pool = Pool::new(config.http.clone()).unwrap();
+    let (stop, watch) = watch::channel(sync::Cancellation::default());
+    let (disk, task) = super::super::start(&mut config, pool, watch, Default::default()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while disk.activity().1 != "ok" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(disk.probe(&disk.control().snapshot()));
+        assert_eq!(disk.diagnostic()["view_installed"], true);
+        db.execute(
+            "UPDATE media_file SET artist_id='other',updated_at='2026-12-27T10:00:01Z'",
+            [],
+        )
+        .unwrap();
+        while disk.diagnostic()["last_error_subcode"] != "closure.cross_library" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!disk.probe(&disk.control().snapshot()));
+        assert_eq!(disk.diagnostic()["view_installed"], false);
+        assert_eq!(disk.activity().2, "unavailable");
+    })
+    .await
+    .unwrap();
+    drop(stop);
+    task.await.unwrap();
+}
+
+#[test]
+fn wal_scope_mismatch_precedes_drift_for_probe_and_scan() {
+    let root = Temp::new();
+    let (db, config) = two_library_wal(&root);
+    let path = config.db.as_ref().unwrap().canonicalize().unwrap();
+    let (mut source, _stop) = upstream(&root, config, "http://127.0.0.1:1".into());
+    let expected = source.read_database(None, None, true).unwrap().before;
+    let mark = wal::marker(&path).unwrap();
+    db.execute("INSERT INTO library VALUES(3)", []).unwrap();
+    assert_ne!(wal::marker(&path).unwrap(), mark);
+    for probe in [true, false] {
+        source.expected = None;
+        assert!(matches!(
+            source.read_marked_database(&path, &mark, None, None, probe),
+            Err(Error::Drift)
+        ));
+        source.expected = Some(expected.clone());
+        assert!(matches!(
+            source.read_marked_database(&path, &mark, None, None, probe),
+            Err(Error::Scope)
+        ));
+    }
+}
+
 #[test]
 fn wal_inventory_rejects_missing_song_library_and_raw_attribute_drift() {
     for change in [
