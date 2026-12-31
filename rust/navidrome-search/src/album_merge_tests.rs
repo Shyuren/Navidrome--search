@@ -865,11 +865,31 @@ impl Drop for Mock {
         self.task.abort()
     }
 }
+fn release_aliases(album: &mut Value, case: &str) {
+    let main = album["id"] == "main";
+    match case {
+        "mbid-pair-visible" | "mbid-pair-absent" => {
+            album["mbzAlbumId"] = json!("release-a");
+            album["musicBrainzId"] = json!(if main { "release-b" } else { "release-a" });
+        }
+        "mbid-self-visible" if main => {
+            album["mbid"] = json!("release-a");
+            album["albumMbid"] = json!("release-b");
+        }
+        "mbid-self-absent" if main => {
+            album["mbz_album_id"] = json!("release-a");
+            album["album_mbid"] = json!("release-b");
+        }
+        _ => (),
+    }
+}
 fn artist_fixture(path: &str, id: &str, case: &str, json: bool) -> Option<String> {
     let (key, body) = match path {
         "/rest/getArtist" => {
             let mut part = json!({"id":"part","name":"Original part","songCount":3,"duration":180,"libraryId":1});
             let mut main = json!({"id":"main","name":"Original main","songCount":2,"duration":120,"musicFolderId":1});
+            release_aliases(&mut part, case);
+            release_aliases(&mut main, case);
             let unrelated = json!({"id":"solo","name":"Unrelated"});
             let mut duplicate = None;
             match case {
@@ -899,6 +919,10 @@ fn artist_fixture(path: &str, id: &str, case: &str, json: bool) -> Option<String
                 }
                 "mbid-visible" | "mbid-absent" | "mbid-match" => {
                     part["mbzAlbumId"] = json!(" release-a ");
+                    if case == "mbid-match" {
+                        part["musicBrainzId"] = json!("RELEASE-A");
+                        part["mbid"] = json!("  ");
+                    }
                     main["albumMbid"] = json!(if case == "mbid-match" {
                         "RELEASE-A"
                     } else {
@@ -920,7 +944,11 @@ fn artist_fixture(path: &str, id: &str, case: &str, json: bool) -> Option<String
             rows.push(part);
             if !matches!(
                 case,
-                "mbid-absent" | "fetched-track-conflict" | "fetched-missing"
+                "mbid-absent"
+                    | "mbid-pair-absent"
+                    | "mbid-self-absent"
+                    | "fetched-track-conflict"
+                    | "fetched-missing"
             ) {
                 rows.push(main);
             }
@@ -934,6 +962,7 @@ fn artist_fixture(path: &str, id: &str, case: &str, json: bool) -> Option<String
         }
         "/rest/getAlbum" => {
             let mut album = json!({"id":id,"name":"Live detail","library_id":1,"song":[{"id":format!("song-{id}"),"title":"Live track"}]});
+            release_aliases(&mut album, case);
             match case {
                 "mbid-absent" | "mbid-visible" => {
                     album["musicBrainzId"] = json!(if id == "main" {
@@ -1389,6 +1418,30 @@ async fn artist_preserves_all_duplicate_members_in_original_order() {
             "{body}"
         );
         assert!(preserved(&body) == preserved(&original), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn artist_checks_all_visible_and_live_release_aliases() {
+    let mock = Mock::new(false, None).await;
+    for json in [true, false] {
+        for case in ["mbid-pair-visible", "mbid-self-visible"] {
+            assert_artist_passthrough(&mock, case, json, 1).await;
+        }
+        let format = if json { "json" } else { "xml" };
+        for case in ["mbid-pair-absent", "mbid-self-absent"] {
+            let body = mock
+                .get(&format!(
+                    "/rest/getAlbum?u=web&id=part&f={format}&c=artist-test-{case}&musicFolderId=1"
+                ))
+                .await;
+            assert_eq!(
+                body,
+                artist_fixture("/rest/getAlbum", "part", case, json).unwrap(),
+                "{case} ({format})"
+            );
+            assert_artist_passthrough(&mock, case, json, 2).await;
+        }
     }
 }
 

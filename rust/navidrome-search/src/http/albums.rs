@@ -532,21 +532,23 @@ fn tracks(mut rows: Vec<Obj>) -> (Vec<V>, u64) {
     (songs, total.round() as u64)
 }
 fn consistent_release_mbid(first: &mut Option<String>, album: &Obj) -> bool {
-    let Some(id) = ["mbzAlbumId", "musicBrainzId", "mbid", "albumMbid"]
-        .iter()
-        .find_map(|key| {
-            album
-                .get(*key)?
-                .string()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-        })
-    else {
-        return true;
-    };
-    first
-        .get_or_insert_with(|| id.to_owned())
-        .eq_ignore_ascii_case(id)
+    [
+        "mbzAlbumId",
+        "musicBrainzId",
+        "mbid",
+        "albumMbid",
+        "mbz_album_id",
+        "album_mbid",
+    ]
+    .into_iter()
+    .filter_map(|key| album.get(key)?.string())
+    .map(str::trim)
+    .filter(|id| !id.is_empty())
+    .all(|id| {
+        first
+            .get_or_insert_with(|| id.to_owned())
+            .eq_ignore_ascii_case(id)
+    })
 }
 async fn aggregate(fetch: Arc<Fetch>) -> Option<Response> {
     let detail = &fetch.detail;
