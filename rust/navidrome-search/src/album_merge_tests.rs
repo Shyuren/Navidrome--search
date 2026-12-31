@@ -1867,6 +1867,96 @@ mod physical {
     }
 
     #[test]
+    fn complete_dated_leaves_take_precedence_without_bridging_namesakes() {
+        let mut lib = Library::new();
+        lib.add("a", "Fighting Man", "Fighting Man", 1..=6);
+        lib.add("b", "Piece", "Fighting Man", 7..=7);
+        lib.add("c", "THE BEST", "THE BEST", 1..=4);
+        lib.add("d", "Fighting Man", "THE BEST", 5..=5);
+        lib.add("e", "Piece", "Elsewhere", 1..=1);
+        lib.date(2017);
+        let index = lib.full();
+        assert_eq!(index.get("a").unwrap().member_ids, ["a", "b"]);
+        assert_eq!(index.get("d").unwrap().member_ids, ["c", "d"]);
+        assert!(index.get("e").is_none());
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("g1"));
+        lib.hints.clear();
+        assert_eq!(lib.index("g1").get("b").unwrap().member_ids, ["a", "b"]);
+        lib.add("outside", "Other", "Outside", 1..=1);
+        lib.doc("outside-1").edges[0].to.id = "b".into();
+        lib.full();
+        assert!(!lib
+            .store
+            .install(&manifest("g1"), &lib.rows)
+            .iter()
+            .flatten()
+            .any(|id| id == "b"));
+    }
+
+    #[test]
+    fn native_disc_numbers_are_distinct_but_repeated_positions_are_rejected() {
+        let mut lib = Library::dated("自定义", &[9, 9]);
+        for n in 10..=18 {
+            let row = lib.facts.get_mut(&format!("p1-{n}")).unwrap();
+            row["discNumber"] = json!(1);
+            row["trackNumber"] = json!(n - 9);
+            row["year"] = json!(2009);
+        }
+        assert_eq!(lib.full().get("p0").unwrap().total_songs, 18);
+        lib.facts.get_mut("p1-10").unwrap()["trackNumber"] = json!(2);
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn only_a_matched_main_with_an_internal_gap_can_exceed_visible_count() {
+        let mut lib = Library::dated("Howling!!", &[8, 2, 1]);
+        lib.doc("p0").name = "Howling!!".into();
+        lib.facts.get_mut("p0").unwrap()["songCount"] = json!(9);
+        assert!(lib.full().is_empty());
+        lib.facts.get_mut("p0-6").unwrap()["trackNumber"] = json!(12);
+        assert_eq!(lib.full().get("p0").unwrap().total_songs, 11);
+        lib.facts.get_mut("p1").unwrap()["songCount"] = json!(3);
+        assert!(lib.full().is_empty());
+        lib.facts.get_mut("p1").unwrap()["songCount"] = json!(2);
+        lib.facts.get_mut("p0").unwrap()["songCount"] = json!(10);
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn continuous_mix_can_include_a_tagged_source_but_no_alternate_mix_or_clean() {
+        let name = "NYE 2025 (DJ Mix)";
+        let mut lib = Library::dated(name, &[4, 1, 1]);
+        lib.doc("p0").name = name.into();
+        lib.doc("p1").name = "Source [Explicit]".into();
+        lib.doc("p2").name = "Another (Deluxe Edition)".into();
+        assert_eq!(lib.full().get("p2").unwrap().total_songs, 6);
+        for title in ["Source [Clean]", "NYE 2025 (DJ Mix) [Explicit]"] {
+            lib.doc("p1").name = title.into();
+            assert!(lib.full().is_empty());
+        }
+    }
+
+    #[test]
+    fn gta_deluxe_edition_folds_path_punctuation_without_clean() {
+        let mut lib = Library::dated("GTA VI_ The Album", &[26, 5, 2, 1]);
+        for (i, tag) in [
+            "",
+            " (Deluxe Edition) [Explicit]",
+            " (Explicit)",
+            " (Deluxe Edition)",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lib.doc(&format!("p{i}")).name = format!("GTA VI: The Album{tag}");
+        }
+        assert_eq!(lib.full().get("p1").unwrap().total_songs, 34);
+        lib.doc("p3").name = "GTA VI: The Album (Clean)".into();
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
     fn strong_tracks_cannot_bypass_edition_guards() {
         for title in ["Album (Clean)", "Album [Explicit]", "Album Deluxe"] {
             let mut lib = Library::dated("Album", &[4, 4]);

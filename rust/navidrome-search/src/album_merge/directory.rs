@@ -559,7 +559,6 @@ fn candidate(
             || first != last
             || folder.get_or_insert(first) != &last
             || row.get::<_, bool>(5)?
-            || (hint.count != 0 && hint.count != n as u64)
             || parts.len() == 64
         {
             return Ok(None);
@@ -589,6 +588,7 @@ fn candidate(
                 .trim()
                 .to_ascii_lowercase(),
             songs: n,
+            declared: hint.count,
         });
     }
     if parts.len() < 2 {
@@ -615,7 +615,7 @@ fn candidate(
             || !(1..=65535).contains(&track)
             || !evidence
                 .positions
-                .entry(disc.max(1) as u32)
+                .entry(disc as u32)
                 .or_default()
                 .insert(track as u32)
         {
@@ -646,6 +646,22 @@ fn candidate(
 }
 
 impl Store {
+    // Require all currently visible checkpoint edges to belong to the same
+    // physical member. Return whether this member supplies dated tracks.
+    pub(super) fn validate_member(&self, id: &str, visible: u64) -> Option<bool> {
+        let db = self
+            .db
+            .as_ref()
+            .filter(|_| self.bound.is_some() && visible > 0)?;
+        db.prepare_cached(
+            "SELECT max(year)>0 FROM songs WHERE album=?1
+             HAVING count(*)=?2 AND min(dir)=max(dir)",
+        )
+        .ok()?
+        .query_row(params![id, visible], |r| r.get(0))
+        .ok()
+    }
+
     pub(super) fn collision(&self, group: &Group) -> bool {
         let Some(db) = self.db.as_ref().filter(|_| self.bound.is_some()) else {
             return false;

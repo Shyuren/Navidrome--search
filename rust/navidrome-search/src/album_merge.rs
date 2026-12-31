@@ -376,6 +376,7 @@ struct ReleasePart {
     // None records conflicting nonzero album bounds, Some(0) an unknown year.
     year: Option<u64>,
     songs: usize,
+    declared: u64,
     artist_leaf: bool,
     complete_year: bool,
 }
@@ -488,7 +489,12 @@ fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Op
     }
     // Embedded artwork IDs can be unique per recording. A coherent track
     // sequence and track-weighted credits are independent of those IDs.
-    let dominant = tracks.artists.values().any(|&n| n * 4 >= total * 3);
+    let dominant = tracks.artists.iter().any(|(artist, &n)| {
+        n * 4 >= total * 3
+            && !parts
+                .iter()
+                .any(|p| &p.artist == artist && compilation_credit(&p.credit))
+    });
     if !dominant && !tracks.years.is_empty() {
         let year = *tracks.years.iter().next()?;
         if tracks.years.len() != 1
@@ -512,17 +518,46 @@ fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Op
     {
         return None;
     }
+    let main = &parts[0];
+    // A Native album summary may still include a missing recording. Accept
+    // one internal gap only for the matching main release. Every visible
+    // member is still checked against the bound inventory at installation.
+    for p in &parts {
+        if p.declared != 0
+            && p.declared != p.songs as u64
+            && !(p.id == main.id
+                && title_key(&p.title) == key
+                && dominant
+                && !tracks.years.is_empty()
+                && p.declared == p.songs as u64 + 1
+                && tracks.positions.len() == 1
+                && tracks
+                    .positions
+                    .values()
+                    .any(|t| t.contains(&1) && t.iter().max().copied() == Some(total as u32 + 1)))
+        {
+            return None;
+        }
+    }
     let (root, _) = edition_root(leaf)?;
+    // In a continuous DJ mix, a source single can carry its own edition
+    // suffix. Never exempt Clean, or an alternate edition of the mix itself.
+    let mix = leaf.ends_with("(dj mix)")
+        && main.title == leaf
+        && tracks.years.len() == 1
+        && tracks.covers(total, 100, true);
     let mut edition = false;
     let mut explicit = false;
     let mut same_root = true;
     for p in &parts {
         let (base, tag) = edition_root(&p.title)?;
+        if mix && p.songs == 1 && title_key(base) != key {
+            continue;
+        }
         edition |= base != p.title;
         explicit |= tag;
         same_root &= title_key(base) == title_key(root);
     }
-    let main = &parts[0];
     // No dated tracks, or explicit edition labels: require the original
     // dominant title and complete, consistent album summaries as well.
     if tracks.years.is_empty() || edition || root != leaf {
@@ -929,16 +964,16 @@ impl Builder {
     }
     fn build(self, store: Option<&directory::Store>) -> AlbumIndex {
         let mut proposals = Vec::new();
+        let mut reserved = HashSet::new();
         for ids in self.leaves {
+            let mut dated = false;
             let members: Option<Vec<_>> = ids
                 .iter()
                 .map(|id| {
                     let &(bucket, i) = self.lookup.get(id)?;
                     let album = &self.buckets[bucket].1[i];
-                    if album.songs == 0 || album.fallback.0 != 0 && album.songs != album.fallback.0
-                    {
-                        return None;
-                    }
+                    // Count actual checkpoint edges, not the album summary.
+                    dated |= store?.validate_member(id, album.songs)?;
                     let mut member = album.clone();
                     if member.ms == 0 {
                         member.ms = member.fallback.1;
@@ -947,11 +982,17 @@ impl Builder {
                 })
                 .collect();
             if let Some(members) = members {
+                // Never let title clustering consume a fragment of a proven
+                // release, even if another leaf uses that very same title.
+                if dated {
+                    reserved.extend(ids);
+                }
                 proposals.push(members)
             }
         }
         let mut index = AlbumIndex::default();
         for (title, mut albums) in self.buckets {
+            albums.retain(|a| !reserved.contains(&a.id));
             for a in &mut albums {
                 if a.songs == 0 {
                     a.songs = a.fallback.0;
@@ -977,8 +1018,8 @@ impl Builder {
                 }
             }
         }
-        // Never union overlapping components. A legacy group which reaches
-        // outside this leaf vetoes the entire proposal.
+        // Undated proposals still yield to conflicting legacy groups.
+        // Never union overlapping components.
         for members in proposals {
             if members.iter().all(|a| {
                 index.get(&a.id).is_none_or(|g| {
