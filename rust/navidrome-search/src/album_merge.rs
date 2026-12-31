@@ -450,7 +450,11 @@ impl TrackEvidence {
 }
 
 fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Option<Vec<String>> {
-    if !(2..=64).contains(&parts.len()) || parts.iter().any(|p| disc(&p.title).is_some()) {
+    if !(2..=64).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.artist_leaf || disc(&p.title).is_some())
+    {
         return None;
     }
     for values in [
@@ -493,7 +497,6 @@ fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Op
                     || p.year != main.year
                     || p.artist.is_empty()
                     || !va && p.artist != main.artist
-                    || p.artist_leaf
                     || p.title != "†" && is_generic_title(&p.title)
             })
             || !tracks.covers(total, if edition { 100 } else { 80 }, true)
@@ -740,7 +743,9 @@ impl AlbumIndex {
             } else {
                 let mut artists = HashMap::new();
                 for album in group {
-                    if generic_title && album.aa.is_empty() {
+                    // A compilation credit cannot identify a generic release.
+                    // Valid physical proposals are installed separately.
+                    if generic_title && (album.aa.is_empty() || album.various()) {
                         continue;
                     }
                     artists

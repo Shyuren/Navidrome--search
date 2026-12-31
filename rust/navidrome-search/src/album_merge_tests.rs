@@ -1472,6 +1472,40 @@ mod physical {
     }
 
     #[test]
+    fn generic_compilations_require_a_valid_physical_proposal() {
+        for credit in ["Various Artists", "V.A.", "群星", "オムニバス", "VA"] {
+            assert!(fixture(2, |_| "Greatest Hits".into(), |_| credit.into(), 8).is_empty());
+        }
+        let mut split = Library::new();
+        split.add("a", "Greatest Hits", "One/Greatest Hits", 1..=4);
+        split.add("b", "Greatest Hits", "Two/Greatest Hits", 5..=8);
+        for id in ["a", "b"] {
+            split.credit(id, "Various Artists");
+            assert!(split.doc(id).mbid.is_none());
+        }
+        split.date(2025);
+        assert!(split.full().is_empty());
+
+        for title in ["Greatest Hits", "THE BEST 2007-2012"] {
+            let mut lib = Library::new();
+            lib.add("a", title, title, 1..=4);
+            lib.add("b", title, title, 5..=8);
+            lib.add("c", title, "Elsewhere", 1..=4);
+            for id in ["a", "b", "c"] {
+                lib.credit(id, "Various Artists");
+            }
+            lib.date(2012);
+            let index = lib.full();
+            assert_eq!(index.get("a").unwrap().member_ids, ["a", "b"]);
+            assert_eq!(index.get("b").unwrap().total_songs, 8);
+            assert!(index.get("c").is_none());
+            // Even within one leaf, duplicate positions void the proposal.
+            lib.facts.get_mut("b-5").unwrap()["trackNumber"] = json!(1);
+            assert!(lib.full().is_empty());
+        }
+    }
+
+    #[test]
     fn best_titles_stay_local_to_their_physical_leaf() {
         for leaf in ["Best", "Best Album", "精选", "Greatest Hits"] {
             let mut lib = Library::new();
@@ -1564,6 +1598,21 @@ mod physical {
             row["trackNumber"] = json!(1);
         }
         assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn artist_root_vetoes_same_year_cover_and_contiguous_tracks() {
+        let mut lib = Library::dated("Justice", &[1, 1, 1, 1]);
+        for row in lib.facts.values_mut().filter(|r| r.get("path").is_some()) {
+            row["path"] = json!(format!("France/Justice/{}.flac", row["trackNumber"]));
+            row["discNumber"] = json!(1);
+        }
+        assert!(lib.full().is_empty());
+        for row in lib.facts.values_mut().filter(|r| r.get("path").is_some()) {
+            row["path"] = json!(format!("France/Justice/Cross/{}.flac", row["trackNumber"]));
+        }
+        let index = lib.full();
+        assert_eq!(index.get("p0").unwrap().member_ids.len(), 4);
     }
 
     #[test]
