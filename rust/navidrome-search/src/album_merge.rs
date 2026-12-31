@@ -551,7 +551,10 @@ fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Op
     let mut same_root = true;
     for p in &parts {
         let (base, tag) = edition_root(&p.title)?;
-        if mix && p.songs == 1 && title_key(base) != key {
+        if mix && base != p.title {
+            if p.songs != 1 || title_key(base) == key {
+                return None;
+            }
             continue;
         }
         edition |= base != p.title;
