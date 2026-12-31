@@ -16,7 +16,7 @@ use std::{
 
 // This versions only derived proposals. The input binding remains the digest
 // of the verified checkpoint manifest across rule-only upgrades.
-const PROPOSAL_VERSION: i32 = 2;
+const PROPOSAL_VERSION: i32 = 3;
 
 const SCHEMA: &str = "
 PRAGMA trusted_schema=OFF;
@@ -76,6 +76,9 @@ fn open(root: &Path) -> Option<Connection> {
         )
         .ok()?;
     }
+    // Legacy projections only gain songs.artist in the migration above.
+    db.execute_batch("CREATE INDEX IF NOT EXISTS by_song_artist ON songs(artist,dir)")
+        .ok()?;
     Some(db)
 }
 
@@ -322,6 +325,8 @@ fn upsert(
                 "INSERT OR IGNORE INTO changed SELECT id FROM albums WHERE artist=?",
             )?
             .execute([id])?;
+            db.prepare_cached("INSERT OR IGNORE INTO dirty SELECT dir FROM songs WHERE artist=?")?
+                .execute([id])?;
         }
         return Ok(changed);
     }

@@ -1570,29 +1570,52 @@ mod physical {
         }
     }
 
+    fn cross_year_with_track_artist(id: &str, name: Option<&str>) -> Library {
+        let mut lib = Library::dated("Best Album", &[3, 1]);
+        lib.credit("p1", "Other");
+        if let Some(name) = name {
+            lib.rows.push(member(Kind::Artist, id, name));
+            lib.facts.insert(id.into(), json!({}));
+        }
+        for n in 1..=3 {
+            lib.doc(&format!("p0-{n}")).edges.push(Edge {
+                to: Key {
+                    kind: Kind::Artist,
+                    id: id.into(),
+                },
+                role: EdgeRole::AlbumArtist,
+                relation: id.into(),
+            });
+        }
+        lib.facts.get_mut("p1-4").unwrap()["year"] = json!(1999);
+        lib
+    }
+
     #[test]
     fn track_only_compilation_identity_cannot_exempt_conflicting_years() {
         for (id, name) in [("V.A", None), ("artist-42", Some("Various"))] {
-            let mut lib = Library::dated("Best Album", &[3, 1]);
-            lib.credit("p1", "Other");
-            if let Some(name) = name {
-                lib.rows.push(member(Kind::Artist, id, name));
-            }
-            for n in 1..=3 {
-                lib.doc(&format!("p0-{n}")).edges.push(Edge {
-                    to: Key {
-                        kind: Kind::Artist,
-                        id: id.into(),
-                    },
-                    role: EdgeRole::AlbumArtist,
-                    relation: id.into(),
-                });
-            }
-            lib.facts.get_mut("p1-4").unwrap()["year"] = json!(1999);
+            let mut lib = cross_year_with_track_artist(id, name);
             assert!(lib.full().is_empty(), "{id}");
             lib.date(2025);
             assert_eq!(lib.full().get("p0").unwrap().total_songs, 4);
         }
+    }
+
+    #[test]
+    fn track_only_artist_rename_revokes_cross_year_proposal_incrementally() {
+        let mut lib = cross_year_with_track_artist("artist-42", Some("The Band"));
+        assert_eq!(lib.full().get("p0").unwrap().member_ids, ["p0", "p1"]);
+
+        lib.doc("artist-42").name = "VA".into();
+        lib.store.begin(false, false);
+        lib.feed("artist-42");
+        assert!(lib.store.pending());
+        assert!(lib.index("g2").is_empty());
+
+        lib.doc("artist-42").name = "The Band".into();
+        lib.store.begin(false, false);
+        lib.feed("artist-42");
+        assert_eq!(lib.index("g3").get("p0").unwrap().total_songs, 4);
     }
 
     #[test]
@@ -1728,7 +1751,7 @@ mod physical {
         assert_eq!(version(), 1);
         lib.store.recover(&manifest("g1"));
         let view = lib.index("g1");
-        assert_eq!(version(), 2);
+        assert_eq!(version(), 3);
         assert_eq!(view.get("p0").unwrap().representative_id, "p2");
         assert!(!lib.store.pending());
         lib.store.begin(false, false);
@@ -1738,6 +1761,41 @@ mod physical {
         lib.store = Store::new(&lib.root);
         lib.store.recover(&manifest("g2"));
         assert!(lib.index("g2").is_empty());
+    }
+
+    #[test]
+    fn v2_recovery_rebuilds_both_stale_and_missing_proposals_locally() {
+        let mut lib = cross_year_with_track_artist("artist-42", Some("Various Artists"));
+        lib.add("a", "First", "Encore", 1..=1);
+        lib.add("b", "Second", "Encore", 2..=2);
+        for id in ["a-1", "b-2"] {
+            lib.facts.get_mut(id).unwrap()["year"] = json!(2025);
+        }
+        assert_eq!(lib.full().get("a").unwrap().member_ids, ["a", "b"]);
+        lib.store = Store::default();
+        lib.hints.clear();
+        let db = rusqlite::Connection::open(lib.root.join("album-directories-v1.sqlite")).unwrap();
+        db.execute_batch("PRAGMA user_version=2; DELETE FROM proposals;")
+            .unwrap();
+        assert_eq!(
+            db.execute(
+                "INSERT INTO proposals SELECT id,? FROM folders WHERE path='Justice/Best Album'",
+                [r#"["p0","p1"]"#],
+            )
+            .unwrap(),
+            1
+        );
+
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("g1"));
+        let view = lib.index("g1");
+        assert!(view.get("p0").is_none());
+        assert_eq!(view.get("a").unwrap().member_ids, ["a", "b"]);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            3
+        );
     }
 
     #[test]
