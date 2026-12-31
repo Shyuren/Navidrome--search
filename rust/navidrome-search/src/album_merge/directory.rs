@@ -512,8 +512,8 @@ fn candidate(
         return Ok(None);
     }
     let mut query = db.prepare_cached(
-        "SELECT s.album,count(*), min(s.folder), max(s.folder), min(nullif(s.image,0)),max(s.image),
-        a.year, a.image, EXISTS(SELECT 1 FROM songs t WHERE t.album=s.album AND t.dir<>?1), a.hint
+        "SELECT s.album,count(*), min(s.folder), max(s.folder), a.year,
+        EXISTS(SELECT 1 FROM songs t WHERE t.album=s.album AND t.dir<>?1), a.hint
         FROM songs s LEFT JOIN albums a ON a.id=s.album WHERE s.dir=?1 GROUP BY s.album LIMIT 65",
     )?;
     let mut albums = query.query([dir])?;
@@ -524,7 +524,7 @@ fn candidate(
         let Some((doc, updated)) = visible(rows, "album", &id, lib) else {
             return Ok(None);
         };
-        let Some(raw) = row.get::<_, Option<String>>(9)? else {
+        let Some(raw) = row.get::<_, Option<String>>(6)? else {
             return Ok(None);
         };
         let hint: Hint = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -537,16 +537,12 @@ fn candidate(
         if first.is_empty()
             || first != last
             || folder.get_or_insert(first) != &last
-            || row.get::<_, bool>(8)?
+            || row.get::<_, bool>(5)?
             || (hint.count != 0 && hint.count != n as u64)
             || parts.len() == 64
         {
             return Ok(None);
         }
-        let Some(year) = row.get::<_, Option<u64>>(6)? else {
-            return Ok(None);
-        };
-        let (lo, hi, cover): (Option<i64>, i64, i64) = (row.get(4)?, row.get(5)?, row.get(7)?);
         let artist = artist_id(doc);
         let credit = visible(rows, "artist", artist, lib).map_or("", |(d, _)| d.name.as_str());
         if credit.is_empty() && hint.artist.is_empty() {
@@ -563,7 +559,7 @@ fn candidate(
             }),
             artist_leaf: norm(credit) == leaf || norm(&hint.artist) == leaf,
             complete_year: hint.complete_year,
-            year,
+            year: row.get(4)?,
             mbid: hint.mbid.to_ascii_lowercase(),
             group: doc
                 .mbid
@@ -571,8 +567,6 @@ fn candidate(
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase(),
-            image: (lo.unwrap_or_default() == hi && (cover == 0 || hi == 0 || cover == hi))
-                .then_some(cover.max(hi)),
             songs: n,
         });
     }
@@ -608,10 +602,7 @@ fn candidate(
         }
         let year: u64 = row.get(5)?;
         if year != 0 {
-            if evidence.year != 0 && evidence.year != year {
-                return Ok(None);
-            }
-            evidence.year = year;
+            evidence.years.insert(year);
         }
         let mbid: String = row.get(6)?;
         if !mbid.is_empty() {

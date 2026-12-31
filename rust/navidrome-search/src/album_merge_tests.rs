@@ -1536,12 +1536,14 @@ mod physical {
                     "ザ・バンド"
                 },
             );
+            assert!(!lib.full().is_empty());
+            lib.facts.get_mut("p0-1").unwrap()["year"] = json!(1999);
             assert_eq!(!lib.full().is_empty(), b <= 2);
         }
         let mut lib = Library::dated("Best Album", &[4, 3, 3]);
         lib.credit("p1", "Second");
         lib.credit("p2", "Third");
-        assert!(lib.full().is_empty());
+        assert_eq!(lib.full().get("p1").unwrap().total_songs, 10);
         lib.credit("p0", "Various Artists");
         assert_eq!(lib.full().get("p1").unwrap().total_songs, 10);
     }
@@ -1549,6 +1551,7 @@ mod physical {
     #[test]
     fn song_artist_overrides_album_summary_on_incremental_scan() {
         let mut lib = Library::dated("Album", &[4, 4]);
+        lib.facts.get_mut("p0-1").unwrap()["year"] = json!(1999);
         assert_eq!(lib.full().get("p1").unwrap().representative_id, "p0");
         for i in 1..=3 {
             let id = format!("p0-{i}");
@@ -1590,7 +1593,12 @@ mod physical {
             lib.facts.get_mut("p2-3").unwrap()["trackNumber"] = json!(last);
             assert_eq!(!lib.full().is_empty(), ok);
         }
-        assert!(Library::dated("Best", &[1, 1]).full().is_empty());
+        let mut pair = Library::dated("Best", &[1, 1]);
+        assert_eq!(pair.full().get("p0").unwrap().total_songs, 2);
+        for invalid in [0, 1, 3] {
+            pair.facts.get_mut("p1-2").unwrap()["trackNumber"] = json!(invalid);
+            assert!(pair.full().is_empty());
+        }
         let mut lib = Library::dated("Best", &[1, 1, 1]);
         for n in 1..=3 {
             let row = lib.facts.get_mut(&format!("p{}-{n}", n - 1)).unwrap();
@@ -1687,19 +1695,65 @@ mod physical {
     }
 
     #[test]
-    fn missing_art_never_masks_a_conflicting_cover() {
-        let mut lib = Library::dated("Best", &[2, 1, 1, 1, 1]);
-        for id in ["p4", "p4-6"] {
-            lib.facts.get_mut(id).unwrap()["imageHash"] = Value::Null;
+    fn embedded_or_absent_art_does_not_constrain_a_release() {
+        for (leaf, members, songs, years) in [
+            ("NYE 2025 (DJ Mix)", 18, 30, 1),
+            ("Yuzuiroha 1997-2017", 25, 48, 1),
+            ("Howling!!", 3, 11, 1),
+            ("我們相愛6年", 19, 52, 7),
+            ("All Delicious Collection", 18, 34, 13),
+            ("一百個我", 12, 31, 8),
+            ("爱情万岁", 2, 12, 2),
+            ("自定义", 2, 18, 2),
+        ] {
+            let mut counts = vec![1; members];
+            counts[0] += songs - members as u32;
+            let mut lib = Library::dated(leaf, &counts);
+            for (id, row) in &mut lib.facts {
+                row["imageHash"] = json!(id);
+                if let Some(track) = row["trackNumber"].as_u64() {
+                    row["year"] = json!(2000 + track % years);
+                } else {
+                    row["minYear"] = json!(2000);
+                    row["maxYear"] = json!(2000 + years - 1);
+                }
+            }
+            assert_eq!(lib.full().get("p0").unwrap().member_ids.len(), members);
+            for row in lib.facts.values_mut() {
+                row["imageHash"] = Value::Null;
+            }
+            assert_eq!(lib.full().get("p0").unwrap().total_songs, u64::from(songs));
         }
-        assert!(!lib.full().is_empty());
-        lib.facts.get_mut("p0-1").unwrap()["imageHash"] = json!("other");
-        assert!(lib.full().is_empty());
-        lib.facts.get_mut("p0-1").unwrap()["imageHash"] = json!("cover");
-        for id in ["p3", "p3-5"] {
-            lib.facts.get_mut(id).unwrap()["imageHash"] = Value::Null;
+    }
+
+    #[test]
+    fn many_credits_require_consistent_nonzero_years() {
+        let mut counts = [1; 14];
+        counts[0] = 2;
+        let mut lib = Library::dated("Death Row Summer 2022", &counts);
+        for i in 0..14 {
+            lib.credit(&format!("p{i}"), &format!("Artist {i}"));
         }
+        lib.date(2022);
+        lib.facts.get_mut("p0-1").unwrap()["year"] = json!(0);
+        assert_eq!(lib.full().get("p1").unwrap().member_ids.len(), 14);
+        lib.facts.get_mut("p0-1").unwrap()["year"] = json!(2021);
         assert!(lib.full().is_empty());
+        lib.date(0);
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn a_titled_single_is_distinct_from_a_singles_bin() {
+        let mut lib = Library::dated("Love Parade - Single", &[1, 1]);
+        assert!(lib.full().is_empty());
+        lib.doc("p1").name = "Love Parade - Single".into();
+        assert_eq!(lib.full().get("p0").unwrap().representative_id, "p1");
+        for leaf in ["Single", "Singles", "Artist - Singles", "單曲", "追更"] {
+            let mut lib = Library::dated(leaf, &[1, 1]);
+            lib.doc("p1").name = "Love Parade - Single".into();
+            assert!(lib.full().is_empty());
+        }
     }
 
     #[test]
@@ -1714,6 +1768,7 @@ mod physical {
             ("p1", "songCount", json!(5)),
         ] {
             let mut lib = Library::dated("Best", &[3, 2]);
+            lib.credit("p1", "Other");
             lib.facts.get_mut("p0").unwrap()["mbzAlbumId"] = json!("Release");
             lib.facts.get_mut("p0-1").unwrap()["albumMbid"] = json!("release");
             lib.facts.get_mut("p0-2").unwrap()["year"] = json!(0);
@@ -1907,7 +1962,7 @@ mod physical {
     #[test]
     fn conflicting_evidence_and_track_coverage() {
         for (id, k, v) in [
-            ("b", "imageHash", json!("other")),
+            ("b-7", "folderId", json!("")),
             ("b", "minYear", json!(2024)),
             ("b", "maxYear", json!(0)),
             ("b-7", "trackNumber", json!(0)),
@@ -2025,7 +2080,7 @@ mod physical {
         lib.store.begin(false, false);
         lib.facts.get_mut("a").unwrap()["imageHash"] = json!("different");
         lib.feed("a");
-        assert!(lib.index("g2").is_empty());
+        assert!(lib.index("g2").get("a").is_some());
         lib.facts.get_mut("a").unwrap()["imageHash"] = json!("cover");
         lib.store.begin(false, false);
         lib.feed("a");

@@ -373,8 +373,8 @@ struct ReleasePart {
     credit: String,
     mbid: String,
     group: String,
-    year: u64,
-    image: Option<i64>,
+    // None records conflicting nonzero album bounds, Some(0) an unknown year.
+    year: Option<u64>,
     songs: usize,
     artist_leaf: bool,
     complete_year: bool,
@@ -390,7 +390,7 @@ fn forbidden(leaf: &str) -> bool {
         || [
             "单曲",
             "單曲",
-            "single",
+            "singles",
             "downloads",
             "unknown",
             "追更",
@@ -423,10 +423,16 @@ fn edition_root(title: &str) -> Option<(&str, bool)> {
         .into_iter()
         .find_map(|tag| title.strip_suffix(tag));
     let base = explicit.unwrap_or(title);
-    let root = [" (deluxe)", " [deluxe]", " deluxe"]
-        .into_iter()
-        .find_map(|tag| base.strip_suffix(tag))
-        .unwrap_or(base);
+    let root = [
+        " (deluxe)",
+        " [deluxe]",
+        " deluxe",
+        " (deluxe edition)",
+        " [deluxe edition]",
+    ]
+    .into_iter()
+    .find_map(|tag| base.strip_suffix(tag))
+    .unwrap_or(base);
     (!root.is_empty() && !words(root).any(|w| matches!(w, "clean" | "explicit" | "deluxe")))
         .then_some((root, explicit.is_some()))
 }
@@ -434,7 +440,7 @@ fn edition_root(title: &str) -> Option<(&str, bool)> {
 #[derive(Default)]
 struct TrackEvidence {
     positions: HashMap<u32, HashSet<u32>>,
-    year: u64,
+    years: HashSet<u64>,
     artists: HashMap<String, usize>,
     mbid: String,
 }
@@ -469,6 +475,43 @@ fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Op
             return None;
         }
     }
+    let total = parts.iter().map(|p| p.songs).sum::<usize>();
+    if !tracks.covers(total, 60, false)
+        || !tracks.positions.values().flatten().any(|&n| n >= 2)
+        || total == 2
+            && !tracks
+                .positions
+                .values()
+                .any(|t| t.contains(&1) && t.contains(&2))
+    {
+        return None;
+    }
+    // Embedded artwork IDs can be unique per recording. A coherent track
+    // sequence and track-weighted credits are independent of those IDs.
+    let dominant = tracks.artists.values().any(|&n| n * 4 >= total * 3);
+    if !dominant && !tracks.years.is_empty() {
+        let year = *tracks.years.iter().next()?;
+        if tracks.years.len() != 1
+            || parts
+                .iter()
+                .any(|p| !matches!(p.year, Some(y) if y == 0 || y == year))
+        {
+            return None;
+        }
+    }
+    let key = title_key(leaf);
+    parts.sort_unstable_by(|a, b| b.songs.cmp(&a.songs).then(a.id.cmp(&b.id)));
+    // A named release ending in " - Single" is distinct from a singles bin.
+    // Require a matching titled member, including for artist-prefixed paths.
+    if key.contains("single")
+        && !parts.iter().any(|p| {
+            p.title
+                .strip_suffix(" - single")
+                .is_some_and(|base| !base.is_empty() && key.contains(&title_key(&p.title)))
+        })
+    {
+        return None;
+    }
     let (root, _) = edition_root(leaf)?;
     let mut edition = false;
     let mut explicit = false;
@@ -477,20 +520,17 @@ fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Op
         let (base, tag) = edition_root(&p.title)?;
         edition |= base != p.title;
         explicit |= tag;
-        same_root &= base == root;
+        same_root &= title_key(base) == title_key(root);
     }
-    let total = parts.iter().map(|p| p.songs).sum::<usize>();
-    parts.sort_unstable_by(|a, b| b.songs.cmp(&a.songs).then(a.id.cmp(&b.id)));
     let main = &parts[0];
-    if tracks.year != 0 && parts.iter().any(|p| p.year != 0 && p.year != tracks.year) {
-        return None;
-    }
-    // Album summaries alone cannot establish a common track year. Keep the
-    // conservative rules for such inventories and for explicit editions.
-    if tracks.year == 0 || edition || root != leaf {
+    // No dated tracks, or explicit edition labels: require the original
+    // dominant title and complete, consistent album summaries as well.
+    if tracks.years.is_empty() || edition || root != leaf {
         let va = main.songs >= 4 && compilation_credit(&main.credit) && !explicit;
-        if main.year == 0
-            || main.title != leaf
+        let year = main.year?;
+        if year == 0
+            || tracks.years.iter().any(|&y| y != year)
+            || title_key(&main.title) != key
             || main.songs == parts[1].songs
             || parts.iter().any(|p| {
                 !p.complete_year
@@ -507,41 +547,12 @@ fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Op
             if !same_root || main.songs * 3 < total * 2 {
                 return None;
             }
-        } else if main.songs < 4
-            || main.image? == 0
-            || parts[1..]
-                .iter()
-                .any(|p| p.songs > 3 || p.image != main.image)
-        {
+        } else if main.songs < 4 || parts[1..].iter().any(|p| p.songs > 3) {
             return None;
         }
-    } else {
-        let va = main.songs >= 4 && compilation_credit(&main.credit);
-        if total < 3
-            || !tracks.positions.values().flatten().any(|&n| n >= 2)
-            || !tracks.covers(total, 60, false)
-            || !va && !tracks.artists.values().any(|&n| n * 4 >= total * 3)
-        {
-            return None;
-        }
-        let mut cover = None;
-        let mut known = 0;
-        for p in &parts {
-            let image = p.image?;
-            if image != 0 {
-                if *cover.get_or_insert(image) != image {
-                    return None;
-                }
-                known += 1;
-            }
-        }
-        if known * 5 < parts.len() * 4 {
-            return None;
-        }
-        let key = title_key(leaf);
-        if let Some(i) = parts.iter().position(|p| title_key(&p.title) == key) {
-            parts[..=i].rotate_right(1);
-        }
+    }
+    if let Some(i) = parts.iter().position(|p| title_key(&p.title) == key) {
+        parts[..=i].rotate_right(1);
     }
     Some(parts.into_iter().map(|p| p.id).collect())
 }
