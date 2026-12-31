@@ -1549,6 +1549,53 @@ mod physical {
     }
 
     #[test]
+    fn compilation_majority_requires_consistent_years() {
+        for credit in [
+            "VA",
+            "V.A",
+            "Various",
+            "Various Artists",
+            "V.A.",
+            "群星",
+            "オムニバス",
+        ] {
+            let mut lib = Library::dated("Best Album", &[3, 1]);
+            lib.credit("p0", credit);
+            lib.doc("p0").edges[0].to.id = "compilation".into();
+            lib.credit("p1", "Other");
+            lib.facts.get_mut("p1-4").unwrap()["year"] = json!(1999);
+            assert!(lib.full().is_empty(), "{credit}");
+            lib.date(2025);
+            assert_eq!(lib.full().get("p0").unwrap().member_ids, ["p0", "p1"]);
+        }
+    }
+
+    #[test]
+    fn track_only_compilation_identity_cannot_exempt_conflicting_years() {
+        for (id, name) in [("V.A", None), ("artist-42", Some("Various"))] {
+            let mut lib = Library::dated("Best Album", &[3, 1]);
+            lib.credit("p1", "Other");
+            if let Some(name) = name {
+                lib.rows.push(member(Kind::Artist, id, name));
+            }
+            for n in 1..=3 {
+                lib.doc(&format!("p0-{n}")).edges.push(Edge {
+                    to: Key {
+                        kind: Kind::Artist,
+                        id: id.into(),
+                    },
+                    role: EdgeRole::AlbumArtist,
+                    relation: id.into(),
+                });
+            }
+            lib.facts.get_mut("p1-4").unwrap()["year"] = json!(1999);
+            assert!(lib.full().is_empty(), "{id}");
+            lib.date(2025);
+            assert_eq!(lib.full().get("p0").unwrap().total_songs, 4);
+        }
+    }
+
+    #[test]
     fn song_artist_overrides_album_summary_on_incremental_scan() {
         let mut lib = Library::dated("Album", &[4, 4]);
         lib.facts.get_mut("p0-1").unwrap()["year"] = json!(1999);

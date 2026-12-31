@@ -489,12 +489,7 @@ fn release(leaf: &str, mut parts: Vec<ReleasePart>, tracks: TrackEvidence) -> Op
     }
     // Embedded artwork IDs can be unique per recording. A coherent track
     // sequence and track-weighted credits are independent of those IDs.
-    let dominant = tracks.artists.iter().any(|(artist, &n)| {
-        n * 4 >= total * 3
-            && !parts
-                .iter()
-                .any(|p| &p.artist == artist && compilation_credit(&p.credit))
-    });
+    let dominant = tracks.artists.values().any(|&n| n * 4 >= total * 3);
     if !dominant && !tracks.years.is_empty() {
         let year = *tracks.years.iter().next()?;
         if tracks.years.len() != 1
@@ -599,6 +594,10 @@ fn compilation_credit(name: &str) -> bool {
     matches!(name, "various artists" | "v.a." | "群星" | "オムニバス")
 }
 
+fn various_credit(name: &str) -> bool {
+    compilation_credit(name) || matches!(name, "various" | "v.a" | "va")
+}
+
 #[derive(Default, Clone)]
 struct Album {
     id: String,
@@ -661,7 +660,7 @@ impl Album {
         compilation_credit(&self.aa)
     }
     fn various(&self) -> bool {
-        self.compilation_credit() || matches!(self.aa.as_str(), "various" | "v.a" | "va")
+        various_credit(&self.aa)
     }
     fn compatible(&self, b: &Self, discs: DiscEvidence, short: bool) -> bool {
         if self.aa == b.aa {

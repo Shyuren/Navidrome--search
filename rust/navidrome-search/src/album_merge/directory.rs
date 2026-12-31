@@ -638,9 +638,19 @@ fn candidate(
                 artist.clone_from(&part.artist);
             }
         }
-        if !artist.is_empty() {
-            *evidence.artists.entry(artist).or_default() += 1;
+        // A track can name a different artist from every album summary.
+        // Compilation tracks still count towards coverage and the denominator.
+        if artist.is_empty()
+            || various_credit(&norm(&artist))
+            || visible(rows, "artist", &artist, lib)
+                .is_some_and(|(doc, _)| various_credit(&norm(&doc.name)))
+            || parts
+                .iter()
+                .any(|p| p.artist == artist && various_credit(&p.credit))
+        {
+            continue;
         }
+        *evidence.artists.entry(artist).or_default() += 1;
     }
     Ok(release(&leaf, parts, evidence))
 }
