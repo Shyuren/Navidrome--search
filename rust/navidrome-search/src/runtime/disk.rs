@@ -238,6 +238,27 @@ fn hidden(
         .map(|r| r.identity.clone())
         .collect()
 }
+enum PollFailure {
+    Candidate,
+    InvalidActive,
+}
+impl From<journal::Failure> for PollFailure {
+    fn from(_: journal::Failure) -> Self {
+        Self::InvalidActive
+    }
+}
+impl PollFailure {
+    fn scan(error: sync::Error) -> Self {
+        use sync::Error::*;
+        match error {
+            Drift | Deadline | Inventory | Invalid | Closure | MissingSongArtist
+            | MissingAlbumArtist | CrossLibrary | Limit(_) => Self::Candidate,
+            // Revocation, changed scope, isolation failures and uncertain
+            // durable state must still withdraw service.
+            _ => Self::InvalidActive,
+        }
+    }
+}
 struct Worker {
     cursor: Option<PollCursor>,
     log_level: LogLevel,
@@ -249,6 +270,18 @@ struct Worker {
     upstream: upstream::Upstream,
 }
 impl Worker {
+    // A rejected candidate has no authority over the installed view. Check
+    // the original cursor again after the scan, including its Outbox, files,
+    // epochs and pending publication fences. Never resurrect a withdrawn view.
+    fn active_intact(&self) -> bool {
+        let route = self.disk.control().snapshot();
+        route.recovery == journal::RecoveryState::Active
+            && self.disk.probe(&route)
+            && self
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| self.writer.check_cursor(cursor).is_ok())
+    }
     fn apply_hot(&mut self) -> journal::Result<()> {
         use search_runtime::publish::DeltaRebind;
         let (Some(queue), Some(cursor)) = (&self.hot, &self.cursor) else {
@@ -382,7 +415,7 @@ impl Worker {
         super::trim_heap();
         Ok(())
     }
-    fn cycle(&mut self) -> journal::Result<bool> {
+    fn cycle(&mut self) -> Result<bool, PollFailure> {
         self.writer.reset_diagnostic();
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -402,7 +435,7 @@ impl Worker {
                     .configured(kb)
                     .map_err(|_| self.upstream.refuse("binding.identity"))?
                 {
-                    return Err(self.upstream.refuse("binding.identity"));
+                    return Err(self.upstream.refuse("binding.identity").into());
                 }
             }
             let cursor = self.cursor.as_mut().ok_or(journal::Failure::Invalid)?;
@@ -433,7 +466,7 @@ impl Worker {
                     if !self.upstream.failed {
                         self.upstream.diag.error(&error);
                     }
-                    return Err(journal::Failure::Invalid);
+                    return Err(PollFailure::scan(error));
                 }
             }
         } else {
@@ -448,11 +481,11 @@ impl Worker {
         self.disk.check_running()?;
         let pair = InventoryPair::read(&mut self.upstream, &policy).map_err(|error| {
             self.upstream.diag.error(&error);
-            journal::Failure::Invalid
+            PollFailure::scan(error)
         })?;
         let rows = &pair.passes().0.rows;
         if baseline.is_some_and(|b| b != hidden(rows)) {
-            return Err(self.upstream.refuse("project.native_set"));
+            return Err(self.upstream.refuse("project.native_set").into());
         }
         if self.upstream.bootstrap {
             if let Some(gate) = &self.upstream.gate {
@@ -462,7 +495,7 @@ impl Worker {
                         "song" => 0,
                         "album" => 1,
                         "artist" => 2,
-                        _ => return Err(self.upstream.refuse("binding.visible")),
+                        _ => return Err(self.upstream.refuse("binding.visible").into()),
                     };
                     if row.manual {
                         totals.manual[index] += 1;
@@ -484,26 +517,28 @@ impl Worker {
                     gate.visible.as_ref().map(triple),
                     totals,
                 ) {
-                    return Err(journal::Failure::Invalid);
+                    return Err(PollFailure::InvalidActive);
                 }
             }
         }
         self.disk.activity.write().unwrap().stage = "stage";
         self.upstream.diag.stage("stage");
         self.disk.check_running()?;
-        let candidate =
-            self.writer
-                .stage_owned(format!("g{}", time.as_nanos()), pair, &policy, now)?;
+        let candidate = self
+            .writer
+            .stage_owned(format!("g{}", time.as_nanos()), pair, &policy, now)
+            .map_err(|_| PollFailure::Candidate)?;
         self.disk.check_running()?;
         self.disk.activity.write().unwrap().stage = "publish";
         self.upstream.diag.stage("publish");
         if let Some(bindings) = &self.bindings {
-            self.writer.publish_sealed(candidate, bindings)?;
+            self.writer.publish_sealed(candidate, bindings)
         } else if self.rebind.is_some() {
-            self.writer.publish_retaining_bindings(candidate)?;
+            self.writer.publish_retaining_bindings(candidate)
         } else {
-            self.writer.publish_full(candidate, None)?;
+            self.writer.publish_full(candidate, None)
         }
+        .map_err(|_| PollFailure::Candidate)?;
         self.disk.check_running()?;
         self.writer.installing(Install::Checkpoint);
         self.install(self.writer.current_checkpoint()?, false)?;
@@ -532,10 +567,15 @@ impl Worker {
                 return false;
             }
             if self.apply_hot().is_err() {
-                self.disk.invalidate();
+                let intact = self.active_intact();
+                if !intact {
+                    self.disk.invalidate();
+                }
                 let mut state = self.disk.activity.write().unwrap();
                 state.errors += 1;
-                state.publish = "unavailable";
+                if !intact {
+                    state.publish = "unavailable";
+                }
                 return true;
             }
         }
@@ -570,6 +610,7 @@ impl Worker {
             if self.disk.cancel.check().is_err() {
                 break;
             }
+            let retain = matches!(result, Err(PollFailure::Candidate)) && self.active_intact();
             {
                 let mut state = self.disk.activity.write().unwrap();
                 state.stage = "idle";
@@ -590,10 +631,12 @@ impl Worker {
                         }
                     }
                     Err(_) => {
-                        self.disk.invalidate();
+                        if !retain {
+                            self.disk.invalidate();
+                            state.publish = "unavailable";
+                        }
                         state.poll = "failed";
                         state.errors += 1;
-                        state.publish = "unavailable";
                         state.diagnostic = self.upstream.diag.fields();
                         if !diag.stage.is_empty()
                             && (self.upstream.diag.stage == "publish"

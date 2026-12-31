@@ -571,15 +571,17 @@ impl Api for &mut Upstream {
 
 impl Upstream {
     fn probe(&mut self, deadline: Instant) -> Result<(Scope, String)> {
-        let result = self.probe_api(deadline);
+        // Do not let a subsequent page failure mask a scope revocation.
+        let result = self.probe_api(deadline).and_then(|observation| {
+            if self.expected.as_ref().is_some_and(|s| s != &observation.0) {
+                return Err(Error::Scope);
+            }
+            Ok(observation)
+        });
         if matches!(
             result,
             Err(Error::Unauthorized | Error::Forbidden | Error::Scope | Error::Isolation(..))
-        ) || result.as_ref().is_ok_and(|(current, _)| {
-            self.expected
-                .as_ref()
-                .is_some_and(|expected| expected != current)
-        }) {
+        ) {
             self.authorization.revoke().map_err(|_| Error::Storage)?;
         }
         result
