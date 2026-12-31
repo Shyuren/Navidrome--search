@@ -601,6 +601,7 @@ fn various_credit(name: &str) -> bool {
 #[derive(Default, Clone)]
 struct Album {
     id: String,
+    library: String,
     title: String,
     artist: String,
     aa: String,
@@ -699,6 +700,7 @@ pub struct AlbumIndex {
 }
 pub(crate) struct Group {
     pub representative_id: String,
+    pub library: String,
     pub display_name: String,
     pub display_artist: String,
     pub cover: String,
@@ -739,8 +741,12 @@ impl AlbumIndex {
             });
         }
         let rep = &members[0];
+        if members.iter().any(|album| album.library != rep.library) {
+            return;
+        }
         let group = Arc::new(Group {
             representative_id: rep.id.clone(),
+            library: rep.library.clone(),
             display_name: rep.title.clone(),
             display_artist: rep.artist.clone(),
             cover: rep.cover.clone(),
@@ -885,6 +891,7 @@ impl Builder {
                     .unwrap_or(if disc_num.is_some() { &title } else { &d.name });
                 let mut album = Album {
                     id: id.clone(),
+                    library: library.clone(),
                     title: name.into(),
                     disc_num,
                     composers: d
@@ -952,6 +959,9 @@ impl Builder {
         if let Some(edge) = d.edges.iter().find(|e| e.role == EdgeRole::Album) {
             if let Some(&(bucket, i)) = self.lookup.get(&edge.to.id) {
                 let a = &mut self.buckets[bucket].1[i];
+                if a.library != d.library {
+                    return;
+                }
                 a.songs += 1;
                 a.ms = a.ms.saturating_add(d.duration_ms.unwrap_or_default());
             }

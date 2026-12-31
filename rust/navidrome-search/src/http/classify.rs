@@ -122,22 +122,29 @@ pub(super) fn pairs(raw: &str, limit: Option<usize>) -> Result<Pairs, u16> {
     Ok(result)
 }
 pub(super) async fn read(request: &mut Request, strict: bool) -> Result<Option<Bytes>, u16> {
+    let bytes = buffer(request.body_mut(), LIMIT)
+        .await
+        .map_err(|_| 400u16)?;
+    if strict && bytes.is_none() {
+        return Err(400);
+    }
+    Ok(bytes)
+}
+
+pub(super) async fn buffer(body: &mut Body, limit: usize) -> Result<Option<Bytes>, axum::Error> {
     let mut data = Vec::new();
-    while let Some(frame) = request.body_mut().frame().await {
-        let Ok(chunk) = frame.map_err(|_| 400u16)?.into_data() else {
+    while let Some(frame) = body.frame().await {
+        let Ok(chunk) = frame?.into_data() else {
             continue;
         };
-        if chunk.len() > LIMIT - data.len() {
-            if strict {
-                return Err(400);
-            }
-            let remainder = std::mem::take(request.body_mut());
+        if chunk.len() > limit - data.len() {
+            let remainder = std::mem::take(body);
             let tail = Body::new(StreamBody {
                 prefix: Some(chunk),
                 inner: remainder,
                 deadline: None,
             });
-            *request.body_mut() = Body::new(StreamBody {
+            *body = Body::new(StreamBody {
                 prefix: (!data.is_empty()).then(|| data.into()),
                 inner: tail,
                 deadline: None,
@@ -147,7 +154,7 @@ pub(super) async fn read(request: &mut Request, strict: bool) -> Result<Option<B
         data.extend_from_slice(&chunk);
     }
     let data = Bytes::from(data);
-    *request.body_mut() = Body::from(data.clone());
+    *body = Body::from(data.clone());
     Ok(Some(data))
 }
 

@@ -246,6 +246,9 @@ pub(crate) fn pooled(
                     || album_route.is_some()
                 {
                     let Some(lease) = control.acquire() else {
+                        if matches!(album_route, Some(albums::Route::Artist { .. })) {
+                            return pool.forward(request).await;
+                        }
                         diagnostics::Event::outer_503_acquire.record();
                         return failure(503);
                     };
@@ -259,6 +262,9 @@ pub(crate) fn pooled(
                         .get::<Arc<crate::album_merge::AlbumIndex>>()
                         .cloned();
                     let response = match album_route {
+                        Some(albums::Route::Artist { query, form }) => {
+                            albums::artist(request, pool, query, form).await
+                        }
                         Some(albums::Route::List2) => albums::list2(request, pool).await,
                         Some(albums::Route::Details(detail)) => {
                             albums::details(request, pool, detail).await

@@ -765,10 +765,16 @@ fn representative_and_checkpoint_edges() {
         song.edges.push(edge(Kind::Album, id, EdgeRole::Album));
         builder.count(&song);
     }
+    let mut foreign = member(Kind::Song, "foreign", "Other").public.unwrap();
+    foreign.library = "2".into();
+    foreign.duration_ms = Some(90000);
+    foreign.edges.push(edge(Kind::Album, "a", EdgeRole::Album));
+    builder.count(&foreign);
     let index = builder.finish();
     let g = index.get("a").unwrap();
     assert_eq!(g.representative_id, "b");
     assert_eq!(g.display_artist, "Band");
+    assert_eq!(g.total_songs, 3);
     assert_eq!(g.total_duration, 180);
 }
 #[test]
@@ -891,6 +897,51 @@ async fn origin(req: Request) -> Response {
     if q.get("u").map(String::as_str) != Some("web") {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if path == "/rest/getArtist" {
+        if id == "failed" {
+            return r#" {"subsonic-response":{"status":"failed","error":{"code":50}}} "#
+                .into_response();
+        }
+        let mut albums = vec![
+            json!({"id":"part","artistId":"guest","coverArt":"small","songCount":3,"duration":180}),
+        ];
+        match id {
+            "band" => albums.extend([
+                json!({"id":"solo","name":"unrelated"}),
+                json!({"id":"main","artistId":"band","coverArt":"primary"}),
+            ]),
+            "empty" => albums.clear(),
+            "moved" => albums[0]["libraryId"] = json!(2),
+            _ => (),
+        }
+        let count = if id == "empty" { 8 } else { albums.len() };
+        if xml {
+            let children = albums
+                .iter()
+                .map(|album| {
+                    let attributes = album
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(name, value)| {
+                            format!(
+                                r#" {name}="{}""#,
+                                value
+                                    .as_str()
+                                    .map_or_else(|| value.to_string(), str::to_owned)
+                            )
+                        })
+                        .collect::<String>();
+                    format!("<album{attributes}/>")
+                })
+                .collect::<String>();
+            return format!(r#"<subsonic-response status="ok"><artist id="{id}" name="A &amp; B" albumCount="{count}">{children}</artist></subsonic-response>"#).into_response();
+        }
+        return json!({"subsonic-response":{"status":"ok","artist":{"id":id,"name":"A & B","albumCount":count,"album":albums}}}).to_string().into_response();
+    }
+    if path == "/rest/getAlbum" && q.contains_key("blocked") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let key = match path.as_str() {
         "/rest/search3" => "searchResult3",
         "/rest/search2" => "searchResult2",
@@ -921,7 +972,7 @@ async fn origin(req: Request) -> Response {
         .into_response();
     }
     let data = if key == "album" {
-        json!({"id":id,"year":2001,"song":tracks,"musicBrainzId":if q.contains_key("distinct"){id}else{""}})
+        json!({"id":id,"year":2001,"artistId":"band","song":tracks,"musicBrainzId":if q.contains_key("distinct"){id}else{""}})
     } else {
         json!({"album":rows})
     };
@@ -931,6 +982,9 @@ async fn origin(req: Request) -> Response {
 }
 impl Mock {
     async fn new(gate: bool, token: Option<&str>) -> Self {
+        Self::with_control(gate, token, Active(Arc::new(discs()))).await
+    }
+    async fn with_control(gate: bool, token: Option<&str>, control: impl Control) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
@@ -954,7 +1008,7 @@ impl Mock {
             .unwrap()
         });
         Self {
-            app: managed_router(cfg, Forward, Active(Arc::new(discs()))).unwrap(),
+            app: managed_router(cfg, Forward, control).unwrap(),
             task,
             calls,
         }
@@ -1015,6 +1069,123 @@ async fn search_and_browse_preserve_first_rank_and_wire_format() {
         assert!(xml.contains(r#"id="main""#));
     }
 }
+#[tokio::test]
+async fn artist_folds_at_first_rank_with_primary_fields_and_exact_count() {
+    let mock = Mock::new(false, None).await;
+    for op in ["getArtist", "getArtist.view"] {
+        let url = format!("/rest/{op}?u=web&id=band&f=");
+        let body = json_body(&mock.get(&format!("{url}json")).await);
+        let artist = &body["subsonic-response"]["artist"];
+        assert_eq!(artist["id"], "band");
+        assert_eq!(artist["albumCount"], 2);
+        assert_eq!(artist["album"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            artist["album"][0],
+            json!({
+                "id":"main", "name":"Box", "artist":"Band", "artistId":"band",
+                "songCount":5, "duration":300, "coverArt":"art-main", "sonaraMergedCount":2
+            })
+        );
+        assert_eq!(artist["album"][1], json!({"id":"solo","name":"unrelated"}));
+        let xml = mock.get(&format!("{url}xml")).await;
+        assert_eq!(xml.matches("<album ").count(), 2);
+        for attr in [
+            r#"albumCount="2""#,
+            r#"name="A &amp; B""#,
+            r#"id="main""#,
+            r#"name="Box""#,
+            r#"coverArt="art-main""#,
+            r#"songCount="5""#,
+            r#"duration="300""#,
+            r#"id="solo""#,
+        ] {
+            assert!(xml.contains(attr), "{xml}");
+        }
+        assert!(!xml.contains("sonaraMergedCount") && !xml.contains("part"));
+    }
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 4);
+    let empty = json_body(&mock.get("/rest/getArtist?u=web&id=empty&f=json").await);
+    assert_eq!(empty["subsonic-response"]["artist"]["albumCount"], 0);
+    let xml = mock.get("/rest/getArtist?u=web&id=empty&f=xml").await;
+    assert!(xml.contains(r#"albumCount="0""#));
+}
+
+#[tokio::test]
+async fn artist_guest_requires_live_authorization_for_absent_members() {
+    let mock = Mock::new(false, None).await;
+    let request = || {
+        Request::post("/rest/getArtist.view?musicFolderId=1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("u=web&f=json&id=guest"))
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let (code, body) = mock.call(request()).await;
+        assert_eq!(code, 200);
+        let artist = &json_body(&body)["subsonic-response"]["artist"];
+        assert_eq!(artist["id"], "guest");
+        assert_eq!(artist["albumCount"], 1);
+        let album = &artist["album"][0];
+        assert_eq!(album["id"], "main");
+        assert_eq!(album["artistId"], "band");
+        assert_eq!(album["songCount"], 5);
+        assert!(album.get("song").is_none());
+    }
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 4);
+    let xml = mock.get("/rest/getArtist?u=web&id=guest&f=xml").await;
+    assert!(xml.contains(r#"albumCount="1""#) && xml.contains(r#"id="main""#));
+    assert!(!xml.contains("<song") && !xml.contains("part"));
+    for params in ["id=guest&blocked=1", "id=guest&musicFolderId=2", "id=moved"] {
+        let url = format!("/rest/getArtist?u=web&{params}&f=");
+        let body = json_body(&mock.get(&format!("{url}json")).await);
+        let album = &body["subsonic-response"]["artist"]["album"][0];
+        assert_eq!(album["id"], "part");
+        assert_eq!(album["songCount"], 3);
+        assert_eq!(album["duration"], 180);
+        let xml = mock.get(&format!("{url}xml")).await;
+        assert!(xml.contains(r#"songCount="3""#) && !xml.contains("main"));
+    }
+}
+
+#[tokio::test]
+async fn artist_unready_and_upstream_errors_pass_through() {
+    struct Unready(Arc<AlbumIndex>);
+    impl Control for Unready {
+        type Lease = ();
+        fn albums(&self) -> Option<Arc<AlbumIndex>> {
+            Some(self.0.clone())
+        }
+        fn acquire(&self) -> Option<()> {
+            None
+        }
+        async fn commit(&self, _: ()) -> bool {
+            unreachable!()
+        }
+    }
+    let cold = Mock::with_control(false, None, Unready(Arc::new(discs()))).await;
+    let mock = Mock::new(false, None).await;
+    for format in ["json", "xml"] {
+        let body = cold
+            .get(&format!("/rest/getArtist.view?u=web&id=band&f={format}"))
+            .await;
+        assert!(body.contains("part") && body.contains("small"));
+    }
+    for (query, expected) in [
+        ("u=web&id=failed", 200),
+        ("u=web&id=band&fail_all=1", 503),
+        ("id=band", 403),
+    ] {
+        let request = || {
+            Request::get(format!("/rest/getArtist?{query}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = mock.call(request()).await;
+        assert_eq!(response.0, expected);
+        assert_eq!(response, cold.call(request()).await);
+    }
+}
+
 fn assert_album(album: &Value, field: &str) {
     assert_eq!(album["id"], "main");
     assert_eq!(album["songCount"], 3);
@@ -2238,6 +2409,47 @@ mod physical {
             crate::native::physical::parent("./Artist\\Album//t").as_deref(),
             Some("Artist/Album")
         );
+    }
+
+    #[test]
+    fn sparse_score_does_not_join_a_complete_namesake_or_single_directories() {
+        let mut lib = Library::new();
+        lib.add("main", "Night Drive", "Night Drive", 1..=26);
+        lib.add(
+            "bonus",
+            "Night Drive (Deluxe Edition)",
+            "Night Drive",
+            27..=34,
+        );
+        lib.add("same", "Night Drive", "Night Drive_ Original Score", 1..=1);
+        lib.add(
+            "score",
+            "Night Drive: Original Score",
+            "Night Drive_ Original Score",
+            18..=18,
+        );
+        lib.add(
+            "preview",
+            "Night Drive Preview",
+            "Night Drive_ Original Score",
+            7..=9,
+        );
+        for (song, track) in [("preview-8", 12), ("preview-9", 36)] {
+            lib.facts.get_mut(song).unwrap()["trackNumber"] = json!(track);
+        }
+        for number in 0..200 {
+            let title = format!("Night Drive Theme {number}");
+            lib.add(
+                &format!("single{number}"),
+                &title,
+                &format!("{title} - Single"),
+                1..=1,
+            );
+        }
+        lib.date(2026);
+        let index = lib.full();
+        assert_eq!(index.get("main").unwrap().total_songs, 34);
+        assert_eq!(index.by_id.len(), 2);
     }
 
     #[test]

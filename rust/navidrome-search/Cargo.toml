@@ -10,7 +10,7 @@ default-run = "sonara"
 
 [[bin]]
 name = "sonara"
-path = "src/main.rs"
+path = "src/sonara.rs"
 
 [[bin]]
 name = "navidrome-search"

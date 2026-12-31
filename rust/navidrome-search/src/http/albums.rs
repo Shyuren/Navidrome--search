@@ -34,7 +34,12 @@ pub(super) fn relevant(path: &str) -> bool {
     browse(path)
         || matches!(
             op(path),
-            "/rest/getAlbum" | "/rest/search2" | "/rest/search3" | "/api/album" | "/api/song"
+            "/rest/getAlbum"
+                | "/rest/getArtist"
+                | "/rest/search2"
+                | "/rest/search3"
+                | "/api/album"
+                | "/api/song"
         )
         || path.starts_with("/api/album/")
 }
@@ -68,6 +73,7 @@ pub(super) struct Detail {
 struct Browsing;
 pub(super) enum Route {
     Pass,
+    Artist { query: Pairs, form: Pairs },
     Details(Detail),
     List,
     List2,
@@ -94,7 +100,7 @@ pub(super) async fn route(request: &mut Request, path: &str, config: &Config) ->
         return Some(Route::List);
     }
     let kind = match op(path) {
-        "/rest/getAlbum" if config.subsonic != Mode::Passthrough => Kind::Sub,
+        "/rest/getAlbum" | "/rest/getArtist" if config.subsonic != Mode::Passthrough => Kind::Sub,
         "/api/song" if config.native != Mode::Passthrough => Kind::Songs,
         _ if path.starts_with("/api/album/") && config.native != Mode::Passthrough => Kind::Native,
         _ => return None,
@@ -136,6 +142,9 @@ pub(super) async fn route(request: &mut Request, path: &str, config: &Config) ->
         }
     }
     .to_owned();
+    if op(path) == "/rest/getArtist" {
+        return Some(Route::Artist { query, form });
+    }
     let Some(group) = index.get(&requested) else {
         return Some(Route::Pass);
     };
@@ -286,7 +295,7 @@ impl Cache {
     }
 }
 struct Fetch {
-    remaining: std::sync::atomic::AtomicUsize,
+    remaining: Arc<std::sync::atomic::AtomicUsize>,
     pool: Pool,
     cache: Arc<Cache>,
     detail: Detail,
@@ -623,12 +632,12 @@ async fn aggregate(fetch: Arc<Fetch>) -> Option<Response> {
     }
     response.body(Body::from(body)).ok()
 }
-pub(super) async fn details(request: Request, pool: Pool, detail: Detail) -> Response {
-    let deadline = Instant::now()
-        + pool
-            .config
-            .enhancement_timeout
-            .min(pool.config.request_timeout);
+fn fetcher(
+    request: &Request,
+    pool: Pool,
+    path: String,
+    deadline: Instant,
+) -> impl Fn(Detail) -> Fetch {
     let mut headers = request.headers().clone();
     for key in [
         CONTENT_LENGTH,
@@ -639,20 +648,195 @@ pub(super) async fn details(request: Request, pool: Pool, detail: Detail) -> Res
     ] {
         headers.remove(key);
     }
-    let fetch = Arc::new(Fetch {
-        remaining: std::sync::atomic::AtomicUsize::new(4 * LIMIT),
+    let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(4 * LIMIT));
+    let cache = request.extensions().get::<Arc<Cache>>().unwrap().clone();
+    let method = request.method().clone();
+    move |detail| Fetch {
+        remaining: remaining.clone(),
         pool: pool.clone(),
-        cache: request.extensions().get::<Arc<Cache>>().unwrap().clone(),
+        cache: cache.clone(),
         detail,
-        headers,
-        path: request.uri().path().to_owned(),
-        method: request.method().clone(),
+        headers: headers.clone(),
+        path: path.clone(),
+        method: method.clone(),
         deadline,
-    });
+    }
+}
+pub(super) async fn details(request: Request, pool: Pool, detail: Detail) -> Response {
+    let deadline = Instant::now()
+        + pool
+            .config
+            .enhancement_timeout
+            .min(pool.config.request_timeout);
+    let make = fetcher(
+        &request,
+        pool.clone(),
+        request.uri().path().into(),
+        deadline,
+    );
+    let fetch = Arc::new(make(detail));
     match timeout_at(deadline, aggregate(fetch)).await {
         Ok(Some(response)) => response,
         _ => pool.forward(request).await,
     }
+}
+
+fn matches_library(row: &Obj, library: &str) -> bool {
+    ["libraryId", "musicFolderId"].iter().all(|key| {
+        row.get(*key)
+            .is_none_or(|value| value.text() == Some(library))
+    })
+}
+
+async fn artist_album(
+    group: &Group,
+    visible: &HashMap<&str, &Obj>,
+    json: bool,
+    mut lookup: impl FnMut(&str) -> Option<Fetch>,
+) -> Option<Obj> {
+    let mut primary = visible
+        .get(group.representative_id.as_str())
+        .copied()
+        .cloned();
+    for member in &group.member_ids {
+        if let Some(album) = visible.get(member.as_str()) {
+            if !matches_library(album, &group.library) {
+                return None;
+            }
+            continue;
+        }
+        let part = lookup(member)?.member(member).await?;
+        if part.json != json
+            || !matches_library(&part.album, &group.library)
+            || part
+                .tracks
+                .iter()
+                .any(|track| !matches_library(track, &group.library))
+        {
+            return None;
+        }
+        if member == &group.representative_id {
+            primary = Some(part.album);
+        }
+    }
+    let mut primary = primary?;
+    group.project(&mut primary, json);
+    Some(primary)
+}
+
+async fn artist_body(
+    data: &[u8],
+    index: &AlbumIndex,
+    query: Pairs,
+    form: Pairs,
+    make: impl Fn(Detail) -> Fetch,
+) -> Option<String> {
+    let json = !data.trim_ascii_start().starts_with(b"<");
+    let mut root = decode(data)?;
+    if root.get("status")?.string()? != "ok"
+        || root.contains_key("error")
+        || !json && !xml_safe(&root)
+    {
+        return None;
+    }
+    let V::Obj(artist) = root.get_mut("artist")? else {
+        return None;
+    };
+    if artist.get("id")?.string()? != one(&query, &form, "id")? {
+        return None;
+    }
+    let rows = crate::subsonic::codec::array(artist, "album")?;
+    let mut visible = HashMap::new();
+    for row in rows {
+        let album = row.object()?;
+        let id = album.get("id")?.string()?;
+        if id.trim().is_empty() {
+            return None;
+        }
+        visible.insert(id, album);
+    }
+    let folders: HashSet<_> = query
+        .iter()
+        .chain(&form)
+        .filter(|(key, value)| key == "musicFolderId" && !value.is_empty())
+        .map(|(_, value)| value.as_str())
+        .collect();
+    let mut attempted = HashSet::new();
+    let mut folded = HashSet::new();
+    let mut output = Vec::with_capacity(rows.len());
+    let mut remaining = 64usize;
+    for row in rows {
+        let id = row.object()?.get("id")?.string()?;
+        let Some(group) = index.get(id) else {
+            output.push(row.clone());
+            continue;
+        };
+        if folded.contains(&group.representative_id) {
+            continue;
+        }
+        if attempted.insert(&group.representative_id)
+            && (folders.is_empty() || folders.contains(group.library.as_str()))
+        {
+            let lookup = |member: &str| {
+                remaining = remaining.checked_sub(1)?;
+                Some(make(Detail {
+                    group: group.clone(),
+                    requested: member.to_owned(),
+                    kind: Kind::Sub,
+                    query: query.clone(),
+                    form: form.clone(),
+                }))
+            };
+            if let Some(primary) = artist_album(group, &visible, json, lookup).await {
+                folded.insert(&group.representative_id);
+                output.push(V::Obj(primary));
+                continue;
+            }
+        }
+        output.push(row.clone());
+    }
+    let count = output.len().to_string();
+    if folded.is_empty() && text(artist, "albumCount") == count {
+        return None;
+    }
+    if artist.contains_key("album") {
+        artist.insert("album".into(), V::Array(output));
+    }
+    artist.insert("albumCount".into(), V::Atom(count));
+    if !json {
+        strip_custom(&mut root);
+    }
+    Some(encode(root, json))
+}
+
+pub(super) async fn artist(request: Request, pool: Pool, query: Pairs, form: Pairs) -> Response {
+    let index = request
+        .extensions()
+        .get::<Arc<AlbumIndex>>()
+        .unwrap()
+        .clone();
+    let deadline = Instant::now() + pool.config.request_timeout;
+    let end = deadline.min(Instant::now() + pool.config.enhancement_timeout);
+    let make = fetcher(&request, pool.clone(), "/rest/getAlbum".into(), end);
+    let mut response = pool.search(request, deadline).await;
+    if response.status() != 200
+        || response
+            .headers()
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .any(|v| v != "identity")
+    {
+        return response;
+    }
+    let data = match classify::buffer(response.body_mut(), LIMIT).await {
+        Ok(Some(data)) => data,
+        Ok(None) => return response,
+        Err(_) => return failure(502),
+    };
+    if let Ok(Some(body)) = timeout_at(end, artist_body(&data, &index, query, form, make)).await {
+        replace(&mut response, body);
+    }
+    response
 }
 
 // Store only progress, never response bytes or credentials. Every request,
