@@ -1379,6 +1379,277 @@ mod physical {
         }
     }
 
+    impl Library {
+        fn dated(leaf: &str, counts: &[u32]) -> Self {
+            let mut lib = Self::new();
+            let mut start = 1;
+            for (i, &count) in counts.iter().enumerate() {
+                lib.add(
+                    &format!("p{i}"),
+                    &format!("Piece {i}"),
+                    leaf,
+                    start..=start + count - 1,
+                );
+                start += count;
+            }
+            lib.date(2025);
+            lib
+        }
+
+        fn date(&mut self, year: u32) {
+            for row in self.facts.values_mut() {
+                if row.get("path").is_some() {
+                    row["year"] = json!(year);
+                } else {
+                    row["minYear"] = json!(year);
+                    row["maxYear"] = json!(year);
+                }
+            }
+        }
+
+        fn doc(&mut self, id: &str) -> &mut Doc {
+            self.rows
+                .iter_mut()
+                .find(|m| m.identity.id == id)
+                .unwrap()
+                .public
+                .as_mut()
+                .unwrap()
+        }
+
+        fn credit(&mut self, id: &str, artist: &str) {
+            self.doc(id).edges[0].to.id = artist.into();
+            self.facts.get_mut(id).unwrap()["albumArtist"] = json!(artist);
+        }
+    }
+
+    #[test]
+    fn nearly_one_release_per_track_keeps_every_member() {
+        for (leaf, count, last) in [
+            ("THE BEST 2007-2012 俺たちの明日", 12, 15),
+            ("昇れる太陽", 7, 11),
+        ] {
+            let mut counts = vec![1; count];
+            counts[1] = 2;
+            let mut lib = Library::dated(leaf, &counts);
+            lib.date(2012);
+            let id = format!("p{}-{}", count - 1, count + 1);
+            lib.facts.get_mut(&id).unwrap()["trackNumber"] = json!(last);
+            let index = lib.full();
+            let group = index.get("p0").unwrap();
+            assert_eq!(group.member_ids.len(), count);
+            assert_eq!(group.total_songs, count as u64 + 1);
+            assert_eq!(group.representative_id, "p1");
+            for n in 0..count {
+                assert!(Arc::ptr_eq(group, index.get(&format!("p{n}")).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_title_beats_larger_fragments_even_after_restart() {
+        for (leaf, title) in [
+            ("自选作品集 EMI 胎动记", "自選作品集 ＥＭＩ 胎動記"),
+            (
+                "Anniversary Mini Album -Bonsoir-",
+                "Anniversary Mini Album ～Bonsoir～",
+            ),
+        ] {
+            let mut lib = Library::dated(leaf, &[6, 5, 4, 4, 3, 3, 2, 1]);
+            lib.doc("p7").name = title.into();
+            lib.facts.get_mut("p7-28").unwrap()["trackNumber"] = json!(31);
+            let index = lib.full();
+            lib.store = Store::new(&lib.root);
+            lib.store.recover(&manifest("g1"));
+            lib.hints.clear();
+            for view in [index, lib.index("g1")] {
+                let group = view.get("p0").unwrap();
+                assert_eq!(group.representative_id, "p7");
+                assert_eq!(group.display_name, title);
+                assert_eq!(group.total_songs, 28);
+            }
+        }
+    }
+
+    #[test]
+    fn best_titles_stay_local_to_their_physical_leaf() {
+        for leaf in ["Best", "Best Album", "精选", "Greatest Hits"] {
+            let mut lib = Library::new();
+            lib.add("a", leaf, &format!("One/{leaf}"), 1..=4);
+            lib.add("b", "First part", &format!("One/{leaf}"), 5..=8);
+            lib.add("c", leaf, &format!("Two/{leaf}"), 1..=4);
+            lib.add("d", "Second part", &format!("Two/{leaf}"), 5..=8);
+            for id in ["c", "d"] {
+                lib.credit(id, "Other");
+            }
+            lib.date(2025);
+            let index = lib.full();
+            assert_eq!(index.get("b").unwrap().member_ids, ["a", "b"]);
+            assert_eq!(index.get("d").unwrap().member_ids, ["c", "d"]);
+        }
+    }
+
+    #[test]
+    fn artist_majority_counts_tracks_and_accepts_mixed_scripts() {
+        for (a, b) in [(19, 1), (6, 2), (5, 3)] {
+            let mut lib = Library::dated("Best Album", &[a, b]);
+            lib.credit("p0", "The Band");
+            lib.credit(
+                "p1",
+                if b == 1 {
+                    "Unrelated"
+                } else {
+                    "ザ・バンド"
+                },
+            );
+            assert_eq!(!lib.full().is_empty(), b <= 2);
+        }
+        let mut lib = Library::dated("Best Album", &[4, 3, 3]);
+        lib.credit("p1", "Second");
+        lib.credit("p2", "Third");
+        assert!(lib.full().is_empty());
+        lib.credit("p0", "Various Artists");
+        assert_eq!(lib.full().get("p1").unwrap().total_songs, 10);
+    }
+
+    #[test]
+    fn song_artist_overrides_album_summary_on_incremental_scan() {
+        let mut lib = Library::dated("Album", &[4, 4]);
+        assert_eq!(lib.full().get("p1").unwrap().representative_id, "p0");
+        for i in 1..=3 {
+            let id = format!("p0-{i}");
+            lib.doc(&id).edges.push(Edge {
+                to: Key {
+                    kind: Kind::Artist,
+                    id: "other".into(),
+                },
+                role: EdgeRole::AlbumArtist,
+                relation: "other".into(),
+            });
+            lib.store.begin(false, false);
+            lib.feed(&id);
+            assert!(lib.store.pending());
+            assert_eq!(lib.index("g2").is_empty(), i == 3);
+        }
+    }
+
+    #[test]
+    fn dense_tracks_required_on_each_disc() {
+        let mut lib = Library::dated("All Time Best Album", &[4, 3, 3, 2, 2]);
+        for n in 8..=14 {
+            let i = if n <= 10 {
+                2
+            } else if n <= 12 {
+                3
+            } else {
+                4
+            };
+            let row = lib.facts.get_mut(&format!("p{i}-{n}")).unwrap();
+            row["discNumber"] = json!(2);
+            row["trackNumber"] = json!(n - 7);
+        }
+        assert_eq!(lib.full().get("p0").unwrap().total_songs, 14);
+        lib.facts.get_mut("p4-14").unwrap()["trackNumber"] = json!(12);
+        assert!(lib.full().is_empty());
+        for (last, ok) in [(5, true), (6, false), (2, false), (0, false)] {
+            let mut lib = Library::dated("Best", &[1, 1, 1]);
+            lib.facts.get_mut("p2-3").unwrap()["trackNumber"] = json!(last);
+            assert_eq!(!lib.full().is_empty(), ok);
+        }
+        assert!(Library::dated("Best", &[1, 1]).full().is_empty());
+        let mut lib = Library::dated("Best", &[1, 1, 1]);
+        for n in 1..=3 {
+            let row = lib.facts.get_mut(&format!("p{}-{n}", n - 1)).unwrap();
+            row["discNumber"] = json!(n);
+            row["trackNumber"] = json!(1);
+        }
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn mixed_folders_and_shallow_paths_never_qualify() {
+        for leaf in [
+            "单曲",
+            "單曲",
+            "追更",
+            "Ｓｉｎｇｌｅｓ",
+            "The First Take",
+            "THE-FIRST_TAKE",
+            "Misc",
+            "Unknown",
+        ] {
+            assert!(Library::dated(leaf, &[4, 4]).full().is_empty(), "{leaf}");
+        }
+        let mut counts = [1; 176];
+        counts[..8].fill(2);
+        let mut lib = Library::dated("Area/Artist/单曲", &counts);
+        for (i, row) in lib
+            .facts
+            .values_mut()
+            .filter(|r| r.get("path").is_some())
+            .enumerate()
+        {
+            row["trackNumber"] = json!(1);
+            row["imageHash"] = json!(format!("art-{i}"));
+            row["year"] = json!([0, 2023, 2024, 2025][i % 4]);
+        }
+        assert!(lib.full().is_empty());
+        let mut lib = Library::dated("Best", &[1, 2]);
+        for row in lib.facts.values_mut().filter(|r| r.get("path").is_some()) {
+            row["path"] = json!(format!("Best/{}.flac", row["trackNumber"]));
+        }
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn missing_art_never_masks_a_conflicting_cover() {
+        let mut lib = Library::dated("Best", &[2, 1, 1, 1, 1]);
+        for id in ["p4", "p4-6"] {
+            lib.facts.get_mut(id).unwrap()["imageHash"] = Value::Null;
+        }
+        assert!(!lib.full().is_empty());
+        lib.facts.get_mut("p0-1").unwrap()["imageHash"] = json!("other");
+        assert!(lib.full().is_empty());
+        lib.facts.get_mut("p0-1").unwrap()["imageHash"] = json!("cover");
+        for id in ["p3", "p3-5"] {
+            lib.facts.get_mut(id).unwrap()["imageHash"] = Value::Null;
+        }
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn cross_year_or_release_conflicts_veto_the_whole_leaf() {
+        for (id, field, value) in [
+            ("p1-4", "year", json!(2024)),
+            ("p1", "minYear", json!(2024)),
+            ("p1", "mbzAlbumId", json!("other")),
+            ("p1-4", "albumMbid", json!("other")),
+            ("p1-4", "path", json!("Another/Leaf/song.flac")),
+            ("p1-4", "folderId", json!("other")),
+            ("p1", "songCount", json!(5)),
+        ] {
+            let mut lib = Library::dated("Best", &[3, 2]);
+            lib.facts.get_mut("p0").unwrap()["mbzAlbumId"] = json!("Release");
+            lib.facts.get_mut("p0-1").unwrap()["albumMbid"] = json!("release");
+            lib.facts.get_mut("p0-2").unwrap()["year"] = json!(0);
+            assert!(!lib.full().is_empty());
+            lib.store.begin(false, false);
+            lib.facts.get_mut(id).unwrap()[field] = value;
+            lib.feed(id);
+            assert!(lib.index("g2").is_empty(), "{id} {field}");
+        }
+    }
+
+    #[test]
+    fn strong_tracks_cannot_bypass_edition_guards() {
+        for title in ["Album (Clean)", "Album [Explicit]", "Album Deluxe"] {
+            let mut lib = Library::dated("Album", &[4, 4]);
+            lib.doc("p0").name = "Album".into();
+            lib.doc("p1").name = title.into();
+            assert!(lib.full().is_empty());
+        }
+    }
+
     #[test]
     fn streamed_native_rows_intern_paths_and_images() {
         // Set SONARA_DIRECTORY_RSS in a single-test process for the full budget check.
