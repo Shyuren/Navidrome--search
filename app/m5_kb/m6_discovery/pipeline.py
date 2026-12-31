@@ -1,8 +1,8 @@
-"""M6 public-work discovery pipeline coordinating L1, L2, L3 and cache."""
+"""Coordinate work discovery, verification and caching."""
 
 from __future__ import annotations
 
-# M6 公开作品发现总控流水线：隐私守门 -> L1 清洗 -> 本地事实/L2 公开站核验 -> 可选 L3 兜底再回 L2 复核。
+# 先过滤隐私信息，再清洗名称并核对本地或公开资料。模型补充的名称也须经公开资料复核。
 # 任何一步命中隐私门禁都只返回脱敏原因码，L3 提案绝不直接信任，必须回到 L2 找到真实公开作品才算 candidate。
 import os
 import time

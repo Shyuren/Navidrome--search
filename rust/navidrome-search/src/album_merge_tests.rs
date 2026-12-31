@@ -1243,3 +1243,624 @@ fn series_can_share_a_composer_but_not_distinct_release_ids() {
     }
     assert!(Builder::new(&rows, &hints).finish().is_empty());
 }
+
+mod physical {
+    use super::*;
+    use directory::Store;
+    use search_runtime::{
+        isolation::Record, journal::Manifest, AuthEpoch, DeletionEpoch, LogicalRevision,
+        PhysicalRevision, ReadStamp, VisibleSeq,
+    };
+    use std::{fs, path::PathBuf};
+
+    fn manifest(generation: &str) -> Manifest {
+        Manifest {
+            stamp: ReadStamp {
+                source_key: "library".into(),
+                source_instance: "instance".into(),
+                owner_fingerprint: "owner".into(),
+                generation: generation.into(),
+                logical_revision: LogicalRevision(0),
+                physical_revision: PhysicalRevision(0),
+                visible_seq: VisibleSeq(0),
+                authorization_epoch: AuthEpoch(0),
+                deletion_epoch: DeletionEpoch(0),
+                policy_version: "v3".into(),
+                kb_version: "none".into(),
+                bindings_digest: String::new(),
+                alias_version: String::new(),
+            },
+            source_digest: String::new(),
+            chain_digest: String::new(),
+            shadow_digest: String::new(),
+        }
+    }
+    struct Library {
+        root: PathBuf,
+        rows: Vec<Member>,
+        facts: HashMap<String, Value>,
+        hints: Hints,
+        store: Store,
+    }
+    impl Drop for Library {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.root).unwrap()
+        }
+    }
+    impl Library {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("sonara-leaf-{:x}", getrandom::u64().unwrap()));
+            fs::create_dir(&root).unwrap();
+            Self {
+                store: Store::new(&root),
+                root,
+                rows: vec![],
+                facts: HashMap::new(),
+                hints: Hints::default(),
+            }
+        }
+        fn add(&mut self, id: &str, name: &str, leaf: &str, tracks: std::ops::RangeInclusive<u32>) {
+            let edge = |kind, id: &str, role| Edge {
+                to: Key {
+                    kind,
+                    id: id.into(),
+                },
+                role,
+                relation: id.into(),
+            };
+            let mut album = member(Kind::Album, id, name);
+            album.public.as_mut().unwrap().edges.push(edge(
+                Kind::Artist,
+                "justice",
+                EdgeRole::AlbumArtist,
+            ));
+            self.rows.push(album);
+            self.facts.insert(
+                id.into(),
+                json!({
+                    "albumArtist":"Justice", "imageHash":"cover", "minYear":2025,
+                    "maxYear":2025, "songCount":tracks.clone().count()
+                }),
+            );
+            for n in tracks {
+                let song = format!("{id}-{n}");
+                let mut s = member(Kind::Song, &song, "track");
+                s.public
+                    .as_mut()
+                    .unwrap()
+                    .edges
+                    .push(edge(Kind::Album, id, EdgeRole::Album));
+                self.rows.push(s);
+                self.facts.insert(
+                    song,
+                    json!({
+                        "path":format!("Justice/{leaf}/{n}.flac"), "folderId":"folder",
+                        "trackNumber":n, "discNumber":0, "imageHash":"cover"
+                    }),
+                );
+            }
+        }
+        fn sample(leaf: &str) -> Self {
+            let mut lib = Self::new();
+            lib.add("a", leaf, leaf, 1..=6);
+            lib.add("b", "Fragment", leaf, 7..=7);
+            lib
+        }
+        fn feed(&mut self, id: &str) {
+            let m = self.rows.iter().find(|m| m.identity.id == id).unwrap();
+            let record = Record {
+                doc: m.public.clone().unwrap(),
+                updated_at: 1,
+                copies: vec![],
+            };
+            if record.doc.key.kind == Kind::Album {
+                self.hints
+                    .observe(id, &record.doc.library, 1, &self.facts[id]);
+            }
+            self.store.observe(&record, &self.facts[id], &self.hints)
+        }
+        fn full(&mut self) -> AlbumIndex {
+            self.rows.sort_by(|a, b| a.identity.cmp(&b.identity));
+            self.store.begin(true, true);
+            for id in self.facts.keys().cloned().collect::<Vec<_>>() {
+                self.feed(&id)
+            }
+            self.index("g1")
+        }
+        fn index(&mut self, g: &str) -> AlbumIndex {
+            let leaves = self.store.install(&manifest(g), &self.rows);
+            let mut builder =
+                Builder::with_leaves(&self.rows, &self.hints, leaves, Some(&self.store));
+            for doc in self.rows.iter().filter_map(|r| r.public.as_ref()) {
+                builder.count(doc)
+            }
+            builder.finish_with(&self.store)
+        }
+    }
+
+    #[test]
+    fn streamed_native_rows_intern_paths_and_images() {
+        // Set SONARA_DIRECTORY_RSS in a single-test process for the full budget check.
+        let scale = std::env::var_os("SONARA_DIRECTORY_RSS").is_some();
+        let rss = || {
+            fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|s| s.starts_with("VmRSS:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let baseline = scale.then(rss);
+        let mut lib = Library::sample("Hyperdrama");
+        let mut record = Record {
+            doc: lib.rows[1].public.clone().unwrap(),
+            updated_at: 1,
+            copies: vec![],
+        };
+        let mut row = lib.facts["a-1"].clone();
+        lib.store.begin(true, true);
+        let count = if scale { 620_000 } else { 500 };
+        for i in 0..count {
+            let album = i / 10;
+            record.doc.key.id = format!("{i:032x}");
+            record.doc.edges[0].to.id = format!("{album:032x}");
+            row["path"] = json!(format!("Artist/Album-{album:032x}/{i}.flac"));
+            row["imageHash"] = json!(format!("{album:032x}"));
+            row["trackNumber"] = json!(i % 10 + 1);
+            lib.store.observe(&record, &row, &lib.hints);
+        }
+        assert_eq!(lib.store.cardinality(), (count, count / 10, count / 10));
+        if let Some(before) = baseline {
+            let delta = rss().saturating_sub(before);
+            eprintln!("streamed {count} Native songs, directory RSS increase {delta} KiB");
+            assert!(delta <= 20 * 1024);
+        }
+        lib.store.rollback(&mut lib.hints);
+        assert_eq!(lib.store.cardinality(), (0, 0, 0));
+    }
+
+    #[test]
+    fn justice_six_leaves() {
+        let mut lib = Library::new();
+        let examples = [
+            ("NYE 2025", 18),
+            ("Woman Worldwide", 2),
+            ("Hyperdrama", 2),
+            ("Audio, Video, Disco", 2),
+            ("†", 6),
+            ("A Cross Live", 3),
+        ];
+        for (i, (name, count)) in examples.into_iter().enumerate() {
+            lib.add(&format!("a{i}"), name, name, 1..=8);
+            for j in 1..count {
+                lib.add(
+                    &format!("f{i}-{j}"),
+                    &format!("Piece {i} {j}"),
+                    name,
+                    8 + j..=8 + j,
+                );
+            }
+        }
+        let index = lib.full();
+        for (i, (name, count)) in examples.into_iter().enumerate() {
+            let group = index.get(&format!("a{i}")).unwrap();
+            assert_eq!(group.member_ids.len(), count as usize);
+            assert_eq!(group.total_songs, u64::from(7 + count));
+            assert_eq!(group.display_name, name);
+        }
+    }
+
+    #[test]
+    fn gta_deluxe_explicit_release_is_complete() {
+        let mut lib = Library::new();
+        let name = "GTA VI The Album";
+        lib.add("a", name, name, 1..=6);
+        for (i, tag) in ["Deluxe", "Deluxe [Explicit]", "(Explicit)"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("b{i}");
+            let n = i as u32 + 7;
+            lib.add(&id, &format!("{name} {tag}"), name, n..=n);
+            lib.facts.get_mut(&id).unwrap()["imageHash"] = json!(id);
+        }
+        for separate in ["GTA VI The Score", "Flower"] {
+            lib.add(separate, separate, separate, 1..=12);
+        }
+        let idx = lib.full();
+        assert_eq!(idx.get("a").unwrap().member_ids.len(), 4);
+        assert!(idx.get("GTA VI The Score").is_none() && idx.get("Flower").is_none());
+        lib.facts.get_mut("b2-9").unwrap()["trackNumber"] = json!(10);
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn independent_explicit_only_no_clean_or_repeated_tracks() {
+        for title in ["evermore", "Eminem"] {
+            for tag in [
+                " (Explicit)",
+                " [Explicit]",
+                " Explicit",
+                "(Explicit)",
+                " [Explicit] Bonus",
+                " (Clean)",
+                " (Clean) [Explicit]",
+            ] {
+                let mut lib = Library::new();
+                lib.add("a", title, title, 1..=6);
+                lib.add("b", &format!("{title}{tag}"), title, 7..=7);
+                assert_eq!(
+                    !lib.full().is_empty(),
+                    matches!(tag, " (Explicit)" | " [Explicit]"),
+                    "{tag}"
+                );
+                lib.facts.get_mut("b-7").unwrap()["trackNumber"] = json!(1);
+                assert!(lib.full().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_bins_and_clean_explicit_pairs_never_form_a_release() {
+        for leaf in ["音乐大杂烩", "雜燴", "Misc", "Various Artists", "群星"] {
+            assert!(Library::sample(leaf).full().is_empty(), "{leaf}");
+        }
+        let mut lib = Library::new();
+        let leaf = "Hyperdrama (Clean)";
+        lib.add("a", leaf, leaf, 1..=6);
+        lib.add("b", "Hyperdrama [Explicit]", leaf, 7..=7);
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn roots_mixed_and_non_leaf_directories() {
+        for leaf in [
+            "Justice",
+            "单曲",
+            "追更合集",
+            "Single",
+            "Downloads",
+            "unknown",
+            "Greatest Hits",
+            "Live",
+        ] {
+            assert!(Library::sample(leaf).full().is_empty(), "{leaf}");
+        }
+        let mut lib = Library::sample("Hyperdrama");
+        lib.add("c", "Other", "Hyperdrama/Child", 1..=2);
+        assert!(lib.full().is_empty());
+        for path in [
+            "file.flac",
+            "../Justice/Hyperdrama/t",
+            "/Music/Hyperdrama/t",
+            "D:\\Music\\Hyperdrama\\t",
+        ] {
+            assert!(crate::native::physical::parent(path).is_none())
+        }
+        assert_eq!(
+            crate::native::physical::parent("./Artist\\Album//t").as_deref(),
+            Some("Artist/Album")
+        );
+    }
+
+    #[test]
+    fn conflicting_evidence_and_track_coverage() {
+        for (id, k, v) in [
+            ("b", "imageHash", json!("other")),
+            ("b", "minYear", json!(2024)),
+            ("b", "maxYear", json!(0)),
+            ("b-7", "trackNumber", json!(0)),
+            ("b-7", "trackNumber", json!(9)),
+            ("b-7", "trackNumber", json!(6)),
+            ("b-7", "folderId", json!("another")),
+            ("a-2", "path", json!("Elsewhere/f")),
+            ("a-2", "path", Value::Null),
+        ] {
+            let mut lib = Library::sample("Hyperdrama");
+            lib.facts.get_mut(id).unwrap()[k] = v;
+            assert!(lib.full().is_empty(), "{id} {k}");
+        }
+        let mut lib = Library::sample("Hyperdrama");
+        lib.facts.get_mut("b-7").unwrap()["trackNumber"] = json!(8);
+        assert!(!lib.full().is_empty());
+        for id in ["a", "b"] {
+            lib.facts.get_mut(id).unwrap()["mbzAlbumId"] = json!(id)
+        }
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn old_groups_cannot_bridge_singles_to_an_album() {
+        let mut lib = Library::sample("Hyperdrama");
+        lib.add("c", "Fragment", "エレファントカシマシ 单曲", 1..=1);
+        let idx = lib.full();
+        assert!(idx.get("a").is_none());
+        assert_eq!(idx.get("c").unwrap().member_ids.len(), 2);
+    }
+
+    #[test]
+    fn narrow_old_collision_split() {
+        let mut lib = Library::new();
+        lib.add("a", "Music Box", "Music Box", 1..=6);
+        lib.add("b", "Music Box", "Singles", 1..=1);
+        lib.facts.get_mut("b").unwrap()["imageHash"] = json!("other");
+        assert!(!lib.full().is_empty());
+        for k in ["minYear", "maxYear"] {
+            lib.facts.get_mut("b").unwrap()[k] = json!(1995)
+        }
+        assert!(lib.full().is_empty());
+        lib.facts.get_mut("b-1").unwrap()["discNumber"] = json!(1);
+        assert!(!lib.full().is_empty());
+    }
+
+    #[test]
+    fn leaf_member_cap_and_dominant_album_are_strict() {
+        let name = "Hyperdrama";
+        let mut lib = Library::new();
+        lib.add("a", name, name, 1..=4);
+        for n in 5..=67 {
+            lib.add(&format!("b{n}"), &format!("Piece {n}"), name, n..=n);
+        }
+        assert_eq!(lib.full().get("a").unwrap().member_ids.len(), 64);
+        lib.add("extra", "One more", name, 68..=68);
+        assert!(lib.full().is_empty());
+        for suffix in ["Part B", "Hyperdrama Deluxe"] {
+            let mut lib = Library::new();
+            lib.add("a", name, name, 1..=6);
+            lib.add("b", suffix, name, 7..=10);
+            assert!(lib.full().is_empty());
+        }
+    }
+
+    #[test]
+    fn different_artist_ids_need_a_substantial_va_main_and_no_explicit() {
+        let mut lib = Library::sample("Hyperdrama");
+        let fragment = lib.rows.iter_mut().find(|r| r.identity.id == "b").unwrap();
+        fragment.public.as_mut().unwrap().edges[0].to.id = "different".into();
+        assert!(lib.full().is_empty());
+        lib.facts.get_mut("b").unwrap()["albumArtist"] = json!("Various Artists");
+        assert!(lib.full().is_empty());
+        lib.facts.get_mut("a").unwrap()["albumArtist"] = json!("Various Artists");
+        assert!(!lib.full().is_empty());
+        lib.rows
+            .iter_mut()
+            .find(|r| r.identity.id == "b")
+            .unwrap()
+            .public
+            .as_mut()
+            .unwrap()
+            .name = "Hyperdrama [Explicit]".into();
+        assert!(lib.full().is_empty());
+    }
+
+    #[test]
+    fn moves_into_and_out_of_a_child_invalidate_the_parent() {
+        let mut lib = Library::sample("Hyperdrama");
+        lib.add("c", "Elsewhere", "Elsewhere", 1..=1);
+        assert!(lib.full().get("a").is_some());
+        for (i, path) in ["Justice/Hyperdrama/Bonus/t", "Justice/Elsewhere/t"]
+            .into_iter()
+            .enumerate()
+        {
+            lib.store.begin(false, false);
+            lib.facts.get_mut("c-1").unwrap()["path"] = json!(path);
+            lib.feed("c-1");
+            assert_eq!(lib.index(&format!("next{i}")).get("a").is_some(), i == 1);
+        }
+        lib.store.begin(false, false);
+        lib.facts.get_mut("b-7").unwrap()["trackNumber"] = json!(1);
+        lib.feed("b-7");
+        lib.store.rollback(&mut lib.hints);
+        assert!(lib.index("next1").get("a").is_some());
+    }
+
+    #[test]
+    fn each_disc_starts_at_one_and_every_member_must_be_visible() {
+        let mut lib = Library::sample("Hyperdrama");
+        lib.facts.get_mut("b-7").unwrap()["discNumber"] = json!(2);
+        assert!(lib.full().is_empty());
+        lib.facts.get_mut("b-7").unwrap()["trackNumber"] = json!(1);
+        assert!(!lib.full().is_empty());
+        lib.store.begin(false, false);
+        lib.facts.get_mut("a").unwrap()["imageHash"] = json!("different");
+        lib.feed("a");
+        assert!(lib.index("g2").is_empty());
+        lib.facts.get_mut("a").unwrap()["imageHash"] = json!("cover");
+        lib.store.begin(false, false);
+        lib.feed("a");
+        lib.rows
+            .iter_mut()
+            .find(|r| r.identity.id == "b-7")
+            .unwrap()
+            .public = None;
+        assert!(lib.index("g3").is_empty());
+    }
+
+    #[test]
+    fn recovery_is_bound_and_moves_update_both_leaves() {
+        let mut lib = Library::sample("Hyperdrama");
+        lib.add("c", "Woman Worldwide", "Woman Worldwide", 1..=6);
+        assert!(lib.full().get("a").is_some());
+        lib.store = Store::new(&lib.root);
+        lib.hints.clear();
+        lib.store.recover(&manifest("other"));
+        assert!(lib.index("other").is_empty());
+        lib.store.recover(&manifest("g1"));
+        assert!(lib.index("g1").get("a").is_some());
+        lib.store.begin(false, false);
+        lib.feed("b-7");
+        assert!(!lib.store.pending());
+        lib.store.idle();
+        lib.store.begin(false, false);
+        lib.facts.get_mut("b-7").unwrap()["path"] = json!("Justice/Woman Worldwide/f");
+        lib.feed("b-7");
+        let idx = lib.index("g2");
+        assert!(idx.get("a").is_none());
+        assert_eq!(idx.get("b").unwrap().representative_id, "c");
+    }
+}
+
+mod pagination {
+    use super::*;
+    use std::sync::Mutex;
+
+    async fn service() -> (Mock, Arc<Mutex<Vec<usize>>>, Arc<AlbumIndex>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = Config {
+            upstream: format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            ..Default::default()
+        };
+        let log = Arc::new(Mutex::new(vec![]));
+        let calls = log.clone();
+        async fn origin(req: Request, calls: Arc<Mutex<Vec<usize>>>) -> axum::response::Response {
+            let mut q = form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+                .into_owned()
+                .collect::<HashMap<_, _>>();
+            let post = req.method() == axum::http::Method::POST;
+            let form = to_bytes(req.into_body(), 65536).await.unwrap();
+            if post && form.is_empty() {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            q.extend(form_urlencoded::parse(&form).into_owned());
+            let offset: usize = q["offset"].parse().unwrap();
+            let size: usize = q["size"].parse().unwrap();
+            calls.lock().unwrap().push(offset);
+            if q.get("genre").map(String::as_str) != Some("A & B") || size > 500 {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if q["u"] == "denied" || q["u"] == "expire" && offset > 0 {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            if q["type"] == "large" {
+                let rows = (offset..offset + size)
+                    .map(|i| json!({"id":i.to_string()}))
+                    .collect::<Vec<_>>();
+                return json!({"subsonic-response":{"status":"ok","albumList2":{"album":rows}}})
+                    .to_string()
+                    .into_response();
+            }
+            let ids = ["part", "main", "solo", "main", "other", "last", "tail"];
+            let start = if q["type"] == "repeat" { 0 } else { offset };
+            let page = ids.iter().skip(start).take(size);
+            if q["f"] == "xml" {
+                let rows = page.map(|id| format!(
+                    r#"<album id="{id}" name="A &amp; &quot;B&quot; &lt;C&gt;" sonaraMergedCount="7"/>"#
+                )).collect::<String>();
+                format!(r#"<subsonic-response status="ok"><albumList2>{rows}</albumList2></subsonic-response>"#).into_response()
+            } else {
+                let rows = page.map(|id| json!({"id":id})).collect::<Vec<_>>();
+                json!({"subsonic-response":{"status":"ok","albumList2":{"album":rows}}})
+                    .to_string()
+                    .into_response()
+            }
+        }
+        let app = Router::new().fallback(move |req: Request| origin(req, calls.clone()));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let index = Arc::new(discs());
+        (
+            Mock {
+                app: managed_router(cfg, Forward, Active(index.clone())).unwrap(),
+                task,
+                calls: Default::default(),
+            },
+            log,
+            index,
+        )
+    }
+    fn url(user: &str, offset: usize, sort: &str) -> String {
+        format!("/rest/getAlbumList2.view?u={user}&f=json&type={sort}&genre=A+%26+B&size=2&offset={offset}")
+    }
+    fn ids(raw: &str) -> Vec<String> {
+        json_body(raw)["subsonic-response"]["albumList2"]["album"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap().into())
+            .collect()
+    }
+    #[tokio::test]
+    async fn far_offset_is_bounded_by_32_raw_pages() {
+        let (mock, log, _) = service().await;
+        assert!(ids(&mock.get(&url("web", 20_000, "large")).await).is_empty());
+        assert_eq!(
+            *log.lock().unwrap(),
+            (0..32).map(|i| i * 500).collect::<Vec<_>>()
+        );
+    }
+    #[tokio::test]
+    async fn fills_across_batches_and_resumes_without_duplicates() {
+        let (mock, log, _) = service().await;
+        let first = mock.get(&url("web", 0, "newest")).await;
+        assert_eq!(ids(&first), ["main", "solo"]);
+        assert_eq!(
+            json_body(&first)["subsonic-response"]["albumList2"]["album"][0]["sonaraMergedCount"],
+            2
+        );
+        assert_eq!(
+            ids(&mock.get(&url("web", 2, "newest")).await),
+            ["other", "last"]
+        );
+        assert_eq!(ids(&mock.get(&url("web", 4, "newest")).await), ["tail"]);
+        assert_eq!(*log.lock().unwrap(), [0, 2, 3, 5, 6]);
+    }
+    #[tokio::test]
+    async fn credentials_filters_and_generation_are_isolated() {
+        let (mock, log, index) = service().await;
+        for next in [
+            url("other", 2, "newest"),
+            url("web", 2, "byYear"),
+            format!("{}&p=second", url("web", 2, "newest")),
+            format!("{}&musicFolderId=2", url("web", 2, "newest")),
+            url("web", 2, "newest"),
+        ] {
+            mock.get(&url("web", 0, "newest")).await;
+            if next == url("web", 2, "newest") {
+                index.invalidate_cursors()
+            }
+            log.lock().unwrap().clear();
+            assert_eq!(ids(&mock.get(&next).await), ["other", "last"]);
+            assert_eq!(log.lock().unwrap()[0], 0);
+        }
+        for u in ["denied", "expire"] {
+            let (code, _) = mock
+                .call(
+                    Request::get(url(u, 0, "newest"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(code, 403);
+        }
+    }
+    #[tokio::test]
+    async fn post_xml_and_random_or_repeating_pages() {
+        let (mock, log, _) = service().await;
+        let (status, xml) = mock
+            .call(
+                Request::post("/rest/getAlbumList2?u=web")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "genre=A+%26+B&size=2&offset=0&f=xml&type=newest",
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(xml.matches("<album ").count(), 2);
+        assert!(!xml.contains("sonara"));
+        assert!(xml.contains("A &amp; &quot;B&quot; &lt;C&gt;"));
+        log.lock().unwrap().clear();
+        assert_eq!(ids(&mock.get(&url("web", 0, "random")).await), ["main"]);
+        assert_eq!(*log.lock().unwrap(), [0]);
+        log.lock().unwrap().clear();
+        assert_eq!(ids(&mock.get(&url("web", 0, "repeat")).await), ["main"]);
+        assert_eq!(*log.lock().unwrap(), [0, 2]);
+    }
+}

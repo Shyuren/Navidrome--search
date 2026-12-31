@@ -304,7 +304,7 @@ impl Default for Config {
                 .into(),
             allowlist_path: None,
             internal_web_token: None,
-            beta_register_url: "https://virtue.qzz.io/beta".into(),
+            beta_register_url: "https://music.example.com/beta".into(),
         }
     }
 }
@@ -481,7 +481,7 @@ mod tests {
         ];
         let defaults = read(&vars, false).unwrap().http;
         assert!(defaults.allowlist_path.is_none());
-        assert_eq!(defaults.beta_register_url, "https://virtue.qzz.io/beta");
+        assert_eq!(defaults.beta_register_url, "https://music.example.com/beta");
 
         let blank = [vars.as_slice(), &[("SONARA_ALLOWLIST_PATH", "")]].concat();
         assert!(read(&blank, false).unwrap().http.allowlist_path.is_none());

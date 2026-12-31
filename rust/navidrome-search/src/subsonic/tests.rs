@@ -194,7 +194,7 @@ async fn send(client: &Pool, method: Method, path: &str, form: &str) -> Response
         .await
 }
 // Python 2c1b7078 visible_groups and standard_xml, synthetic pre-ranked rows.
-// Exercise V3-03 over TCP, including ordered URL/form input and literal escapes.
+// Preserve URL and form field order and literal escapes over TCP.
 struct Matrix;
 impl SearchHook for Matrix {
     async fn handle(&self, s: Search, _: Request, _: Pool) -> Response {

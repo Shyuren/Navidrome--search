@@ -1,9 +1,10 @@
+# 把示例域名换成自己的域名。诊断接口只允许从本机访问。
 # Use your own site address. Keep diagnostics on the local listener.
 music.example.com {
 	@localOnly path /statusz /statusz/* /metrics /metrics/*
 	respond @localOnly 404
 
 	reverse_proxy 127.0.0.1:4534 {
-		header_up -X-Sonara-Internal-Token
+		header_up -X-Sonara-*
 	}
 }

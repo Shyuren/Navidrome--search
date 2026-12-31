@@ -1,4 +1,4 @@
-"""Outbound privacy gate for M6 discovery.
+"""Filter private information before querying public sources.
 
 Only the cleaned public album title may leave the host.  Every rejection is
 reported as a sanitized reason code; private identifiers are never echoed.

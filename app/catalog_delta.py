@@ -227,7 +227,7 @@ async def scan_delta(source, checkpoint, deadline, *, clock=time.monotonic, slee
                 raise ScanRefused("manifest_" + difference)
         inventory_time = checkpoint.get("last_full_inventory_at")
         if inventory_time is not None:
-            # 持久化的构建时间戳是 Unix 秒，进程内测试 checkpoint 允许注入单调时钟
+            # 持久化的构建时间戳是 Unix 秒，进程内检查点可使用注入的单调时钟
             now = time.time() if inventory_time >= 1_000_000_000 else clock()
             if now - inventory_time >= 72 * 3600:
                 raise ScanRefused("inventory_due")
@@ -358,7 +358,7 @@ def probe_visible(reader, keys, revision, *, absent=()) -> bool:
 
 
 def evaluate_delta_latency(source, samples):
-    """验收门禁统计：校核至少 30 轮增量样本的 P95 延迟（DB<=10s，API<=60s）与可见性。"""
+    """检查至少 30 轮增量样本的 P95 延迟（DB<=10s，API<=60s）与可见性。"""
     limits = {"db": (1000, 10), "api": (100, 60)}
     size_limit, seconds = limits[source]
     samples = tuple(samples)

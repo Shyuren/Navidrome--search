@@ -1,4 +1,4 @@
-"""Reviewed public catalogue data for offline M6 builds. No network or library inputs."""
+"""Reviewed public catalogue data for offline builds. No network or library inputs."""
 
 from .sources import cache
 
@@ -26,7 +26,7 @@ RELEASES = {
 def reviewed_pages():
     """Append these pages to the public dump inventory before build(strict=True).
 
-    Requires the M6 Pokémon and Ultraman roots. Conflicting definitions and
+    Requires the Pokémon and Ultraman roots. Conflicting definitions and
     missing parents fail normal entity validation. No title-based ID links.
     """
     # bgm.tv/subject/3022 and pokemon.co.jp/tv_movie/movie/1998/

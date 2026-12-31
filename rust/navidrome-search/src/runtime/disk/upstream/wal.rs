@@ -158,6 +158,7 @@ impl Upstream {
         let mut counts = sync::Counts::default();
         let mut rows = Vec::new();
         let linked = db.table_exists(None, "library_artist").map_err(storage)?;
+        let single_library = self.libraries.first().cloned();
         let artist_library = if linked {
             "NULL"
         } else if scalar(
@@ -166,7 +167,7 @@ impl Upstream {
         {
             "library_id"
         } else if self.libraries.len() == 1 {
-            self.libraries.first().unwrap()
+            single_library.as_deref().unwrap()
         } else {
             return Err(Error::Scope);
         };
@@ -204,6 +205,13 @@ impl Upstream {
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             let fields = [
+                "path",
+                "folder_id",
+                "track_number",
+                "disc_number",
+                "image_hash",
+                "min_year",
+                "max_year",
                 "missing",
                 "album_id",
                 "artist_id",
@@ -324,10 +332,7 @@ impl Upstream {
                             &data,
                             sync::SourceKind::Db,
                         )?;
-                        if kind == Kind::Album && !probe {
-                            self.album_hints
-                                .observe(&cursor, &library.to_string(), updated, &data);
-                        }
+                        self.observe(&row, &data);
                         if let Some(m) = matched.as_deref_mut() {
                             m.accept(row)?
                         } else {

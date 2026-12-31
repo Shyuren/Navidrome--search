@@ -1,5 +1,5 @@
 //! Complete alias keys. No initials, fuzzy forms, substrings or Latin compaction.
-//! Tables are the checked-in T-21 pypinyin/zhconv/casefold export also used by
+//! Tables are the checked-in pypinyin/zhconv/casefold export also used by
 //! analysis. Japanese Han readings must arrive as curated aliases: a character
 //! conversion is never evidence of a Japanese pronunciation.
 use regex::Regex;
@@ -38,7 +38,7 @@ pub(super) fn norm(input: &str) -> String {
     let chars: Vec<_> = folded.chars().collect();
     let mut result = String::new();
     for (i, c) in chars.iter().copied().enumerate() {
-        // Match T-21's optional syllabic n separator before punctuation folding.
+        // Handle the optional syllabic n separator before punctuation folding.
         if matches!(c, '\'' | '’')
             && i > 0
             && chars[i - 1] == 'n'

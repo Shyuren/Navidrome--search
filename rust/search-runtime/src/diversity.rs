@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::num::NonZeroU8;
 
-/// ADR-09. First-ranked copy of each recording before any second
-/// copies. Each pass alternates non-insert and insert runs, preserving
+/// Rank each recording's best match before any repeat
+/// appearances. Each pass alternates non-insert and insert runs, preserving
 /// input rank within each lane and borrowing unused capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkKbDiversityPolicy {
@@ -42,7 +42,7 @@ impl WorkKbDiversityPolicy {
             && !rid.chars().any(|c| c.is_whitespace() || c.is_control())
     }
 
-    /// Reapply ADR-09 after authorization and alias merging. Preserve the slots
+    /// Reapply diversity rules after authorization and alias merging. Preserve the slots
     /// of unrelated literal hits and other kinds. Only permute verified KB songs.
     pub fn interleave<T>(
         &self,

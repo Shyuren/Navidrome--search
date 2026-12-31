@@ -1,14 +1,11 @@
-"""Frozen M6 v1 shared contract for discovery, album, sync and rollout work.
+"""Shared types for work discovery, album matching, sync and publication.
 
-This module is the P2 baseline shared by T-27a through T-27d. It contains only
-structural contracts, limits, sanitized name checks and strict L3 parsing. It
-performs no I/O, reads no credentials and never sends library content outbound.
+The types, limits and parsers here validate names and model responses in memory.
+They perform no I/O and never read credentials or send library data.
 """
 
 from __future__ import annotations
 
-# M6 冻结共享契约：供发现（T-27a）、专辑绑定（T-27b）、增量轮询（T-27c）与灰度发布（T-27d）共用。
-# 本文件刻意保持纯内存无 I/O，不读凭据也不外发数据，改动常量阈值或正则会直接影响上下游校验门禁。
 import json
 import math
 import os
@@ -31,7 +28,7 @@ L3_MAX_BYTES = 2048
 L3_MIN_CONFIDENCE = 0.95
 L3_NAME_MAX_LENGTH = 96
 
-# Album evidence score components from the M6 architecture contract.
+# Weights for each source of album matching evidence.
 ALBUM_SCORE_CANONICAL_NAME = 400
 ALBUM_SCORE_SOUNDTRACK_RELEASE = 300
 ALBUM_SCORE_AUTHORITATIVE_TYPE = 200
@@ -42,13 +39,13 @@ ALBUM_REQUIRED_SCORE_COMPONENTS = (
     ALBUM_SCORE_AUTHORITATIVE_TYPE,
 )
 
-# T-27c incremental batching and inventory limits.
+# Incremental batching and inventory limits.
 DELTA_BATCH_MAX = 512
 DELTA_KEY_ROWS_MAX = 2048
 MAX_FULL_INVENTORY_AGE_HOURS = 72
 SYNC_LOOKBACK_SECONDS = 302
 
-# Frozen M5a/E2 projection limits shared with the sidecar contract.
+# Projection limits shared with the sidecar contract.
 RUST_MAX_WORKS = 32
 RUST_MAX_CREDITS = 32
 RUST_SNAPSHOT_COMPACT_SEGMENTS = 32
@@ -309,7 +306,7 @@ class FactSet:
 
 @dataclass(frozen=True)
 class AlbumDecision:
-    """Controlled album-to-work binding decision from T-27b."""
+    """Record whether the evidence supports linking an album to a work."""
 
     album_key: str
     wid: str | None = None
@@ -325,7 +322,7 @@ class AlbumDecision:
 
 @dataclass(frozen=True)
 class ValidatedProjection:
-    """Validated per-song projection shared by T-27b and T-27c."""
+    """Validated song data shared by album matching and incremental sync."""
 
     base_digest: str
     aliases: tuple[str, ...] = ()
@@ -342,7 +339,7 @@ class ValidatedProjection:
 
 @dataclass(frozen=True)
 class StagedDelta:
-    """Staged incremental batch from T-27c before Coordinator publication."""
+    """Incremental changes awaiting publication by the coordinator."""
 
     events: tuple = ()
     affected_albums: tuple[str, ...] = ()
@@ -360,7 +357,7 @@ class StagedDelta:
 
 @dataclass(frozen=True)
 class CandidatePlan:
-    """Rollout candidate build/switch plan consumed by T-27d."""
+    """Plan for building a candidate index and switching readers to it."""
 
     generation: str = ""
     base_generation: str = ""

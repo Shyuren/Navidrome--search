@@ -259,6 +259,7 @@ pub(crate) fn pooled(
                         .get::<Arc<crate::album_merge::AlbumIndex>>()
                         .cloned();
                     let response = match album_route {
+                        Some(albums::Route::List2) => albums::list2(request, pool).await,
                         Some(albums::Route::Details(detail)) => {
                             albums::details(request, pool, detail).await
                         }

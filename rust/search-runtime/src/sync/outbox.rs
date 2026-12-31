@@ -161,8 +161,17 @@ impl Outbox {
             None => Ok(baseline()),
         }
     }
-    pub(crate) fn matches_shadow(&self, id: &str) -> Result<bool> {
+    pub(crate) fn matches_shadow(&self, id: &str, inline: Option<&str>) -> Result<bool> {
         self.idle()?;
+        // Compare the exact verified bytes when available, avoiding a second
+        // digest. Large checkpoints still use the streaming blob reader.
+        if let Some(body) = inline {
+            let rows = self.db.query(
+                "SELECT 1 FROM checkpoint WHERE singleton=1 AND CAST(body AS BLOB)=CAST(? AS BLOB)",
+                &[body],
+            )?;
+            return Ok(!rows.is_empty());
+        }
         Ok(self.db.baseline_hash()? == id)
     }
     pub(crate) fn reuse(&self, cp: Checkpoint) -> Result<Checkpoint> {

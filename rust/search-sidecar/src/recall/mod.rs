@@ -71,7 +71,7 @@ fn quota(n: usize, kb: bool) -> (usize, usize) {
     }
 }
 
-/// An immutable generation. T-18 owns lease issuance, expiry and calls release on disconnect.
+/// An immutable generation. The server issues leases, expires them and releases them on disconnect.
 pub struct Engine {
     kb_window: Duration,
     work_kb: crate::work_kb::WorkKbHandle,

@@ -105,7 +105,7 @@ pub fn projection_digest(row: &Doc) -> R<String> {
     let bytes = canonical(&[crate::store::base_doc(row)])?;
     Ok(format!("{:x}", Sha256::digest(&bytes[1..bytes.len() - 1])))
 }
-/// Exact T-21 private lookup. No matcher or network is used in this process.
+/// Exact private lookup. No matcher or network is used in this process.
 pub struct BindingLookup {
     has_rid: bool,
     conn: Connection,
@@ -161,7 +161,7 @@ impl BindingLookup {
         if credit.name != name {
             return Err(Error::Corrupt);
         }
-        // T-21 display() keeps the first occurrence of each raw name in this order.
+        // display() keeps the first occurrence of each raw name in this order.
         let mut query = self
             .kb
             .prepare_cached(

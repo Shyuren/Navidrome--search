@@ -526,7 +526,7 @@ async def source_parts(source, *, enrich=None, check_owner=None, max_dangling_ed
 
 
 def validate_projection(base_doc, aliases, work_refs):
-    """独立校验 M6 作品增强提案（别名与 WorkRef），确保不改写底层已挂载基础文档的字节内容。"""
+    """单独校验作品信息（别名与 WorkRef），确保不改写底层已挂载基础文档的字节内容。"""
     from app.m4_edge.wire import DEFS
     from app.m4_edge.wire import validate as wire_validate
     from app.m5_kb.m6_contract import (

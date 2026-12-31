@@ -233,7 +233,7 @@ impl Spec {
         })
     }
 }
-/// Normalize only the legacy GET exception before V3-03 validates query/any.
+/// Normalize only the legacy GET exception before validating query/any.
 /// Keep the byte and pair limits on the original URI.
 pub async fn legacy_query(mut r: Request, next: axum::middleware::Next) -> Response {
     if r.method() == Method::GET && matches!(r.uri().path(), "/rest/search" | "/rest/search.view") {

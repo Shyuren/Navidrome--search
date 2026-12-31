@@ -272,7 +272,7 @@ class _Recall:
             return results
 
     def visible_entities(self, entities):
-        """过滤已被运行时墓碑标记删除的实体；手动测试源允许更新的 source_version 复活旧墓碑。"""
+        """过滤已删除的实体。未指定实例时，来源版本高于删除记录的实体重新可见。"""
         unknown = {(entity.kind, entity.id) for entity in entities
                    if (entity.kind, entity.id) not in self.deletion_cache}
         if unknown:

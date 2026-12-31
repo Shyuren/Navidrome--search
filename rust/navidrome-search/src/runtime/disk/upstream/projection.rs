@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::physical::field;
 use search_runtime::{
     search_sidecar::wire::{Doc, Version},
     EntityRef,
@@ -12,9 +13,18 @@ pub(super) fn missing(row: &Value) -> Result<bool> {
         _ => Err(Error::Invalid),
     }
 }
-fn field<'a>(row: &'a Value, camel: &str, snake: &str) -> &'a Value {
-    row.get(camel).unwrap_or(&row[snake])
+
+impl Upstream {
+    pub(super) fn observe(&mut self, record: &Record, row: &Value) {
+        let doc = &record.doc;
+        if doc.key.kind == Kind::Album {
+            self.album_hints
+                .observe(&doc.key.id, &doc.library, record.updated_at, row);
+        }
+        self.directories.observe(record, row, &self.album_hints);
+    }
 }
+
 fn text(value: &Value) -> Result<Option<String>> {
     serde_json::from_value(value.clone()).map_err(|_| Error::Invalid)
 }

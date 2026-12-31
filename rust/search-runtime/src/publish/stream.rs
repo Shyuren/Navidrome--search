@@ -70,7 +70,12 @@ fn open(root: &Path, id: &str) -> Result<File> {
 }
 // Only these two disk readers can mint a proof. The control gate binds it
 // to the pending manifest again before Finish and activation.
-pub(crate) struct VerifiedShadow(String);
+pub(crate) struct VerifiedShadow(String, Option<Vec<u8>>);
+impl VerifiedShadow {
+    pub(super) fn inline(&self) -> Option<&str> {
+        std::str::from_utf8(self.1.as_deref()?).ok()
+    }
+}
 impl journal::ShadowProof for VerifiedShadow {
     fn matches(&self, id: &str) -> bool {
         self.0 == id
@@ -80,12 +85,26 @@ pub(super) fn verify(root: &Path, id: &str, value: &impl Serialize) -> Result<Ve
     let mut disk = Compare(BufReader::with_capacity(BLOCK, open(root, id)?));
     let digest = encode(&mut disk, value)?;
     ensure(disk.0.fill_buf()?.is_empty() && digest == id)?;
-    Ok(VerifiedShadow(digest))
+    Ok(VerifiedShadow(digest, None))
 }
 pub(super) fn load(root: &Path, id: &str) -> Result<(Checkpoint, VerifiedShadow)> {
-    let mut disk = BufReader::with_capacity(BLOCK, Hashing(open(root, id)?, Sha256::new()));
+    // Avoid per-byte reader dispatch on the lease acquisition path. Bound
+    // the extra buffer even if the file grows after the metadata check.
+    const INLINE_LIMIT: u64 = 1024 * 1024;
+    let file = open(root, id)?;
+    let len = file.metadata()?.len();
+    if len <= INLINE_LIMIT {
+        let mut bytes = Vec::with_capacity(len as usize + 1);
+        file.take(len + 1).read_to_end(&mut bytes)?;
+        ensure(bytes.len() as u64 == len && hash(&bytes) == id)?;
+        return Ok((
+            serde_json::from_slice(&bytes)?,
+            VerifiedShadow(id.to_owned(), Some(bytes)),
+        ));
+    }
+    let mut disk = BufReader::with_capacity(BLOCK, Hashing(file, Sha256::new()));
     let cp = serde_json::from_reader(&mut disk)?;
     let digest = format!("{:x}", disk.into_inner().1.finalize());
     ensure(digest == id)?;
-    Ok((cp, VerifiedShadow(digest)))
+    Ok((cp, VerifiedShadow(digest, None)))
 }

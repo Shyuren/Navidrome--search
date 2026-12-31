@@ -1,5 +1,5 @@
 //! The checkpoint is ordered by kind (album, artist, song). Only duplicates
-//! survive the first pass. Song totals piggyback on view installation.
+//! and physical candidates survive the first pass. Count songs at view installation.
 use search_runtime::{
     isolation::Member,
     search_sidecar::{
@@ -12,6 +12,8 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+
+pub(crate) mod directory;
 
 pub(crate) fn norm(raw: &str) -> String {
     // Precomposed kana, unified Han and plain ASCII need no compatibility
@@ -57,6 +59,7 @@ fn disc(raw: &str) -> Option<(&str, u32)> {
 
 #[derive(Default)]
 pub(crate) struct Hints(HashMap<String, Hint>);
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Hint {
     updated: i64,
     library: String,
@@ -80,6 +83,7 @@ impl Hints {
         let artist = field(&["albumArtist", "album_artist", "artist"]);
         let cover = field(&["coverArt", "cover_art", "coverArtId", "cover_art_id"]);
         let mbid = field(&[
+            "mbzAlbumId",
             "mbid",
             "musicBrainzId",
             "mbz_album_id",
@@ -358,7 +362,125 @@ fn generic_core(title: &str) -> bool {
     }
     true
 }
-#[derive(Default)]
+// Evidence for one complete physical album membership, never a tag path.
+struct ReleasePart {
+    id: String,
+    title: String,
+    artist: String,
+    credit: String,
+    mbid: String,
+    group: String,
+    year: u64,
+    image: i64,
+    songs: usize,
+}
+
+fn forbidden(leaf: &str) -> bool {
+    leaf.is_empty()
+        || matches!(leaf, "misc" | "miscellaneous" | "various artists" | "群星")
+        || [
+            "单曲",
+            "單曲",
+            "single",
+            "downloads",
+            "unknown",
+            "追更",
+            "杂烩",
+            "雜燴",
+        ]
+        .iter()
+        .any(|s| leaf.contains(s))
+        || leaf != "†" && is_generic_title(leaf)
+}
+
+fn edition_root(title: &str) -> Option<(&str, bool)> {
+    let explicit = [" (explicit)", " [explicit]"]
+        .into_iter()
+        .find_map(|tag| title.strip_suffix(tag));
+    let base = explicit.unwrap_or(title);
+    let root = [" (deluxe)", " [deluxe]", " deluxe"]
+        .into_iter()
+        .find_map(|tag| base.strip_suffix(tag))
+        .unwrap_or(base);
+    (!root.is_empty() && !words(root).any(|w| matches!(w, "clean" | "explicit" | "deluxe")))
+        .then_some((root, explicit.is_some()))
+}
+
+fn release(
+    leaf: &str,
+    mut parts: Vec<ReleasePart>,
+    positions: HashMap<u32, HashSet<u32>>,
+) -> Option<Vec<String>> {
+    if !(2..=64).contains(&parts.len()) || forbidden(leaf) || positions.is_empty() {
+        return None;
+    }
+    parts.sort_unstable_by(|a, b| b.songs.cmp(&a.songs).then(a.id.cmp(&b.id)));
+    let main = &parts[0];
+    if main.year == 0
+        || main.artist.is_empty()
+        || main.title != leaf
+        || main.songs == parts[1].songs
+        || parts.iter().any(|p| {
+            p.year != main.year
+                || p.artist.is_empty()
+                || p.credit == leaf
+                || p.title != "†" && is_generic_title(&p.title)
+                || disc(&p.title).is_some()
+        })
+    {
+        return None;
+    }
+    for values in [
+        parts.iter().map(|p| &p.mbid).collect::<HashSet<_>>(),
+        parts.iter().map(|p| &p.group).collect(),
+    ] {
+        if values.iter().filter(|v| !v.is_empty()).count() > 1 {
+            return None;
+        }
+    }
+    let (root, _) = edition_root(leaf)?;
+    let mut edition = false;
+    let mut explicit = false;
+    let mut same_root = true;
+    for p in &parts {
+        let (base, tag) = edition_root(&p.title)?;
+        edition |= base != p.title;
+        explicit |= tag;
+        same_root &= base == root;
+    }
+    let va = main.songs >= 4 && compilation_credit(&main.credit) && !explicit;
+    if !va && parts.iter().any(|p| p.artist != main.artist) {
+        return None;
+    }
+    let total = parts.iter().map(|p| p.songs).sum::<usize>();
+    if edition {
+        if !same_root || main.songs * 3 < total * 2 {
+            return None;
+        }
+    } else if main.songs < 4
+        || main.image == 0
+        || parts[1..]
+            .iter()
+            .any(|p| p.songs > 3 || p.image != main.image)
+    {
+        return None;
+    }
+    if positions.values().map(HashSet::len).sum::<usize>() != total
+        || positions.values().any(|tracks| {
+            let max = tracks.iter().max().copied().unwrap_or_default() as usize;
+            !tracks.contains(&1) || tracks.len() * 5 < max * if edition { 5 } else { 4 }
+        })
+    {
+        return None;
+    }
+    Some(parts.into_iter().map(|p| p.id).collect())
+}
+
+fn compilation_credit(name: &str) -> bool {
+    matches!(name, "various artists" | "v.a." | "群星" | "オムニバス")
+}
+
+#[derive(Default, Clone)]
 struct Album {
     id: String,
     title: String,
@@ -417,10 +539,7 @@ impl Album {
         }
     }
     fn compilation_credit(&self) -> bool {
-        matches!(
-            self.aa.as_str(),
-            "various artists" | "v.a." | "群星" | "オムニバス"
-        )
+        compilation_credit(&self.aa)
     }
     fn various(&self) -> bool {
         self.compilation_credit() || matches!(self.aa.as_str(), "various" | "v.a" | "va")
@@ -457,6 +576,7 @@ impl Album {
 }
 #[derive(Default)]
 pub struct AlbumIndex {
+    cursor_epoch: std::sync::atomic::AtomicU64,
     by_id: HashMap<String, Arc<Group>>,
 }
 pub(crate) struct Group {
@@ -470,20 +590,29 @@ pub(crate) struct Group {
     pub total_duration: u64,
 }
 impl AlbumIndex {
+    pub(crate) fn invalidate_cursors(&self) {
+        self.cursor_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    pub(crate) fn cursor_epoch(&self) -> u64 {
+        self.cursor_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub(crate) fn get(&self, id: &str) -> Option<&Arc<Group>> {
         self.by_id.get(id)
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }
-    fn insert(&mut self, mut members: Vec<Album>) {
+    fn insert(&mut self, members: Vec<Album>) {
+        self.insert_group(members, false)
+    }
+    fn insert_group(&mut self, mut members: Vec<Album>, physical: bool) {
         if !(2..=64).contains(&members.len()) {
             return;
         }
         members.sort_unstable_by(|a, b| {
-            a.cover
-                .is_empty()
-                .cmp(&b.cover.is_empty())
+            (!physical && a.cover.is_empty())
+                .cmp(&(!physical && b.cover.is_empty()))
                 .then(b.songs.cmp(&a.songs))
                 .then(a.id.cmp(&b.id))
         });
@@ -557,11 +686,22 @@ impl AlbumIndex {
 }
 #[derive(Default)]
 pub(crate) struct Builder {
+    leaves: Vec<Vec<String>>,
     buckets: Vec<(String, Vec<Album>)>,
     lookup: HashMap<String, (usize, usize)>,
 }
 impl Builder {
+    #[cfg(test)]
     pub fn new(rows: &[Member], hints: &Hints) -> Self {
+        Self::with_leaves(rows, hints, vec![], None)
+    }
+    pub fn with_leaves(
+        rows: &[Member],
+        hints: &Hints,
+        leaves: Vec<Vec<String>>,
+        store: Option<&directory::Store>,
+    ) -> Self {
+        let required: HashSet<_> = leaves.iter().flatten().collect();
         let end = rows.partition_point(|r| r.identity.kind == "album");
         let mut titles = HashMap::with_capacity(end);
         let mut duplicates: Vec<Vec<_>> = vec![];
@@ -601,16 +741,20 @@ impl Builder {
         }
         let mut result = Self::default();
         let mut need = HashMap::new();
-        for ((library, title), (_, slot)) in titles {
-            let Some(slot) = slot else { continue };
-            let docs = std::mem::take(&mut duplicates[slot]);
+        for ((library, title), (first, slot)) in titles {
+            let docs = match slot {
+                Some(slot) => std::mem::take(&mut duplicates[slot]),
+                None if required.contains(&first.0.key.id) => vec![first],
+                None => continue,
+            };
             let bucket = result.buckets.len();
             let mut albums = Vec::with_capacity(docs.len());
             for (d, updated, disc_num) in docs {
                 let id = &d.key.id;
-                let hint = hints
-                    .0
-                    .get(id)
+                let current = hints.0.get(id);
+                let stored = store.filter(|_| current.is_none()).and_then(|s| s.hint(id));
+                let hint = current
+                    .or(stored.as_ref())
                     .filter(|h| h.updated == updated && h.library == *library);
                 let name = disc(&d.name)
                     .map(|(base, _)| base)
@@ -674,6 +818,7 @@ impl Builder {
                 }
             }
         }
+        result.leaves = leaves;
         result
     }
     pub fn count(&mut self, d: &Doc) {
@@ -688,7 +833,36 @@ impl Builder {
             }
         }
     }
+    #[cfg(test)]
     pub fn finish(self) -> AlbumIndex {
+        self.build(None)
+    }
+    pub fn finish_with(self, store: &directory::Store) -> AlbumIndex {
+        self.build(Some(store))
+    }
+    fn build(self, store: Option<&directory::Store>) -> AlbumIndex {
+        let mut proposals = Vec::new();
+        for ids in self.leaves {
+            let members: Option<Vec<_>> = ids
+                .iter()
+                .map(|id| {
+                    let &(bucket, i) = self.lookup.get(id)?;
+                    let album = &self.buckets[bucket].1[i];
+                    if album.songs == 0 || album.fallback.0 != 0 && album.songs != album.fallback.0
+                    {
+                        return None;
+                    }
+                    let mut member = album.clone();
+                    if member.ms == 0 {
+                        member.ms = member.fallback.1;
+                    }
+                    Some(member)
+                })
+                .collect();
+            if let Some(members) = members {
+                proposals.push(members)
+            }
+        }
         let mut index = AlbumIndex::default();
         for (title, mut albums) in self.buckets {
             for a in &mut albums {
@@ -699,7 +873,35 @@ impl Builder {
                     a.ms = a.fallback.1;
                 }
             }
-            index.cluster(&title, albums)
+            if albums.len() > 1 {
+                index.cluster(&title, albums)
+            }
+        }
+        if let Some(store) = store {
+            let split: Vec<_> = index
+                .by_id
+                .iter()
+                .filter(|(id, g)| **id == g.representative_id && store.collision(g))
+                .map(|(_, g)| g.clone())
+                .collect();
+            for group in split {
+                for id in &group.member_ids {
+                    index.by_id.remove(id);
+                }
+            }
+        }
+        // Never union overlapping components. A legacy group which reaches
+        // outside this leaf vetoes the entire proposal.
+        for members in proposals {
+            if members.iter().all(|a| {
+                index.get(&a.id).is_none_or(|g| {
+                    g.member_ids
+                        .iter()
+                        .all(|id| members.iter().any(|b| b.id == *id))
+                })
+            }) {
+                index.insert_group(members, true)
+            }
         }
         index
     }

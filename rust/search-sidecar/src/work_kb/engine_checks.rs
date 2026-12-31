@@ -510,7 +510,7 @@ fn gundam_seed_recording_rounds_survive_rank_and_legacy_reopen() {
             expected.iter().collect::<Vec<_>>()
         );
     }
-    // Restore the original leaf as an independent pre-ADR-09 snapshot.
+    // Restore the original leaf as an independent snapshot without diversity metadata.
     fs::remove_file(path.join("head.json")).unwrap();
     fs::remove_file(path.join("rids.bin")).unwrap();
     assert!(WorkKbHandle::open_readonly(&path, &identity).is_err());

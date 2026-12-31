@@ -81,7 +81,7 @@ impl Disk {
         &self,
         writer: &PublishAuthority,
         checkpoint: sync::Checkpoint,
-        hints: &crate::album_merge::Hints,
+        upstream: &mut upstream::Upstream,
         cursor: &PollCursor,
     ) -> journal::Result<()> {
         writer.installing(Install::View);
@@ -90,7 +90,14 @@ impl Disk {
         };
         let mut rows: HashMap<Kind, LibrariesById> = HashMap::new();
         let mut explicit: HashMap<Kind, HashMap<Box<str>, Box<str>>> = HashMap::new();
-        let mut albums = crate::album_merge::Builder::new(&checkpoint.rows, hints);
+        let hints = &upstream.album_hints;
+        let leaves = upstream.directories.install(&manifest, &checkpoint.rows);
+        let mut albums = crate::album_merge::Builder::with_leaves(
+            &checkpoint.rows,
+            hints,
+            leaves,
+            Some(&upstream.directories),
+        );
         for doc in checkpoint.rows.into_iter().filter_map(|row| row.public) {
             self.check_running()?;
             albums.count(&doc);
@@ -124,7 +131,7 @@ impl Disk {
         writer
             .check_cursor(cursor)
             .map_err(|_| journal::Failure::Invalid)?;
-        let albums = Arc::new(albums.finish());
+        let albums = Arc::new(albums.finish_with(&upstream.directories));
         *self.view.write().unwrap() = Some(View {
             albums,
             kb_source: writer.binding_source(&manifest)?,
@@ -278,13 +285,12 @@ impl Worker {
                         }
                     })?;
                 let manifest = self.writer.active()?.ok_or(journal::Failure::Invalid)?;
-                self.disk
-                    .view
-                    .write()
-                    .unwrap()
-                    .as_mut()
-                    .ok_or(journal::Failure::Invalid)?
-                    .stamp = manifest.stamp;
+                self.upstream.directories.rebind(&manifest);
+                let mut view = self.disk.view.write().unwrap();
+                let active = view.as_mut().ok_or(journal::Failure::Invalid)?;
+                active.stamp = manifest.stamp;
+                active.albums.invalidate_cursors();
+                drop(view);
                 self.disk
                     .control()
                     .refresh(|route| self.disk.probe(route))?;
@@ -371,7 +377,7 @@ impl Worker {
             .check_cursor(&cursor)
             .map_err(|_| journal::Failure::Invalid)?;
         self.disk
-            .install_checkpoint(&self.writer, cp, &self.upstream.album_hints, &cursor)?;
+            .install_checkpoint(&self.writer, cp, &mut self.upstream, &cursor)?;
         self.cursor = Some(cursor);
         super::trim_heap();
         Ok(())
@@ -409,9 +415,12 @@ impl Worker {
                     let changed = self.writer.active()? != prior;
                     if let Some(cp) = cp {
                         self.install(cp, false)?
-                    } else if self.disk.view.read().unwrap().is_none() {
+                    } else if self.upstream.directories.pending()
+                        || self.disk.view.read().unwrap().is_none()
+                    {
                         self.install(self.writer.current_checkpoint()?, false)?
                     }
+                    self.upstream.directories.idle();
                     return Ok(self.apply_rebind(time)? || changed);
                 }
                 Err(sync::Error::InventoryDue) => {
@@ -552,6 +561,11 @@ impl Worker {
                 a.reason = "none";
             }
             let result = self.cycle();
+            if result.is_err() {
+                self.upstream
+                    .directories
+                    .rollback(&mut self.upstream.album_hints);
+            }
             let diag = self.writer.diagnostic();
             if self.disk.cancel.check().is_err() {
                 break;
@@ -792,6 +806,13 @@ pub(super) fn start(
     };
     let mut defer_first_poll = false;
     if let Some(verified) = recovered {
+        if let Some(manifest) = worker
+            .writer
+            .active()
+            .map_err(|_| io::ErrorKind::InvalidData)?
+        {
+            worker.upstream.directories.recover(&manifest);
+        }
         let local = verified.needs_reprojection();
         let cp = verified.checkpoint();
         let invalid = io::ErrorKind::InvalidData;

@@ -313,7 +313,7 @@ fn hot_at(
     };
     batch.projection(row)
 }
-/// T-22 adapter. Mount must return a reader fixed at the supplied revision.
+/// Mount must return a reader fixed at the supplied revision.
 pub trait KbSnapshot: Send + Sync {
     fn work_snapshot(&self) -> Option<&WorkKbSnapshot> {
         None

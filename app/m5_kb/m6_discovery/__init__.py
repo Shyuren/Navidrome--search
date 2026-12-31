@@ -1,4 +1,4 @@
-"""M6 public-work discovery: L1-L3 adapters and SQLite dedup cache."""
+"""Discover works from public sources and cache results in SQLite."""
 
 from app.m5_kb.m6_contract import L3Config
 

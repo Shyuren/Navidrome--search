@@ -70,6 +70,7 @@ pub(super) enum Route {
     Pass,
     Details(Detail),
     List,
+    List2,
 }
 fn one<'a>(query: &'a Pairs, form: &'a Pairs, key: &str) -> Option<&'a str> {
     let mut values = query
@@ -86,6 +87,9 @@ pub(super) async fn route(request: &mut Request, path: &str, config: &Config) ->
         && config.subsonic != Mode::Passthrough
         && matches!(*request.method(), Method::GET | Method::POST)
     {
+        if op(path) == "/rest/getAlbumList2" {
+            return Some(Route::List2);
+        }
         request.extensions_mut().insert(Browsing);
         return Some(Route::List);
     }
@@ -198,7 +202,10 @@ fn folded(data: &[u8], index: &AlbumIndex, native: bool) -> Option<(String, usiz
     for key in ["albumList", "albumList2", "searchResult2", "searchResult3"] {
         if let Some(V::Obj(list)) = root.get_mut(key) {
             if let Some(V::Array(rows)) = list.get_mut("album") {
-                if fold(index, rows, json) {
+                if fold(index, rows, json) || !json && key == "albumList2" {
+                    if !json {
+                        strip_custom(&mut root)
+                    }
                     return Some((encode(root, json), 0));
                 }
             }
@@ -245,12 +252,14 @@ type CacheEntry = (Instant, std::sync::Weak<Group>, Cell);
 pub(super) struct Cache {
     slots: Semaphore,
     cells: Mutex<HashMap<String, CacheEntry>>,
+    cursors: Mutex<HashMap<String, Cursor>>,
 }
 impl Default for Cache {
     fn default() -> Self {
         Self {
             slots: Semaphore::new(8),
             cells: Default::default(),
+            cursors: Default::default(),
         }
     }
 }
@@ -475,7 +484,12 @@ fn number(row: &Obj, k: &str) -> u64 {
 }
 fn tracks(mut rows: Vec<Obj>) -> (Vec<V>, u64) {
     rows.sort_by(|a, b| {
-        let key = |row: &Obj| (number(row, "discNumber").max(1), number(row, "track"));
+        let key = |row: &Obj| {
+            (
+                number(row, "discNumber").max(1),
+                number(row, "track").max(number(row, "trackNumber")),
+            )
+        };
         key(a)
             .cmp(&key(b))
             .then_with(|| text(a, "title").cmp(text(b, "title")))
@@ -530,13 +544,15 @@ async fn aggregate(fetch: Arc<Fetch>) -> Option<Response> {
     // A restored snapshot can predate release-level MBIDs. Do not bridge
     // distinct releases when the current upstream has stronger evidence.
     let mut mbids = parts.iter().flatten().filter_map(|part| {
-        ["musicBrainzId", "mbid", "albumMbid"].iter().find_map(|k| {
-            part.album
-                .get(*k)?
-                .string()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-        })
+        ["mbzAlbumId", "musicBrainzId", "mbid", "albumMbid"]
+            .iter()
+            .find_map(|k| {
+                part.album
+                    .get(*k)?
+                    .string()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            })
     });
     if let Some(first) = mbids.next() {
         if mbids.any(|id| !id.eq_ignore_ascii_case(first)) {
@@ -569,9 +585,6 @@ async fn aggregate(fetch: Arc<Fetch>) -> Option<Response> {
         album.insert("name".into(), V::Str(group.display_name.clone()));
         album.insert("songCount".into(), V::Atom(count.to_string()));
         album.insert("duration".into(), V::Atom(duration.to_string()));
-        if !primary.json {
-            album.remove("sonaraMergedCount");
-        }
         if primary.json {
             album.insert(
                 "sonaraMergedCount".into(),
@@ -581,6 +594,9 @@ async fn aggregate(fetch: Arc<Fetch>) -> Option<Response> {
         if detail.kind == Kind::Sub {
             album.insert("song".into(), V::Array(songs));
             primary.root.insert("album".into(), V::Obj(primary.album));
+            if !primary.json {
+                strip_custom(&mut primary.root)
+            }
             body = encode(primary.root, primary.json);
         } else {
             album.insert("songs".into(), V::Array(songs));
@@ -637,4 +653,334 @@ pub(super) async fn details(request: Request, pool: Pool, detail: Detail) -> Res
         Ok(Some(response)) => response,
         _ => pool.forward(request).await,
     }
+}
+
+// Store only progress, never response bytes or credentials. Every request,
+// including a cursor hit at EOF, must still pass live upstream authorization.
+struct Cursor {
+    since: Instant,
+    index: std::sync::Weak<AlbumIndex>,
+    epoch: u64,
+    raw: usize,
+    seen: HashSet<String>,
+}
+
+impl Cache {
+    fn resume(&self, key: &str, index: &Arc<AlbumIndex>, offset: usize) -> Cursor {
+        let epoch = index.cursor_epoch();
+        let weak = Arc::downgrade(index);
+        let mut cursors = self.cursors.lock().unwrap();
+        if let Some(cursor) = cursors.remove(key) {
+            if cursor.since.elapsed() < Duration::from_secs(20)
+                && cursor.index.ptr_eq(&weak)
+                && cursor.epoch == epoch
+                && cursor.seen.len() <= offset
+            {
+                return cursor;
+            }
+        }
+        Cursor {
+            since: Instant::now(),
+            index: weak,
+            epoch,
+            raw: 0,
+            seen: HashSet::new(),
+        }
+    }
+
+    fn save(&self, key: String, cursor: Cursor) {
+        if cursor.seen.len() > 16384
+            || cursor.seen.iter().map(String::len).sum::<usize>() > 512 * 1024
+        {
+            return;
+        }
+        let mut cursors = self.cursors.lock().unwrap();
+        if cursors.len() >= 4 {
+            if let Some(old) = cursors
+                .iter()
+                .min_by_key(|(_, c)| c.since)
+                .map(|(k, _)| k.clone())
+            {
+                cursors.remove(&old);
+            }
+        }
+        cursors.insert(key, cursor);
+    }
+}
+
+struct ListParams {
+    query: Pairs,
+    form: Pairs,
+    size: usize,
+    offset: usize,
+}
+impl ListParams {
+    fn parse(request: &Request, body: &[u8]) -> Option<Self> {
+        let mut query = classify::pairs(request.uri().query().unwrap_or_default(), None).ok()?;
+        let mut form = classify::pairs(std::str::from_utf8(body).ok()?, None).ok()?;
+        for key in ["size", "offset", "type"] {
+            if query.iter().chain(&form).filter(|(k, _)| k == key).count() > 1 {
+                return None;
+            }
+        }
+        if one(&query, &form, "type").is_some_and(|v| v.eq_ignore_ascii_case("random"))
+            || query.iter().chain(&form).any(|(k, v)| {
+                matches!(k.as_str(), "callback" | "jsonp")
+                    || k == "f" && v.eq_ignore_ascii_case("jsonp")
+            })
+        {
+            return None;
+        }
+        let size = one(&query, &form, "size")
+            .unwrap_or("10")
+            .parse::<usize>()
+            .ok()?
+            .min(500);
+        let offset = one(&query, &form, "offset")
+            .unwrap_or("0")
+            .parse::<usize>()
+            .ok()?;
+        if size == 0 {
+            return None;
+        }
+        for pairs in [&mut query, &mut form] {
+            pairs.retain(|(k, _)| !matches!(k.as_str(), "offset" | "size"))
+        }
+        Some(Self {
+            query,
+            form,
+            size,
+            offset,
+        })
+    }
+    fn key(&self, request: &Request) -> String {
+        let mut bytes = serde_json::to_vec(&(
+            request.method().as_str(),
+            request.uri().path(),
+            &self.query,
+            &self.form,
+        ))
+        .unwrap();
+        for (k, v) in request.headers() {
+            if k != CONTENT_LENGTH {
+                bytes.push(0);
+                bytes.extend_from_slice(k.as_str().as_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(v.as_bytes());
+            }
+        }
+        search_runtime::journal::hash(&bytes)
+    }
+    fn page(&self, request: &Request, offset: usize, size: usize) -> Option<Request> {
+        let mut query = self.query.clone();
+        let mut form = self.form.clone();
+        let target = if *request.method() == Method::POST && !form.is_empty() {
+            &mut form
+        } else {
+            &mut query
+        };
+        target.extend([
+            ("offset".into(), offset.to_string()),
+            ("size".into(), size.to_string()),
+        ]);
+        let mut uri = request.uri().path().to_owned();
+        if !query.is_empty() {
+            uri.push('?');
+            uri.push_str(&crate::native::query(&query));
+        }
+        let mut page = Request::builder()
+            .method(request.method())
+            .uri(uri)
+            .body(Body::from(crate::native::query(&form)))
+            .ok()?;
+        *page.headers_mut() = request.headers().clone();
+        for name in [
+            CONTENT_LENGTH,
+            IF_NONE_MATCH,
+            IF_MODIFIED_SINCE,
+            RANGE,
+            IF_RANGE,
+        ] {
+            page.headers_mut().remove(name);
+        }
+        Some(page)
+    }
+}
+
+pub(super) async fn list2(request: Request, pool: Pool) -> Response {
+    let deadline = Instant::now() + pool.config.request_timeout;
+    timeout_at(deadline, list_pages(request, pool, deadline))
+        .await
+        .unwrap_or_else(|_| failure(502))
+}
+
+async fn list_pages(mut request: Request, pool: Pool, deadline: Instant) -> Response {
+    let body = if request.method() == Method::POST {
+        let Ok(Some(bytes)) = classify::read(&mut request, false).await else {
+            return failure(400);
+        };
+        if !bytes.is_empty()
+            && !request
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                })
+        {
+            return pool.search(request, deadline).await;
+        }
+        bytes
+    } else {
+        Bytes::new()
+    };
+    let index = request
+        .extensions()
+        .get::<Arc<AlbumIndex>>()
+        .unwrap()
+        .clone();
+    let cache = request.extensions().get::<Arc<Cache>>().unwrap().clone();
+    let Some(params) = ListParams::parse(&request, &body) else {
+        return fold_response(
+            pool.search(request, deadline).await,
+            &index,
+            "/rest/getAlbumList2",
+        )
+        .await;
+    };
+    let key = params.key(&request);
+    let mut cursor = cache.resume(&key, &index, params.offset);
+    let mut output = Vec::new();
+    let mut pages = HashSet::new();
+    let mut envelope = None;
+    let mut budget = LIMIT * 4;
+    for _ in 0..32 {
+        let batch = params
+            .offset
+            .saturating_sub(cursor.seen.len())
+            .saturating_add(params.size)
+            .min(500);
+        let Some(page) = params.page(&request, cursor.raw, batch) else {
+            return failure(400);
+        };
+        let mut response = pool.search(page, deadline).await;
+        if response.status() != 200 {
+            return response;
+        }
+        if response
+            .headers()
+            .get(CONTENT_ENCODING)
+            .is_some_and(|v| v != "identity")
+        {
+            return failure(502);
+        }
+        let Ok(data) = to_bytes(std::mem::take(response.body_mut()), LIMIT).await else {
+            return failure(502);
+        };
+        let json = !data.trim_ascii_start().starts_with(b"<");
+        let Some(mut root) = decode(&data) else {
+            return failure(502);
+        };
+        if root.get("status").and_then(V::string) != Some("ok") || root.contains_key("error") {
+            *response.body_mut() = Body::from(data);
+            return response;
+        }
+        if !json && !xml_safe(&root) {
+            return failure(502);
+        }
+        let Some(V::Obj(list)) = root.get_mut("albumList2") else {
+            return failure(502);
+        };
+        let rows = match list.remove("album") {
+            Some(V::Array(rows)) => rows,
+            Some(V::Atom(value)) if value == "null" => vec![],
+            None => vec![],
+            _ => return failure(502),
+        };
+        if let Some((_, _, is_json)) = &envelope {
+            if json != *is_json {
+                return failure(502);
+            }
+        } else {
+            envelope = Some((response, root, json));
+        }
+        let n = rows.len();
+        let mut fingerprint = Vec::new();
+        for row in &rows {
+            let Some(id) = row
+                .object()
+                .and_then(|m| m.get("id"))
+                .and_then(V::string)
+                .filter(|v| !v.is_empty() && v.len() <= 1024)
+            else {
+                return failure(502);
+            };
+            fingerprint.extend_from_slice(&id.len().to_le_bytes());
+            fingerprint.extend_from_slice(id.as_bytes());
+        }
+        if n == 0 || !pages.insert(search_runtime::journal::hash(&fingerprint)) {
+            break;
+        }
+        let before = output.len();
+        for row in rows {
+            let V::Obj(mut row) = row else { unreachable!() };
+            // Resume at the first unconsumed raw row. Fetch any tail live
+            // on the next request so a cursor never bypasses authorization.
+            cursor.raw += 1;
+            index.project(&mut row, json);
+            let id = text(&row, "id");
+            if cursor.seen.insert(id.to_owned()) && cursor.seen.len() > params.offset {
+                output.push(V::Obj(row));
+                if output.len() == params.size {
+                    break;
+                }
+            }
+        }
+        if output.len() > before {
+            let Some(left) = budget.checked_sub(data.len()) else {
+                return failure(502);
+            };
+            budget = left;
+        }
+        if output.len() == params.size || n < batch {
+            break;
+        }
+    }
+    let Some((mut response, mut root, json)) = envelope else {
+        return failure(502);
+    };
+    let Some(V::Obj(list)) = root.get_mut("albumList2") else {
+        return failure(502);
+    };
+    list.insert("album".into(), V::Array(output));
+    if !json {
+        strip_custom(&mut root)
+    }
+    replace(&mut response, encode(root, json));
+    cache.save(key, cursor);
+    response
+}
+
+fn strip_custom(row: &mut Obj) {
+    row.retain(|key, value| {
+        if key.starts_with("sonara") {
+            return false;
+        }
+        match value {
+            V::Obj(o) => strip_custom(o),
+            V::Array(values) => {
+                for v in values {
+                    if let V::Obj(o) = v {
+                        strip_custom(o)
+                    }
+                }
+            }
+            _ => (),
+        }
+        true
+    });
 }

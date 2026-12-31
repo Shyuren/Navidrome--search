@@ -1,5 +1,6 @@
+# 把下面的规则放进现有 HTTPS 站点的 server 块。诊断接口只允许从本机访问。
 # Inside the existing TLS server block for music.example.com.
-# Keep diagnostics local and strip the internal token on every proxy route.
+# Keep diagnostics local.
 location = /statusz { return 404; }
 location ^~ /statusz/ { return 404; }
 location = /metrics { return 404; }
@@ -8,7 +9,6 @@ location ^~ /metrics/ { return 404; }
 location / {
     proxy_pass http://127.0.0.1:4534;
     proxy_http_version 1.1;
-    proxy_set_header X-Sonara-Internal-Token "";
     proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $remote_addr;

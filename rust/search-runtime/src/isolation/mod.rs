@@ -411,8 +411,8 @@ pub(crate) fn project(rows: &mut [Member], policy: &Policy, incremental: bool) -
             match rows.binary_search_by(|m| slot(m).cmp(&key)) {
                 Ok(index) => {
                     let target = &rows[index];
-                    // M6 already knows the native D set from the proof pass.
-                    // Its gate prunes hidden links before preflight counts them.
+                    // The proof pass identified hidden targets. Exclude their
+                    // links before counting edges during preflight.
                     if policy.m6.is_some() && !target.state.public() {
                         continue;
                     }

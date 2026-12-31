@@ -33,7 +33,7 @@ pub mod server;
 pub trait QueryControl: Sync {
     fn cancelled(&self) -> bool;
     fn page(&self, rows: &[(&str, bool)], limit: usize) -> Result<Vec<usize>, Error> {
-        // Socket clients use the default 1:1 quotas of ADR-09.
+        // Socket clients use equal quotas for both result groups.
         let mut counts = std::collections::HashMap::new();
         let mut passes = Vec::new();
         for (i, &(rid, insert)) in rows.iter().enumerate() {

@@ -1,6 +1,7 @@
 use crate::http::diagnostics::Event;
 use crate::http::diagnostics::{CommitReason, CommitTrace};
 mod json;
+pub(crate) mod physical;
 mod recall;
 mod spec;
 #[cfg(test)]

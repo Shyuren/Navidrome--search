@@ -178,6 +178,7 @@ impl Diagnostic {
     }
 }
 pub(super) struct Upstream {
+    pub directories: crate::album_merge::directory::Store,
     pub album_hints: crate::album_merge::Hints,
     pub expected: Option<Scope>,
     pub progress: Option<std::sync::Weak<super::Disk>>,
@@ -212,6 +213,7 @@ impl Upstream {
     ) -> Self {
         let cancel = stop.borrow().clone();
         Self {
+            directories: crate::album_merge::directory::Store::new(root),
             album_hints: Default::default(),
             expected: None,
             progress: None,
@@ -428,6 +430,8 @@ impl Upstream {
                 a.reason = "suspected_removal";
             }
         }
+        // Full inventory publishes only after the comparison pass succeeds.
+        self.directories.begin(lower.is_none(), matched.is_some());
         self.diag.stage("scan");
         self.manual.clear();
         self.missing.clear();
@@ -457,6 +461,9 @@ impl Upstream {
                 }
             }
             if lower.is_some() {
+                if self.directories.incomplete(&scan.authoritative_counts) {
+                    return Err(Error::InventoryDue);
+                }
                 // Partial pages retain physical totals, including unseen missing keys.
                 if self.missing.iter().any(|((kind, id), row)| {
                     self.known.get(kind).and_then(|keys| keys.get(id)) != Some(&row.libraries)
@@ -756,8 +763,8 @@ impl Upstream {
                     }
                 }
                 let projected = record(kind, id, raw, &library, updated, row, SourceKind::Api)?;
-                if !absent && kind == Kind::Album {
-                    self.album_hints.observe(id, &library, updated, row);
+                if !absent {
+                    self.observe(&projected, row);
                 }
                 if absent {
                     self.policy

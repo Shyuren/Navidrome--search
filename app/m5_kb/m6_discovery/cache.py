@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-# M6 公开作品发现的持久化去重缓存（SQLite WAL + 行级租约）。
+# 使用 SQLite WAL 持久化查询结果，按行加租约以避免重复查询。
 # 用 8 列版本复合主键隔离不同规则/词典/数据源/模型的结果；同一键在途期间通过 lease_owner +
 # lease_expires_at 避免并发重复打外部站，网络错误落带 retry_at 的短期错误态，失败不覆盖终态结果。
 import json
@@ -299,7 +299,7 @@ class DiscoveryCache:
         *,
         ttl: float | None = None,
     ) -> bool:
-        """Public lease acquisition used by writers and crash-recovery tests."""
+        """Acquire a write lease or reclaim an expired one."""
         now = self._clock()
         expires = now + (self.lease_ttl if ttl is None else float(ttl))
         with self._transaction() as conn:

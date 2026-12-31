@@ -110,7 +110,7 @@ pub(super) fn native_params(
     }
     Ok(native::term(&params, endpoint, mode).map(|term| (params, term)))
 }
-fn pairs(raw: &str, limit: Option<usize>) -> Result<Pairs, u16> {
+pub(super) fn pairs(raw: &str, limit: Option<usize>) -> Result<Pairs, u16> {
     let mut result = vec![];
     for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
         if limit == Some(result.len()) {

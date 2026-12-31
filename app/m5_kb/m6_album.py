@@ -1,4 +1,4 @@
-"""M6 T-27b controlled album binding, L4 series projection and chunked backfill.
+"""Link albums to works, include series names and backfill in batches.
 
 The module is offline by construction: it never opens a socket, reads no
 credentials and keeps all album/song identifiers local.  It consumes the frozen

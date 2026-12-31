@@ -26,13 +26,19 @@ impl PublishAuthority {
     // A frozen generation remains evidence for deletion catch-up only.
     pub(super) fn rebuild_checkpoint(&self) -> Result<Checkpoint> {
         let m = self.active()?.ok_or(Invalid)?;
-        let cp = self.shadow(&m)?;
+        let (cp, shadow) = stream::load(&self.root, &m.shadow_digest)?;
         let out = self.outbox(&cp, false)?;
         ensure(checked(out.pending())?.is_none())?;
-        self.live(&m, cp, &out)
+        self.live(&m, cp, &out, shadow.inline())
     }
-    fn live(&self, m: &Manifest, cp: Checkpoint, out: &Outbox) -> Result<Checkpoint> {
-        let live = if checked(out.matches_shadow(&m.shadow_digest))? {
+    fn live(
+        &self,
+        m: &Manifest,
+        cp: Checkpoint,
+        out: &Outbox,
+        inline: Option<&str>,
+    ) -> Result<Checkpoint> {
+        let live = if checked(out.matches_shadow(&m.shadow_digest, inline))? {
             checked(out.reuse(cp))?
         } else {
             checked(cp.validate_missing())?;
@@ -133,7 +139,7 @@ impl PublishAuthority {
             self.dispatch(&out)?;
             return self.rebuild_checkpoint().map(Some);
         }
-        let live = self.live(&m, cp, &out)?;
+        let live = self.live(&m, cp, &out, None)?;
         if live.reason == REBUILD {
             let cp = self.shadow(&m)?;
             self.activate_baseline(&cp, &out)?;
@@ -145,7 +151,7 @@ impl PublishAuthority {
         let manifest = self.active()?.ok_or(Invalid)?;
         let outbox = self.outbox(&shadow, false)?;
         ensure(checked(outbox.pending())?.is_none())?;
-        let live = self.live(&manifest, shadow, &outbox)?;
+        let live = self.live(&manifest, shadow, &outbox, None)?;
         self.validate(&live)?;
         Ok(live)
     }
