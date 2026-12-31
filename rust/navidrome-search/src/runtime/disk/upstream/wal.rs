@@ -205,13 +205,6 @@ impl Upstream {
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             let fields = [
-                "path",
-                "folder_id",
-                "track_number",
-                "disc_number",
-                "image_hash",
-                "min_year",
-                "max_year",
                 "missing",
                 "album_id",
                 "artist_id",
@@ -332,7 +325,7 @@ impl Upstream {
                             &data,
                             sync::SourceKind::Db,
                         )?;
-                        self.observe(&row, &data);
+                        self.observe_album(&row, &data);
                         if let Some(m) = matched.as_deref_mut() {
                             m.accept(row)?
                         } else {

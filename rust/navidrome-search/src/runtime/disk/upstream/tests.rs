@@ -537,3 +537,91 @@ fn visible_requires_consistent_exclusions_even_without_pin() {
     assert!(!diag.validate_visible(PRESENT, PHYSICAL, None, python_totals()));
     assert!(diag.fields()["native_missing_by_kind"].is_null());
 }
+
+#[test]
+fn wal_never_builds_or_recovers_directory_candidates() {
+    use search_runtime::{journal::Manifest, ReadStamp, VisibleSeq};
+
+    let root = Temp::new();
+    let path = root.0.join("media.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE library(id INTEGER PRIMARY KEY);
+         INSERT INTO library VALUES(1);
+         CREATE TABLE property(key,value);
+         INSERT INTO property VALUES('InstanceUUID','fixture'),('IDGeneration','1');
+         CREATE TABLE artist(id TEXT PRIMARY KEY,name,library_id,updated_at);
+         INSERT INTO artist VALUES('ar','Justice',1,'2026-12-27T10:00:00Z');
+         CREATE TABLE album(id TEXT PRIMARY KEY,name,library_id,updated_at,artist_id,year,image_hash);
+         INSERT INTO album VALUES('a','Hyperdrama',1,'2026-12-27T10:00:00Z','ar',2025,'cover'),
+                                 ('b','Generator',1,'2026-12-27T10:00:00Z','ar',2025,'cover');
+         CREATE TABLE media_file(id TEXT PRIMARY KEY,title,library_id,updated_at,artist_id,album_id,
+                                 path,folder_id,track_number,disc_number,image_hash);
+         WITH tracks(n) AS (VALUES(1),(2),(3),(4),(5))
+         INSERT INTO media_file SELECT 's'||n,'Song',1,'2026-12-27T10:00:00Z','ar',
+         CASE WHEN n=5 THEN 'b' ELSE 'a' END,'Justice/Hyperdrama/'||n||'.flac','folder',n,1,'cover'
+         FROM tracks;",
+    )
+    .unwrap();
+    let open = || {
+        upstream(
+            &root,
+            SyncConfig {
+                mode: "db",
+                db: Some(path.clone()),
+                ..Default::default()
+            },
+            "http://127.0.0.1:1".into(),
+        )
+    };
+    let manifest = Manifest {
+        stamp: ReadStamp {
+            source_key: "source".into(),
+            source_instance: "instance".into(),
+            owner_fingerprint: "owner".into(),
+            generation: "generation".into(),
+            logical_revision: LogicalRevision(0),
+            physical_revision: PhysicalRevision(0),
+            visible_seq: VisibleSeq(0),
+            authorization_epoch: AuthEpoch(0),
+            deletion_epoch: DeletionEpoch(0),
+            policy_version: "v3".into(),
+            kb_version: "none".into(),
+            bindings_digest: String::new(),
+            alias_version: String::new(),
+        },
+        source_digest: String::new(),
+        chain_digest: String::new(),
+        shadow_digest: String::new(),
+    };
+    let (mut source, _stop) = open();
+    let policy = Policy {
+        version: "v3".into(),
+        ..Default::default()
+    };
+    let pair = sync::InventoryPair::read(&mut source, &policy).unwrap();
+    let rows = &pair.passes().0.rows;
+    assert_eq!(rows.len(), 8);
+    assert!(source.directories.install(&manifest, rows).is_empty());
+    let cache = root.0.join("album-directories-v1.sqlite");
+    assert!(!cache.exists());
+    drop(source);
+
+    // A matching legacy cache must not restore proposals on DB restart.
+    drop(crate::album_merge::directory::Store::new(&root.0));
+    let legacy = Connection::open(cache).unwrap();
+    legacy
+        .execute(
+            "INSERT INTO binding VALUES(1,?)",
+            [hash(&serde_json::to_vec(&manifest).unwrap())],
+        )
+        .unwrap();
+    legacy
+        .execute("INSERT INTO proposals VALUES(1,?)", [r#"["a","b"]"#])
+        .unwrap();
+    drop(legacy);
+    let (mut restarted, _stop) = open();
+    restarted.directories.recover(&manifest);
+    assert!(restarted.directories.install(&manifest, rows).is_empty());
+}

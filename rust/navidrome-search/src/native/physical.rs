@@ -1,4 +1,4 @@
-//! Physical evidence comes exclusively from Native song rows or media_file.
+//! Physical evidence comes exclusively from Native /api/song paths.
 //! Keep path identity case sensitive. Only the leaf/title comparison folds text.
 use serde_json::Value;
 

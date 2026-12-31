@@ -59,6 +59,7 @@ fn open(root: &Path) -> Option<Connection> {
     Some(db)
 }
 
+#[derive(Default)]
 pub(crate) struct Store {
     db: Option<Connection>,
     bound: bool,

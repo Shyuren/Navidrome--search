@@ -15,13 +15,12 @@ pub(super) fn missing(row: &Value) -> Result<bool> {
 }
 
 impl Upstream {
-    pub(super) fn observe(&mut self, record: &Record, row: &Value) {
+    pub(super) fn observe_album(&mut self, record: &Record, row: &Value) {
         let doc = &record.doc;
         if doc.key.kind == Kind::Album {
             self.album_hints
                 .observe(&doc.key.id, &doc.library, record.updated_at, row);
         }
-        self.directories.observe(record, row, &self.album_hints);
     }
 }
 

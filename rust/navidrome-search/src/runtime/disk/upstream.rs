@@ -213,7 +213,12 @@ impl Upstream {
     ) -> Self {
         let cancel = stop.borrow().clone();
         Self {
-            directories: crate::album_merge::directory::Store::new(root),
+            // DB sync must never open or recover a previous directory projection.
+            directories: if config.mode == "api" {
+                crate::album_merge::directory::Store::new(root)
+            } else {
+                Default::default()
+            },
             album_hints: Default::default(),
             expected: None,
             progress: None,
@@ -764,7 +769,8 @@ impl Upstream {
                 }
                 let projected = record(kind, id, raw, &library, updated, row, SourceKind::Api)?;
                 if !absent {
-                    self.observe(&projected, row);
+                    self.observe_album(&projected, row);
+                    self.directories.observe(&projected, row, &self.album_hints);
                 }
                 if absent {
                     self.policy

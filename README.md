@@ -80,7 +80,7 @@ Keep `NAVIDROME_URL` pointed directly at Navidrome to avoid a loop. Keep the rul
 
 ## How albums are grouped
 
-Sonara can reunite differently titled tracks in the same album folder when the release details agree. It uses real folder paths from Navidrome's Native API or local database. Generic folders, the library root and folders full of unrelated singles can't link albums. A separate `(Explicit)` or `[Explicit]` at the end of a title can be matched to the plain title. Clean and Explicit editions stay separate.
+Sonara can reunite differently titled tracks in the same album folder when the release details agree. Only Native API sync uses folder paths from Navidrome’s `/api/song` endpoint to group tracks by their immediate parent folder. Local SQLite sync keeps same-title and multi-disc grouping without using folder paths. Generic folders, the library root and folders full of unrelated singles can't link albums. A separate `(Explicit)` or `[Explicit]` at the end of a title can be matched to the plain title. Clean and Explicit editions stay separate.
 
 On ordered `getAlbumList2` pages, a grouped album counts once. Sonara fetches more entries to fill the page and applies the offset to the albums you see. You can still open an album with any of its original IDs.
 
