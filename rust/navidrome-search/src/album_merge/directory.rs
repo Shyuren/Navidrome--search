@@ -14,6 +14,10 @@ use std::{
     path::Path,
 };
 
+// This versions only derived proposals. The input binding remains the digest
+// of the verified checkpoint manifest across rule-only upgrades.
+const PROPOSAL_VERSION: i32 = 2;
+
 const SCHEMA: &str = "
 PRAGMA trusted_schema=OFF;
 PRAGMA cache_size=-2048;
@@ -46,7 +50,7 @@ fn open(root: &Path) -> Option<Connection> {
             .ok()?;
     }
     let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o277 != 0o200 {
         return None;
     }
     let db = Connection::open_with_flags(
@@ -78,7 +82,7 @@ fn open(root: &Path) -> Option<Connection> {
 #[derive(Default)]
 pub(crate) struct Store {
     db: Option<Connection>,
-    bound: bool,
+    bound: Option<String>,
     full: bool,
     changed: bool,
 }
@@ -91,7 +95,7 @@ impl Store {
     pub(crate) fn new(root: &Path) -> Self {
         Self {
             db: open(root),
-            bound: false,
+            bound: None,
             full: false,
             changed: false,
         }
@@ -99,17 +103,15 @@ impl Store {
 
     pub(crate) fn recover(&mut self, manifest: &Manifest) {
         let Some(db) = &self.db else { return };
-        self.bound = db
-            .query_row("SELECT stamp FROM binding WHERE id=1", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-            == Some(binding(manifest));
+        let stamp = binding(manifest);
+        self.bound = matches_binding(db, &stamp)
+            .unwrap_or(false)
+            .then_some(stamp);
     }
 
     // Do not materialize the entire album table on cold recovery.
     pub(super) fn hint(&self, id: &str) -> Option<Hint> {
-        let db = self.db.as_ref().filter(|_| self.bound)?;
+        let db = self.db.as_ref().filter(|_| self.bound.is_some())?;
         let raw: String = db
             .prepare_cached("SELECT hint FROM albums WHERE id=?")
             .ok()?
@@ -119,7 +121,7 @@ impl Store {
     }
 
     pub(crate) fn begin(&mut self, full: bool, comparison: bool) {
-        self.full = full || !self.bound;
+        self.full = full || self.bound.is_none();
         self.changed = false;
         let Some(db) = &self.db else { return };
         let start = || -> Result<()> {
@@ -145,7 +147,7 @@ impl Store {
 
     fn disable(&mut self) {
         self.db = None;
-        self.bound = false;
+        self.bound = None;
         self.changed = false;
     }
 
@@ -194,7 +196,7 @@ impl Store {
     }
 
     pub(crate) fn rollback(&mut self, hints: &mut Hints) {
-        if self.bound || self.full {
+        if self.bound.is_some() || self.full {
             hints.clear();
         }
         self.idle();
@@ -202,58 +204,68 @@ impl Store {
     }
 
     pub(crate) fn rebind(&mut self, manifest: &Manifest) {
-        if let Some(db) = self.db.as_ref().filter(|_| self.bound) {
+        if let Some(db) = self.db.as_ref().filter(|_| self.bound.is_some()) {
+            let stamp = binding(manifest);
+            if self.bound.as_ref() == Some(&stamp) {
+                return;
+            }
             if db
-                .execute("REPLACE INTO binding VALUES(1,?)", [binding(manifest)])
+                .execute("REPLACE INTO binding VALUES(1,?)", [&stamp])
                 .is_err()
             {
                 self.disable()
+            } else {
+                self.bound = Some(stamp);
             }
         }
     }
 
     pub(crate) fn install(&mut self, manifest: &Manifest, rows: &[Member]) -> Vec<Vec<String>> {
         let Some(db) = &self.db else { return vec![] };
-        // Version zero may contain artist-root proposals. Recheck only the
-        // cached leaves once, using the same transaction as a normal update.
-        if self.bound
-            && db.is_autocommit()
-            && db
-                .pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
-                .ok()
-                != Some(1)
-        {
-            if db
-                .execute_batch(
-                    "BEGIN IMMEDIATE; PRAGMA user_version=1;
-                 INSERT OR IGNORE INTO dirty SELECT dir FROM proposals;",
-                )
-                .is_err()
+        let Ok(version) = db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+        else {
+            self.disable();
+            return vec![];
+        };
+        let upgrade = version < PROPOSAL_VERSION;
+        if version > PROPOSAL_VERSION {
+            self.disable();
+            return vec![];
+        }
+        if upgrade && db.is_autocommit() {
+            let Some(stamp) = &self.bound else {
+                return vec![];
+            };
+            // Recheck ownership under the write lock. A different checkpoint
+            // may have been committed between recovery and view installation.
+            if db.execute_batch("BEGIN IMMEDIATE").is_err()
+                || !matches_binding(db, stamp).unwrap_or(false)
             {
                 self.disable();
                 return vec![];
             }
-            self.full = false;
         }
         if !db.is_autocommit() {
             // A legacy checkpoint may have supplied only an incremental window.
             // Never infer that its directories are complete from partial evidence.
-            if self.full && !complete(db, rows).unwrap_or(false) {
+            let rebuild = self.full || upgrade;
+            if rebuild && !complete(db, rows).unwrap_or(false) {
                 let _ = db.execute_batch("ROLLBACK");
                 self.changed = false;
-                self.bound = false;
+                self.bound = None;
                 return vec![];
             }
-            if update(db, rows, self.full, manifest).is_err() {
+            let stamp = binding(manifest);
+            if update(db, rows, rebuild, &stamp).is_err() {
                 self.disable();
                 return vec![];
             }
-            self.bound = true;
+            self.bound = Some(stamp);
             self.changed = false;
         } else {
             self.rebind(manifest);
         }
-        if !self.bound {
+        if self.bound.is_none() {
             return vec![];
         }
         let db = self.db.as_ref().unwrap();
@@ -270,6 +282,12 @@ impl Store {
         };
         read().unwrap_or_default()
     }
+}
+
+fn matches_binding(db: &Connection, stamp: &str) -> Result<bool> {
+    db.query_row("SELECT stamp=? FROM binding WHERE id=1", [stamp], |r| {
+        r.get(0)
+    })
 }
 
 fn complete(db: &Connection, rows: &[Member]) -> Result<bool> {
@@ -422,11 +440,14 @@ fn upsert(
     Ok(changed)
 }
 
-fn update(db: &Connection, rows: &[Member], full: bool, manifest: &Manifest) -> Result<()> {
-    if full {
-        db.pragma_update(None, "user_version", 1)?;
+fn update(db: &Connection, rows: &[Member], rebuild: bool, stamp: &str) -> Result<()> {
+    if rebuild {
+        // Include previously rejected leaves, and discard proposals whose
+        // directories no longer have multiple members. Commit all or nothing.
+        db.pragma_update(None, "user_version", PROPOSAL_VERSION)?;
         db.execute_batch(
-            "INSERT INTO dirty SELECT dir FROM songs GROUP BY dir HAVING min(album)<>max(album)",
+            "DELETE FROM proposals; DELETE FROM changed; DELETE FROM dirty;
+             INSERT INTO dirty SELECT dir FROM songs GROUP BY dir HAVING min(album)<>max(album)",
         )?;
     } else {
         db.execute_batch("INSERT OR IGNORE INTO dirty SELECT s.dir FROM changed c CROSS JOIN songs s ON s.album=c.album;
@@ -469,7 +490,7 @@ fn update(db: &Connection, rows: &[Member], full: bool, manifest: &Manifest) -> 
                 .execute(params![dir, data])?;
         }
     }
-    db.execute("REPLACE INTO binding VALUES(1,?)", [binding(manifest)])?;
+    db.execute("REPLACE INTO binding VALUES(1,?)", [stamp])?;
     db.execute_batch("DELETE FROM dirty; COMMIT")
 }
 
@@ -626,7 +647,7 @@ fn candidate(
 
 impl Store {
     pub(super) fn collision(&self, group: &Group) -> bool {
-        let Some(db) = self.db.as_ref().filter(|_| self.bound) else {
+        let Some(db) = self.db.as_ref().filter(|_| self.bound.is_some()) else {
             return false;
         };
         let [a, b] = group.member_ids.as_slice() else {

@@ -1660,6 +1660,92 @@ mod physical {
     }
 
     #[test]
+    fn v1_recovery_discovers_rejected_leaves_then_resumes_incremental_updates() {
+        let mut lib = Library::dated("Best", &[2, 1, 1]);
+        lib.doc("p2").name = "Best".into();
+        lib.facts.get_mut("p0-1").unwrap()["year"] = json!(2000);
+        lib.facts.get_mut("p0-2").unwrap()["imageHash"] = json!("embedded");
+        lib.full();
+        lib.store = Store::default();
+        lib.hints.clear();
+        let db = rusqlite::Connection::open(lib.root.join("album-directories-v1.sqlite")).unwrap();
+        db.execute_batch("DELETE FROM proposals; PRAGMA user_version=1")
+            .unwrap();
+        let version = || {
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap()
+        };
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("wrong"));
+        assert!(lib.index("wrong").is_empty());
+        assert_eq!(version(), 1);
+        lib.store.recover(&manifest("g1"));
+        let view = lib.index("g1");
+        assert_eq!(version(), 2);
+        assert_eq!(view.get("p0").unwrap().representative_id, "p2");
+        assert!(!lib.store.pending());
+        lib.store.begin(false, false);
+        lib.facts.get_mut("p0-1").unwrap()["trackNumber"] = json!(2);
+        lib.feed("p0-1");
+        assert!(lib.index("g2").is_empty());
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("g2"));
+        assert!(lib.index("g2").is_empty());
+    }
+
+    #[test]
+    fn v1_upgrade_is_atomic_and_refuses_partial_replaced_or_read_only_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut lib = Library::dated("Best", &[2, 2]);
+        lib.full();
+        lib.store = Store::default();
+        let path = lib.root.join("album-directories-v1.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version=1;
+            CREATE TRIGGER fail BEFORE INSERT ON proposals BEGIN SELECT RAISE(ABORT,'reject'); END;").unwrap();
+        let unchanged = || {
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM proposals", [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                1
+            );
+        };
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("g1"));
+        assert!(lib.index("g1").is_empty());
+        unchanged();
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("g1"));
+        assert!(lib.index("g1").is_empty());
+        unchanged();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("g1"));
+        let stamp: String = db
+            .query_row("SELECT stamp FROM binding", [], |r| r.get(0))
+            .unwrap();
+        db.execute_batch("UPDATE binding SET stamp='replaced'")
+            .unwrap();
+        assert!(lib.index("g1").is_empty());
+        unchanged();
+        db.execute("UPDATE binding SET stamp=?", [stamp]).unwrap();
+        db.execute_batch("DELETE FROM songs WHERE id='p0-1'")
+            .unwrap();
+        lib.store = Store::new(&lib.root);
+        lib.store.recover(&manifest("g1"));
+        assert!(lib.index("g1").is_empty());
+        unchanged();
+    }
+
+    #[test]
     fn mixed_folders_and_shallow_paths_never_qualify() {
         for leaf in [
             "单曲",
