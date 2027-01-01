@@ -2624,3 +2624,5 @@ fn artist_image_exception_preserves_raw_checks_and_scope() {
         Err(Verify(Metric::subsonic_502_verify_echo))
     ));
 }
+
+mod search_log;

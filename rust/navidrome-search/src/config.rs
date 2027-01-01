@@ -23,6 +23,7 @@ pub struct RuntimeConfig {
     pub atomic_acl: bool,
     pub wan: bool,
     pub log_level: LogLevel,
+    pub search_log: Option<crate::search_log::Config>,
     pub rebind: Option<PathBuf>,
 }
 
@@ -239,6 +240,10 @@ impl RuntimeConfig {
                 Some("off") => LogLevel::Off,
                 _ => return Err(InvalidConfig),
             },
+            search_log: crate::search_log::Config::from_values(
+                get("SEARCH_LOG_PATH", &[]).ok().flatten(),
+                get("SEARCH_LOG_MAX_BYTES", &[]).ok().flatten(),
+            ),
             rebind: get("REBIND_DIR", &[])?.map(Into::into),
             libraries,
             stock_version: alias(

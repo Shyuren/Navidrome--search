@@ -325,6 +325,10 @@ impl<R: Runtime> SearchHook for Hook<R> {
         let Some(spec) = Spec::parse(&s) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
+        let observed = r
+            .extensions()
+            .get::<crate::search_log::Observed>()
+            .is_some();
         let caller = Arc::new(Caller::new(&s, r.headers(), pool));
         let mut stage = Metric::subsonic_503_auth;
         let result = self
@@ -342,7 +346,10 @@ impl<R: Runtime> SearchHook for Hook<R> {
             )
             .await;
         match result {
-            Ok(w) => {
+            Ok(mut w) => {
+                if observed {
+                    w.extensions_mut().insert(crate::search_log::Enhanced);
+                }
                 Metric::subsonic_enhanced.record();
                 w
             }

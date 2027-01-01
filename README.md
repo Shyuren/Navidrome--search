@@ -196,6 +196,10 @@ See [`.env.example`](./.env.example) for the complete list. When using Docker Co
 | `SONARA_LIBRARY_IDS` | *(all accessible)* | Restrict indexing to specific Navidrome library IDs |
 | `SONARA_CUSTOM_ALIASES_PATH` | *(unset)* | Optional custom alias dictionary JSON |
 | `SONARA_LOG_LEVEL` | `info` | Logging verbosity (`error`, `warn`, `info`, `debug`) |
+| `SONARA_SEARCH_LOG_PATH` | *(unset)* | Opt-in sanitized search query JSONL file; blank disables the worker and all file creation |
+| `SONARA_SEARCH_LOG_MAX_BYTES` | `5242880` | Rotation threshold in bytes, minimum `65536`; keeps one `.1` backup |
+
+Search logging covers `search`, `search2`, and `search3` (GET/POST, including `.view`). Empty and quoted-empty queries are skipped. Only timestamp, endpoint, sanitized user/client/query, HTTP status, enhancement flag, result counts, and duration are written; credentials, headers, URLs and client addresses are excluded. User/client fields are limited to 64 characters and queries to 256, with control characters removed. The bounded 512-entry queue drops records under load; in-flight and queued response copies are capped at 32 MiB. Parsing and disk writes run on a dedicated worker. Compressed, malformed, incomplete or larger-than-4-MiB responses have zero result counts, without changing the response. Disk errors disable writing for that process; restart after fixing the path. Files follow the process umask, flush after each line, and drain at graceful shutdown within the shutdown timeout. Rotation appends `.1` to the full filename and bounds storage to roughly twice the threshold plus one line per file. Compose deployments must explicitly pass both variables and mount a writable log directory.
 
 </details>
 

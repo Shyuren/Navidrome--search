@@ -692,6 +692,7 @@ pub async fn serve(
         }
         result = loading => result.map_err(io::Error::other)?,
     };
+    let search_log = crate::search_log::SearchLog::start(config.search_log.take());
     let app = application(aliases.clone(), pool, config, factory, allowlist.clone())
         .map_err(|_| io::ErrorKind::InvalidInput)?
         .layer(middleware::from_fn(subsonic::legacy_query))
@@ -743,9 +744,10 @@ pub async fn serve(
             }
         });
     }
-    activate.send_replace(Some(app));
+    activate.send_replace(Some(search_log.layer(app)));
     let deadline = server.await;
     workers.abort_all();
+    let _ = tokio::time::timeout_at(deadline, search_log.shutdown()).await;
     drain(background, deadline).await
 }
 
