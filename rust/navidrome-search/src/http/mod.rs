@@ -343,6 +343,10 @@ async fn dispatch(
     let native_secrets =
         native(path.trim_end_matches('/')).map(|_| crate::native::secrets(request.headers()));
     let fold = albums::list_index(&request, search.as_ref());
+    let observed = request
+        .extensions()
+        .get::<crate::search_log::Observed>()
+        .is_some();
     let proof = request
         .extensions()
         .get::<crate::subsonic::CommitProof>()
@@ -360,7 +364,7 @@ async fn dispatch(
         None => pool.forward(request).await,
     };
     if let Some(index) = fold.filter(|_| proof.as_ref().is_none_or(|p| p.0.get().is_none())) {
-        response = albums::fold_response(response, &index, path).await;
+        response = albums::fold_response(response, &index, path, observed).await;
     }
     if let Some(secrets) = native_secrets {
         crate::native::filter_headers(response.headers_mut(), &secrets);

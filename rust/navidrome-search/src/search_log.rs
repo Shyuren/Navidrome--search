@@ -1,5 +1,5 @@
 //! Opt-in, best-effort search telemetry. No credentials, headers or URLs are
-//! serialized. All parsing and filesystem work happens on a dedicated worker.
+//! serialized. Response parsing and filesystem work run on a dedicated worker.
 use axum::{
     body::{Body, Bytes, HttpBody},
     extract::Request,
@@ -133,6 +133,12 @@ pub(crate) struct Enhanced;
 #[derive(Clone, Copy)]
 pub(crate) struct Observed;
 
+fn encoded(headers: &axum::http::HeaderMap) -> bool {
+    headers.get_all(header::CONTENT_ENCODING).iter().any(|v| {
+        !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity")
+    })
+}
+
 /// Owns the optional worker. Dropping all routers and this owner drains the
 /// channel; `shutdown` also works while router clones remain alive.
 pub struct SearchLog {
@@ -247,7 +253,6 @@ async fn observe(sender: Sender, mut request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     fields.apply(raw.as_bytes());
-    let fields = Arc::new(Mutex::new(fields));
     let form = request.method() == Method::POST
         && request
             .headers()
@@ -260,7 +265,11 @@ async fn observe(sender: Sender, mut request: Request, next: Next) -> Response {
                     .trim_ascii()
                     .eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
             });
-    if form && !request.headers().contains_key(header::CONTENT_ENCODING) {
+    if !form && fields.query.is_empty() && (endpoint != "search" || fields.any.is_empty()) {
+        return next.run(request).await;
+    }
+    let fields = Arc::new(Mutex::new(fields));
+    if form && !encoded(request.headers()) {
         let fields = fields.clone();
         let body = std::mem::take(request.body_mut());
         *request.body_mut() = tap(body, FORM_LIMIT, move |body| {
@@ -273,7 +282,7 @@ async fn observe(sender: Sender, mut request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let status = response.status().as_u16();
     let enhanced = response.extensions().get::<Enhanced>().is_some();
-    let encoded = response.headers().contains_key(header::CONTENT_ENCODING);
+    let encoded = encoded(response.headers());
     let body = std::mem::take(response.body_mut());
     *response.body_mut() = tap(body, RESPONSE_LIMIT, move |body| {
         let Ok(fields) = fields.try_lock() else {
@@ -357,6 +366,14 @@ impl HttpBody for Tap {
                     let limit = self.limit;
                     if let Some(copy) = &mut self.copy {
                         if chunk.len() <= limit - copy.len() {
+                            let needed = copy.len() + chunk.len();
+                            if needed > copy.capacity() {
+                                // Vec's automatic growth can exceed the budget
+                                // for uneven frames. Clamp geometric growth.
+                                let capacity =
+                                    needed.max(copy.capacity().saturating_mul(2)).min(limit);
+                                copy.reserve_exact(capacity - copy.len());
+                            }
                             copy.extend_from_slice(chunk);
                         } else {
                             self.copy = None;

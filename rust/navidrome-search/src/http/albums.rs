@@ -230,6 +230,7 @@ pub(super) async fn fold_response(
     mut response: Response,
     index: &AlbumIndex,
     path: &str,
+    observed: bool,
 ) -> Response {
     if response.status() != 200
         || response.headers().contains_key(CONTENT_ENCODING)
@@ -253,6 +254,9 @@ pub(super) async fn fold_response(
             }
         }
         replace(&mut response, body);
+        if observed {
+            response.extensions_mut().insert(crate::search_log::Enhanced);
+        }
     } else {
         *response.body_mut() = Body::from(data)
     }
@@ -1158,6 +1162,7 @@ async fn list_pages(mut request: Request, pool: Pool, deadline: Instant) -> Resp
             pool.search(request, deadline).await,
             &index,
             "/rest/getAlbumList2",
+            false,
         )
         .await;
     };

@@ -179,6 +179,24 @@ fn unicode_controls_and_one_quote_pair() {
 }
 
 #[tokio::test]
+async fn uneven_frames_keep_allocations_within_the_copy_budget() {
+    let mut observer = Tap {
+        inner: Body::from(vec![b'x'; RESPONSE_LIMIT / 4]),
+        copy: Some(vec![b'y'; RESPONSE_LIMIT * 3 / 4]),
+        limit: RESPONSE_LIMIT,
+        finish: None,
+    };
+    let frame = std::future::poll_fn(|cx| Pin::new(&mut observer).poll_frame(cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.data_ref().unwrap().len(), RESPONSE_LIMIT / 4);
+    let copy = observer.copy.as_ref().unwrap();
+    assert_eq!(copy.len(), RESPONSE_LIMIT);
+    assert!(copy.capacity() <= RESPONSE_LIMIT);
+}
+
+#[tokio::test]
 async fn disabled_is_identity_and_creates_nothing() {
     let directory = Directory::new();
     let logger = SearchLog::start(Config::from_values(None, None));
@@ -351,6 +369,78 @@ async fn rotation_drain_and_append_keep_complete_json_lines() {
 }
 
 #[tokio::test]
+async fn fallback_album_fusion_marks_only_changed_http_results() {
+    use crate::album_merge::{Builder, Hints};
+    use search_runtime::{
+        isolation::{Identity, Member, State},
+        search_sidecar::wire::{Doc, Key, Version},
+        Kind,
+    };
+    let mut hints = Hints::default();
+    let rows: Vec<_> = (0..2)
+        .map(|i| {
+            let id = format!("disc{i}");
+            hints.observe(&id, "1", 1, &serde_json::json!({
+                "albumArtist":"Artist", "songCount":1, "duration":60
+            }));
+            let doc = Doc {
+                key: Key { kind: Kind::Album, id: id.clone() },
+                library: "1".into(), instance: id,
+                name: format!("Collection [CD {}]", i + 1),
+                aliases: vec![], genres: vec![], year: Some(2000),
+                duration_ms: None, version: Version::Unknown,
+                mbid: None, isrc: None, edges: vec![], works: vec![],
+                credits: vec![], embedding_ref: None,
+            };
+            Member {
+                identity: Identity::of(&doc), state: State::V, manual: false,
+                source_edges: vec![], public: Some(doc), updated_at: 1,
+            }
+        }).collect();
+    let index = Arc::new(Builder::new(&rows, &hints).finish());
+    assert_eq!(index.get("disc0").unwrap().member_ids.len(), 2);
+    let (upstream, origin) = server(Router::new().fallback(|req: Request| async move {
+        let key = if req.uri().path().contains("search2") { "searchResult2" } else { "searchResult3" };
+        let params = req.uri().query().unwrap_or_default();
+        let changed = params.contains("query=fusion");
+        if params.contains("f=xml") {
+            let albums = if changed { "<album id=\"disc0\"/><album id=\"disc1\"/>" } else { "<album id=\"other\"/>" };
+            format!("<subsonic-response status=\"ok\"><{key}>{albums}</{key}></subsonic-response>")
+        } else {
+            let albums = if changed { serde_json::json!([{"id":"disc0"},{"id":"disc1"}]) } else { serde_json::json!([{"id":"other"}]) };
+            serde_json::json!({"subsonic-response":{"status":"ok", (key):{"album":albums}}}).to_string()
+        }
+    })).await;
+    let app = crate::http::router(crate::config::Config {
+        upstream: upstream.parse().unwrap(), ..Default::default()
+    }, crate::http::Forward).unwrap().layer(axum::Extension(index));
+    let directory = Directory::new();
+    let config = directory.config(DEFAULT_MAX_BYTES);
+    let path = config.path.clone();
+    let logger = SearchLog::start(Some(config));
+    let (address, task) = server(logger.layer(app)).await;
+    let mut expected = Vec::new();
+    for endpoint in ["search2", "search3.view"] {
+        for format in ["json", "xml"] {
+            for changed in [false, true] {
+                let query = if changed { "fusion" } else { "unchanged" };
+                assert_eq!(request(&address, endpoint, false, &format!("query={query}&f={format}&u=alice")).await.0, 200);
+                expected.push(changed);
+            }
+        }
+    }
+    logger.shutdown().await;
+    let rows = lines(&path);
+    assert_eq!(rows.len(), expected.len());
+    for (row, enhanced) in rows.iter().zip(expected) {
+        assert_eq!(row["enhanced"], enhanced);
+        assert_eq!(row["albums"], 1);
+    }
+    task.abort();
+    origin.abort();
+}
+
+#[tokio::test]
 async fn unavailable_writer_and_full_channel_never_block_http() {
     let directory = Directory::new();
     fs::write(directory.0.join("file"), "parent is a file").unwrap();
@@ -403,27 +493,32 @@ async fn invalid_oversized_compressed_and_failed_responses_do_not_change() {
     let logger = SearchLog::start(Some(config));
     let app = Router::new().fallback(|req: Request| async move {
         let (status, bytes, encoded) = match req.uri().query().unwrap() {
-            "query=malformed" => (200, b"<bad>".to_vec(), false),
-            "query=large" => (200, vec![b'x'; RESPONSE_LIMIT + 1], false),
-            "query=compressed" => (200, b"encoded".to_vec(), true),
+            "query=malformed" => (200, b"<bad>".to_vec(), None),
+            "query=large" => (200, vec![b'x'; RESPONSE_LIMIT + 1], None),
+            "query=compressed" => (200, b"encoded".to_vec(), Some("gzip")),
+            "query=identity" => (
+                200,
+                br#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{}]}}}"#.to_vec(),
+                Some("identity"),
+            ),
             "query=failed" => (
                 200,
                 br#"{"subsonic-response":{"status":"failed","error":{"code":70}}}"#.to_vec(),
-                false,
+                None,
             ),
-            _ => (503, b"upstream unavailable".to_vec(), false),
+            _ => (503, b"upstream unavailable".to_vec(), None),
         };
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
-        if encoded {
+        if let Some(encoding) = encoded {
             response
                 .headers_mut()
-                .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+                .insert(header::CONTENT_ENCODING, encoding.parse().unwrap());
         }
         response
     });
     let (address, task) = server(logger.layer(app)).await;
-    for query in ["malformed", "large", "compressed", "failed", "error"] {
+    for query in ["malformed", "large", "compressed", "identity", "failed", "error"] {
         let (status, bytes) = request(&address, "search3", false, &format!("query={query}")).await;
         assert_eq!(status, if query == "error" { 503 } else { 200 });
         if query == "large" {
@@ -432,10 +527,12 @@ async fn invalid_oversized_compressed_and_failed_responses_do_not_change() {
     }
     logger.shutdown().await;
     let rows = lines(&path);
-    assert_eq!(rows.len(), 5);
-    assert!(rows
-        .iter()
-        .all(|r| r["songs"] == 0 && r["albums"] == 0 && r["artists"] == 0));
+    assert_eq!(rows.len(), 6);
+    for row in &rows {
+        assert_eq!(row["songs"], u64::from(row["query"] == "identity"));
+        assert_eq!(row["albums"], 0);
+        assert_eq!(row["artists"], 0);
+    }
     assert_eq!(rows.last().unwrap()["status"], 503);
     task.abort();
 }
