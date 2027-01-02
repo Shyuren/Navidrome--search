@@ -172,8 +172,9 @@ fn unicode_controls_and_one_quote_pair() {
     assert_eq!(fields.client.chars().count(), 64);
     assert_eq!(fields.query(false).unwrap().chars().count(), 256);
     assert!(!fields.query.chars().any(char::is_control));
-    assert_eq!(query_text("\"\"hello\"\""), "\"hello\"");
-    for raw in ["", " ", "\"\"", " \" \" ", "\r\n\0"] {
+    assert_eq!(query_text("\"\"hello\"\""), "\"\"hello\"\"");
+    assert_eq!(query_text(" \"hello world\" "), "\"hello world\"");
+    for raw in ["", " ", "\"\"", " \" \" ", "\"\0\r\n\"", "\r\n\0"] {
         assert!(query_text(raw).is_empty());
     }
 }
@@ -352,9 +353,12 @@ async fn rotation_drain_and_append_keep_complete_json_lines() {
     // Restart appends to the current file without truncating an existing row.
     let logger = SearchLog::start(Some(config));
     let tx = &logger.sender.as_ref().unwrap().tx;
-    tx.send(Message::Entry(entry(Arc::new(Semaphore::new(1)), None)))
-        .await
-        .unwrap();
+    tx.send(Message::Entry(Box::new(entry(
+        Arc::new(Semaphore::new(1)),
+        None,
+    ))))
+    .await
+    .unwrap();
     logger.shutdown().await;
     assert!(
         lines(&path)
@@ -380,40 +384,81 @@ async fn fallback_album_fusion_marks_only_changed_http_results() {
     let rows: Vec<_> = (0..2)
         .map(|i| {
             let id = format!("disc{i}");
-            hints.observe(&id, "1", 1, &serde_json::json!({
-                "albumArtist":"Artist", "songCount":1, "duration":60
-            }));
+            hints.observe(
+                &id,
+                "1",
+                1,
+                &serde_json::json!({
+                    "albumArtist":"Artist", "songCount":1, "duration":60
+                }),
+            );
             let doc = Doc {
-                key: Key { kind: Kind::Album, id: id.clone() },
-                library: "1".into(), instance: id,
+                key: Key {
+                    kind: Kind::Album,
+                    id: id.clone(),
+                },
+                library: "1".into(),
+                instance: id,
                 name: format!("Collection [CD {}]", i + 1),
-                aliases: vec![], genres: vec![], year: Some(2000),
-                duration_ms: None, version: Version::Unknown,
-                mbid: None, isrc: None, edges: vec![], works: vec![],
-                credits: vec![], embedding_ref: None,
+                aliases: vec![],
+                genres: vec![],
+                year: Some(2000),
+                duration_ms: None,
+                version: Version::Unknown,
+                mbid: None,
+                isrc: None,
+                edges: vec![],
+                works: vec![],
+                credits: vec![],
+                embedding_ref: None,
             };
             Member {
-                identity: Identity::of(&doc), state: State::V, manual: false,
-                source_edges: vec![], public: Some(doc), updated_at: 1,
+                identity: Identity::of(&doc),
+                state: State::V,
+                manual: false,
+                source_edges: vec![],
+                public: Some(doc),
+                updated_at: 1,
             }
-        }).collect();
+        })
+        .collect();
     let index = Arc::new(Builder::new(&rows, &hints).finish());
     assert_eq!(index.get("disc0").unwrap().member_ids.len(), 2);
     let (upstream, origin) = server(Router::new().fallback(|req: Request| async move {
-        let key = if req.uri().path().contains("search2") { "searchResult2" } else { "searchResult3" };
+        let key = if req.uri().path().contains("search2") {
+            "searchResult2"
+        } else {
+            "searchResult3"
+        };
         let params = req.uri().query().unwrap_or_default();
         let changed = params.contains("query=fusion");
         if params.contains("f=xml") {
-            let albums = if changed { "<album id=\"disc0\"/><album id=\"disc1\"/>" } else { "<album id=\"other\"/>" };
+            let albums = if changed {
+                "<album id=\"disc0\"/><album id=\"disc1\"/>"
+            } else {
+                "<album id=\"other\"/>"
+            };
             format!("<subsonic-response status=\"ok\"><{key}>{albums}</{key}></subsonic-response>")
         } else {
-            let albums = if changed { serde_json::json!([{"id":"disc0"},{"id":"disc1"}]) } else { serde_json::json!([{"id":"other"}]) };
-            serde_json::json!({"subsonic-response":{"status":"ok", (key):{"album":albums}}}).to_string()
+            let albums = if changed {
+                serde_json::json!([{"id":"disc0"},{"id":"disc1"}])
+            } else {
+                serde_json::json!([{"id":"other"}])
+            };
+            serde_json::json!({"subsonic-response":{"status":"ok", (key):{"album":albums}}})
+                .to_string()
         }
-    })).await;
-    let app = crate::http::router(crate::config::Config {
-        upstream: upstream.parse().unwrap(), ..Default::default()
-    }, crate::http::Forward).unwrap().layer(axum::Extension(index));
+    }))
+    .await;
+    let app = crate::http::router(
+        crate::config::Config {
+            upstream: upstream.parse().unwrap(),
+            ..Default::default()
+        },
+        crate::http::Forward,
+    )
+    .unwrap()
+    .layer(axum::Extension(index));
     let directory = Directory::new();
     let config = directory.config(DEFAULT_MAX_BYTES);
     let path = config.path.clone();
@@ -424,7 +469,17 @@ async fn fallback_album_fusion_marks_only_changed_http_results() {
         for format in ["json", "xml"] {
             for changed in [false, true] {
                 let query = if changed { "fusion" } else { "unchanged" };
-                assert_eq!(request(&address, endpoint, false, &format!("query={query}&f={format}&u=alice")).await.0, 200);
+                assert_eq!(
+                    request(
+                        &address,
+                        endpoint,
+                        false,
+                        &format!("query={query}&f={format}&u=alice")
+                    )
+                    .await
+                    .0,
+                    200
+                );
                 expected.push(changed);
             }
         }
@@ -465,8 +520,11 @@ async fn unavailable_writer_and_full_channel_never_block_http() {
     logger.shutdown().await;
     task.abort();
     let (tx, mut rx) = mpsc::channel(1);
-    tx.try_send(Message::Entry(entry(Arc::new(Semaphore::new(1)), None)))
-        .unwrap();
+    tx.try_send(Message::Entry(Box::new(entry(
+        Arc::new(Semaphore::new(1)),
+        None,
+    ))))
+    .unwrap();
     let logger = SearchLog {
         sender: Some(Sender {
             tx,
@@ -518,7 +576,14 @@ async fn invalid_oversized_compressed_and_failed_responses_do_not_change() {
         response
     });
     let (address, task) = server(logger.layer(app)).await;
-    for query in ["malformed", "large", "compressed", "identity", "failed", "error"] {
+    for query in [
+        "malformed",
+        "large",
+        "compressed",
+        "identity",
+        "failed",
+        "error",
+    ] {
         let (status, bytes) = request(&address, "search3", false, &format!("query={query}")).await;
         assert_eq!(status, if query == "error" { 503 } else { 200 });
         if query == "large" {
@@ -585,8 +650,11 @@ async fn queue_fills_while_response_is_running() {
     let app = Router::new().fallback(move || {
         let tx = tx.clone();
         async move {
-            tx.try_send(Message::Entry(entry(Arc::new(Semaphore::new(1)), None)))
-                .unwrap();
+            tx.try_send(Message::Entry(Box::new(entry(
+                Arc::new(Semaphore::new(1)),
+                None,
+            ))))
+            .unwrap();
             "ok"
         }
     });

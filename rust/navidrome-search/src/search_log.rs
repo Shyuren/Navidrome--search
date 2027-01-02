@@ -62,11 +62,19 @@ fn sanitize(raw: &str, limit: usize) -> String {
 }
 fn query_text(raw: &str) -> String {
     let raw = raw.trim();
-    let raw = raw
+    let unquoted = raw
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(raw)
         .trim();
+    if !unquoted
+        .chars()
+        .any(|c| !c.is_control() && !c.is_whitespace())
+    {
+        return String::new();
+    }
+    // Quotes can carry phrase-search meaning. Only unwrap them for the empty
+    // query check, retaining meaningful quotes in the sanitized log value.
     sanitize(raw, 256).trim().to_owned()
 }
 impl Fields {
@@ -117,7 +125,7 @@ struct Entry {
 }
 #[derive(Debug)]
 enum Message {
-    Entry(Entry),
+    Entry(Box<Entry>),
     Stop(oneshot::Sender<()>),
 }
 #[derive(Clone)]
@@ -134,9 +142,10 @@ pub(crate) struct Enhanced;
 pub(crate) struct Observed;
 
 fn encoded(headers: &axum::http::HeaderMap) -> bool {
-    headers.get_all(header::CONTENT_ENCODING).iter().any(|v| {
-        !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity")
-    })
+    headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
 }
 
 /// Owns the optional worker. Dropping all routers and this owner drains the
@@ -166,7 +175,7 @@ impl SearchLog {
                     let mut stopped = None;
                     while let Some(message) = rx.blocking_recv() {
                         match message {
-                            Message::Entry(entry) => writer.write(entry)?,
+                            Message::Entry(entry) => writer.write(*entry)?,
                             Message::Stop(done) => {
                                 rx.close();
                                 stopped = Some(done);
@@ -313,7 +322,7 @@ async fn observe(sender: Sender, mut request: Request, next: Next) -> Response {
             body: if encoded { None } else { body },
             _memory: memory,
         };
-        if sender.tx.try_send(Message::Entry(entry)).is_err() {
+        if sender.tx.try_send(Message::Entry(Box::new(entry))).is_err() {
             sender.dropped.fetch_add(1, Ordering::Relaxed);
         }
     });

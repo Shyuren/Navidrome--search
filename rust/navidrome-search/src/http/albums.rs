@@ -255,7 +255,9 @@ pub(super) async fn fold_response(
         }
         replace(&mut response, body);
         if observed {
-            response.extensions_mut().insert(crate::search_log::Enhanced);
+            response
+                .extensions_mut()
+                .insert(crate::search_log::Enhanced);
         }
     } else {
         *response.body_mut() = Body::from(data)
